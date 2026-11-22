@@ -1,6 +1,6 @@
 # Herd
 
-Herd supervises named agent panes on this machine. The daemon `herdd` owns each pane's PTY and screen. The `herd` CLI is how you list, read, and write those panes. Herd has no window. The user already has a terminal. `herd read` is the attach-free view.
+Herd supervises named agent panes on this machine. The daemon `herdd` owns each pane's PTY and screen. The `herd` CLI is how you list, read, and write those panes. Herd has no window. The user already has a terminal. `herd read` is the attach-free text view. `herd attach` is the live, colored view for a person at a terminal.
 
 Herd is off by default. A missing config file, a missing `enabled` field, or `"enabled": false` all mean disabled. Fresh use does nothing until `herd enable`. `herd enable` does not spawn panes. Check `herd status` first. If it says disabled, stop and say so.
 
@@ -26,6 +26,22 @@ herd read NAME
 herd read NAME --history --lines 200
 herd read NAME --json
 ```
+
+## Attach
+
+```
+herd attach NAME
+herd attach NAME --observe
+herd attach NAME --cols 120 --rows 40
+```
+
+`herd attach` shows the pane's live screen, with color, on the terminal it runs in, and forwards every key you type to the pane unchanged. It puts that terminal in raw mode and follows its window size. Start it as an argv list, for example `jobstart({ "herd", "attach", name }, { term = true })`, never through a shell. It needs Herd enabled; a live attach ends within about a second of `herd disable`.
+
+Only one writable attach per pane. A second one fails with `attach_busy`. `--observe` watches the same stream and ignores input; it may resize the pane only while no writer is attached. Closing the attach process, or its terminal, detaches. The pane keeps running. Only `herd stop` ends the process. When the pane exits, attach prints a short note and exits 0.
+
+Agents should prefer `read`, `send`, and `prompt`. Attach is for a person at a terminal.
+
+Protocol: the client sends one JSON line, `{"id":1,"method":"pane.attach","params":{"name":N,"mode":"write"|"observe","cols":C,"rows":R}}`, and gets one JSON reply line. After an ok reply the same connection streams. The daemon sends raw terminal bytes: first a snapshot of the current screen rebuilt with SGR colors, cursor, and replayed modes, then the pane's own PTY output. The client sends frames `[kind u8][len u16 big-endian][payload]`: kind 0 is input bytes, kind 1 is a resize (`cols u16`, `rows u16`), kind 2 detaches. Herd never interprets the input bytes.
 
 ## Send
 
@@ -114,7 +130,7 @@ The flags live in the same `config.json` as `enabled`, and `herd enable` and `he
 
 `sounds` and `notifications` default to false. Each per-event key defaults to true once its master flag is on; set one to `false` to silence that event. Do not turn alerts on unless the user asked for them.
 
-`herd run`, `herd send`, `herd prompt`, `herd keys`, and `herd daemon start` fail with `disabled` while the flag is off. The daemon enforces this too, so a direct socket client cannot bypass it. `herd list`, `herd read`, `herd wait`, `herd seen`, and `herd stop` can still reach a daemon that is already running, so live panes can be inspected and wound down. `herd disable` does not kill those panes. While Herd is disabled, Neovim uses herdr again.
+`herd run`, `herd send`, `herd prompt`, `herd keys`, `herd attach`, and `herd daemon start` fail with `disabled` while the flag is off. The daemon enforces this too, so a direct socket client cannot bypass it. `herd list`, `herd read`, `herd wait`, `herd seen`, and `herd stop` can still reach a daemon that is already running, so live panes can be inspected and wound down. `herd disable` does not kill those panes. While Herd is disabled, Neovim uses herdr again.
 
 ## After a restart
 

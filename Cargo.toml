@@ -30,3 +30,7 @@ path = "support/herd_m2_helper.rs"
 [[bin]]
 name = "herd_alert_helper"
 path = "support/herd_alert_helper.rs"
+
+[[bin]]
+name = "herd_attach_helper"
+path = "support/herd_attach_helper.rs"
