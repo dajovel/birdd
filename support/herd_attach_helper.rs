@@ -1,5 +1,6 @@
 //! Pane for the attach tests: prints colored text, answers each input line
-//! with `PONG <line>`, reports its window size on `size` and on SIGWINCH.
+//! with `PONG <line>`, reports its window size on `size` and on SIGWINCH,
+//! and prints about 2 MB on `flood`.
 //! No network.
 
 use std::io::Write;
@@ -54,7 +55,14 @@ fn main() {
             }
             let text = String::from_utf8_lossy(&line).trim_end_matches('\r').to_string();
             line.clear();
-            if text == "size" {
+            if text == "flood" {
+                // Enough output to fill a socket nobody reads.
+                let row = format!("{}\r\n", "F".repeat(100));
+                for _ in 0..20_000 {
+                    out(&row);
+                }
+                out("FLOOD_DONE\r\n");
+            } else if text == "size" {
                 out(&format!("SIZE {}\r\n", size()));
             } else {
                 out(&format!("\x1b[33mPONG {text}\x1b[0m\r\n"));

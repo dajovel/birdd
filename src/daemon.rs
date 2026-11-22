@@ -48,8 +48,33 @@ const SNAPSHOT_HISTORY: usize = 1_000;
 /// Output queued for one attach. A client that falls this far behind is
 /// dropped; it can attach again and gets a fresh snapshot.
 const ATTACH_QUEUE_CAP: usize = 8 * 1024 * 1024;
-/// How often a live attach rechecks that Herd is still enabled.
-const ATTACH_ENABLED_CHECK: Duration = Duration::from_secs(1);
+/// How often a live attach rechecks that Herd is still enabled. Both the
+/// output and the input side check, so a disable ends the attach within
+/// about this long even while a write to the client is blocked.
+const ATTACH_ENABLED_CHECK: Duration = Duration::from_millis(250);
+
+/// Rate-limited `config::is_enabled()` for one attach.
+struct EnabledGate {
+    checked: Instant,
+    enabled: bool,
+}
+
+impl EnabledGate {
+    fn new() -> Self {
+        Self {
+            checked: Instant::now(),
+            enabled: true,
+        }
+    }
+
+    fn still(&mut self) -> bool {
+        if self.enabled && self.checked.elapsed() >= ATTACH_ENABLED_CHECK {
+            self.checked = Instant::now();
+            self.enabled = crate::config::is_enabled();
+        }
+        self.enabled
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lifecycle {
@@ -840,7 +865,8 @@ fn attach_session(server: &Arc<Server>, mut conn: Conn, id: Value, params: &Valu
         detach(&pane, attach_id);
         return;
     }
-    let _ = conn.stream.set_read_timeout(None);
+    // Short reads so the input side notices a disable or a dropped writer.
+    let _ = conn.stream.set_read_timeout(Some(ATTACH_ENABLED_CHECK));
     attach_input(&pane, &mut conn, attach_id, writable);
     detach(&pane, attach_id);
     let _ = conn.stream.shutdown(std::net::Shutdown::Both);
@@ -857,10 +883,15 @@ fn attach_input(pane: &Pane, conn: &mut Conn, attach_id: u64, writable: bool) {
     let mut frames = FrameReader::default();
     frames.push(&std::mem::take(&mut conn.buf));
     let mut tmp = [0u8; 16 * 1024];
+    let mut gate = EnabledGate::new();
     loop {
         while let Some((kind, payload)) = frames.next_frame() {
             match kind {
                 attach::FRAME_INPUT => {
+                    // Disabled: no more input reaches the pane.
+                    if !gate.still() {
+                        return;
+                    }
                     if writable && write_pane(pane, &payload).is_err() {
                         return;
                     }
@@ -891,6 +922,15 @@ fn attach_input(pane: &Pane, conn: &mut Conn, attach_id: u64, writable: bool) {
             Ok(0) => return,
             Ok(n) => frames.push(&tmp[..n]),
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                let listed = lock_attach(&pane.attach).list.iter().any(|a| a.id == attach_id);
+                if !listed || !gate.still() {
+                    return;
+                }
+            }
             Err(_) => return,
         }
     }

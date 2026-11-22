@@ -29,6 +29,10 @@ pub const FRAME_INPUT: u8 = 0;
 pub const FRAME_RESIZE: u8 = 1;
 pub const FRAME_DETACH: u8 = 2;
 pub const MAX_FRAME: usize = u16::MAX as usize;
+/// Written to the local terminal when an attach ends, so modes the pane
+/// turned on (alternate screen, hidden cursor, mouse and focus reports,
+/// bracketed paste, application cursor keys and keypad) do not outlive it.
+pub const TERMINAL_RESET: &[u8] = b"\x1b[0m\x1b[?1049l\x1b[?25h\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>";
 /// How long `herd attach` retries while another writable attach is closing.
 const BUSY_RETRY: Duration = Duration::from_millis(1500);
 
@@ -250,6 +254,7 @@ pub fn run(runtime_dir: &Path, opts: &Options) -> Result<i32, HerdError> {
     }
     let _ = stream.write_all(&frame(FRAME_DETACH, &[]));
     let _ = stream.shutdown(std::net::Shutdown::Both);
+    let _ = write_out(&mut out, TERMINAL_RESET);
     drop(raw);
     if ended_by_daemon {
         let note = end_note(runtime_dir, opts.name);
@@ -272,9 +277,9 @@ fn end_note(runtime_dir: &Path, name: &str) -> String {
                 .and_then(|v| v.as_i64())
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "-".into());
-            format!("\x1b[0m\r\n[herd: {name} exited, code {code}]\r\n")
+            format!("\r\n[herd: {name} exited, code {code}]\r\n")
         }
-        _ => "\x1b[0m\r\n[herd: attach ended]\r\n".to_string(),
+        _ => "\r\n[herd: attach ended]\r\n".to_string(),
     }
 }
 
