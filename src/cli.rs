@@ -401,18 +401,43 @@ fn cmd_seen(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
         let count = result.get("seen").and_then(|v| v.as_u64()).unwrap_or(0);
         return Ok(ok(format!("seen: {count}")));
     }
-    let name = one_name(args, "usage: herd seen <name>|--all")?;
+    let usage_text = "usage: herd seen <name> [--id N] | herd seen --all";
+    let mut name = None;
+    let mut given_id = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index] {
+            "--id" => {
+                let value = args.get(index + 1).ok_or_else(|| usage("missing --id value"))?;
+                given_id = Some(parse_u64(value, "id")?);
+                index += 1;
+            }
+            other if name.is_none() && !other.starts_with('-') => name = Some(other),
+            _ => return Err(usage(usage_text)),
+        }
+        index += 1;
+    }
+    let name = name.ok_or_else(|| usage(usage_text))?;
+    validate_name(name)?;
     let runtime_dir = observe_runtime()?;
-    let current = call(
-        &runtime_dir,
-        "pane.get",
-        json!({"name": name}),
-        Duration::from_secs(10),
-    )?;
-    let id = current
-        .get("completion_id")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+    // With --id, acknowledge exactly the completion the caller observed, so
+    // a newer completion that arrived since is left standing. Without it,
+    // acknowledge whatever is current right now.
+    let id = match given_id {
+        Some(id) => id,
+        None => {
+            let current = call(
+                &runtime_dir,
+                "pane.get",
+                json!({"name": name}),
+                Duration::from_secs(10),
+            )?;
+            current
+                .get("completion_id")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+        }
+    };
     let result = call(
         &runtime_dir,
         "pane.seen",
@@ -750,7 +775,7 @@ fn format_get(value: &Value) -> String {
             .to_string()
     };
     format!(
-        "name: {}\nid: {}\npid: {}\nstarted_unix_ms: {}\ncwd: {}\nargv: {}\nsize: {}x{}\ncursor: {},{}\ntitle: {}\nlifecycle: {}\nactivity: {}\nsource: {}\nconfidence: {}\nevidence: {}\nlast_change_unix_ms: {}\nexit_code: {}",
+        "name: {}\nid: {}\npid: {}\nstarted_unix_ms: {}\ncwd: {}\nargv: {}\nsize: {}x{}\ncursor: {},{}\ntitle: {}\nlifecycle: {}\nactivity: {}\nsource: {}\nconfidence: {}\nevidence: {}\ncompletion_id: {}\nacked_id: {}\nsession_ended: {}\nlast_change_unix_ms: {}\nexit_code: {}",
         text("name"),
         text("id"),
         field("pid"),
@@ -767,6 +792,9 @@ fn format_get(value: &Value) -> String {
         text("source"),
         text("confidence"),
         text("evidence"),
+        field("completion_id"),
+        field("acked_id"),
+        field("session_ended"),
         field("last_change_unix_ms"),
         field("exit_code"),
     )
@@ -780,8 +808,12 @@ fn format_state_or_bytes(value: &Value) -> String {
             .get("confidence")
             .and_then(|v| v.as_str())
             .unwrap_or("unknown");
+        let completion = value
+            .get("completion_id")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         return format!(
-            "lifecycle: {lifecycle}\nactivity: {activity}\nsource: {source}\nconfidence: {confidence}"
+            "lifecycle: {lifecycle}\nactivity: {activity}\nsource: {source}\nconfidence: {confidence}\ncompletion_id: {completion}"
         );
     }
     let bytes = value.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -858,7 +890,7 @@ Herd is off until `herd enable`.
   herd prompt <name> [--wait] [--until STATE] [--timeout MS] <text>
   herd keys <name> <KEY>...
   herd wait <name> [--until STATE] [--timeout MS]
-  herd seen <name>
+  herd seen <name> [--id N]
   herd seen --all
   herd hook <claude|codex>
   herd hooks print|install|uninstall <claude|codex> [--dir PATH]
@@ -871,7 +903,8 @@ Commands accept --json. Herd stays off until `herd enable`.
 Activity comes from hooks at high confidence. A hint is medium confidence
 and can only suggest working or idle. Hints never report blocked or done.
 wait and prompt --wait understand exited, quiet, running, working, idle,
-blocked, and done. `herd hook` prints nothing, exits 0, and does not start herdd.
+blocked, and done. `idle` also matches `done`. Pass the completion_id you
+observed to `herd seen <name> --id N` so a newer completion is not cleared. `herd hook` prints nothing, exits 0, and does not start herdd.
 install and uninstall require --dir.
 A stopped daemon does not keep the process or the screen. Remembered names
 come back as exited and do not revive a process.

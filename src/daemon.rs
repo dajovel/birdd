@@ -4,11 +4,11 @@ use crate::activity::{self, Activity, Source, Status};
 use crate::ancestry;
 use crate::error::{code, HerdError};
 use crate::hooks::{self, Report};
-use crate::keys::{key_bytes, sanitize_prompt};
+use crate::keys::{key_bytes, prompt_body};
 use crate::logbuf::Logger;
 use crate::name;
 use crate::persist::{self, Record};
-use crate::protocol::{self, MAX_REQUEST_BYTES, VERSION};
+use crate::protocol::{self, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, VERSION};
 use crate::pty::{self, Pty};
 use crate::runtime;
 use crate::spool;
@@ -22,7 +22,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -30,10 +30,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const READ_CHUNK: usize = 8 * 1024;
 const QUIET_SETTLE: Duration = Duration::from_millis(150);
 const MAX_WAIT_MS: u64 = 120_000;
+/// A pane is `starting` until its first output or this long after spawn.
+const STARTING_GRACE: Duration = Duration::from_secs(1);
+/// Concurrent client connections. Further connects get `busy` and are closed.
+pub const MAX_CLIENTS: usize = 32;
+/// How long a connection may sit without sending a full request line.
+pub const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// `pane.read` lines are trimmed (oldest first) to keep the reply under the
+/// protocol cap with room for the other fields.
+const READ_BUDGET: usize = MAX_RESPONSE_BYTES - 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lifecycle {
-    #[allow(dead_code)]
     Starting,
     Running,
     Exited,
@@ -54,6 +63,7 @@ struct Meta {
     argv: Vec<String>,
     lifecycle: Lifecycle,
     started_ms: u64,
+    started_at: Instant,
     last_change_ms: u64,
     last_output: Instant,
     exit_code: Option<i32>,
@@ -66,6 +76,14 @@ struct Meta {
     title_flip_at: Instant,
 }
 
+/// Reap state. Signalling and reaping both happen under this lock, so a
+/// pid is never signalled after it has been reaped (and possibly recycled).
+#[derive(Default)]
+struct Proc {
+    reaped: bool,
+    code: Option<i32>,
+}
+
 struct Pane {
     name: String,
     id: String,
@@ -73,6 +91,7 @@ struct Pane {
     writer: Mutex<OwnedFd>,
     vt: Mutex<Vt>,
     meta: Mutex<Meta>,
+    proc: Mutex<Proc>,
 }
 
 struct Server {
@@ -85,6 +104,7 @@ struct Server {
     panes: Mutex<HashMap<String, Arc<Pane>>>,
     memory: Mutex<BTreeMap<String, Record>>,
     shutdown: AtomicBool,
+    clients: AtomicUsize,
 }
 
 pub fn run() -> Result<(), HerdError> {
@@ -137,6 +157,7 @@ pub fn run() -> Result<(), HerdError> {
         panes: Mutex::new(HashMap::new()),
         memory: Mutex::new(memory),
         shutdown: AtomicBool::new(false),
+        clients: AtomicUsize::new(0),
     });
     log.event("daemon_start", &[("pid", &server.pid.to_string())]);
     serve(listener, server);
@@ -238,8 +259,23 @@ fn serve(listener: UnixListener, server: Arc<Server>) {
         }
         match listener.accept() {
             Ok((stream, _)) => {
-                let server = Arc::clone(&server);
-                thread::spawn(move || client_thread(server, stream));
+                // BSD sockets inherit O_NONBLOCK from the listener.
+                let _ = stream.set_nonblocking(false);
+                // Only this thread increments, so check-then-add cannot race.
+                if server.clients.load(Ordering::SeqCst) >= MAX_CLIENTS {
+                    reject_busy(&server, stream);
+                    continue;
+                }
+                server.clients.fetch_add(1, Ordering::SeqCst);
+                let slot = ClientSlot(Arc::clone(&server));
+                let worker = Arc::clone(&server);
+                let spawned = thread::Builder::new().spawn(move || {
+                    let _slot = slot;
+                    client_thread(worker, stream)
+                });
+                if spawned.is_err() {
+                    server.log.event("client_spawn_failed", &[]);
+                }
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(_) => {}
@@ -248,7 +284,37 @@ fn serve(listener: UnixListener, server: Arc<Server>) {
     let _ = fs::remove_file(&server.socket);
 }
 
+/// Frees a connection slot when the client thread ends (or never starts).
+struct ClientSlot(Arc<Server>);
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.0.clients.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn reject_busy(server: &Arc<Server>, stream: UnixStream) {
+    let self_uid = unsafe { libc::geteuid() };
+    let cred = peer_uid(stream.as_raw_fd());
+    server.log.event("client_busy", &[]);
+    if !protocol::authorize_peer(cred.is_some(), cred.unwrap_or(0), self_uid) {
+        return;
+    }
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+    let mut conn = Conn {
+        stream,
+        buf: Vec::new(),
+    };
+    let _ = conn.write_json(&error_response(
+        Value::Null,
+        code::UNAVAILABLE,
+        "busy: too many connections",
+    ));
+}
+
 fn client_thread(server: Arc<Server>, stream: UnixStream) {
+    let _ = stream.set_read_timeout(Some(CLIENT_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
     let self_uid = unsafe { libc::geteuid() };
     let cred = peer_uid(stream.as_raw_fd());
     let allowed = protocol::authorize_peer(cred.is_some(), cred.unwrap_or(0), self_uid);
@@ -337,6 +403,12 @@ fn dispatch(server: &Arc<Server>, line: &str, peer: Option<i32>) -> (Value, bool
     }
     let method = parsed.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
+    // New work is refused while Herd is disabled, even for a client that
+    // talks to the socket directly. Inspect and wind-down methods still work.
+    if is_new_work(method) && !crate::config::is_enabled() {
+        let err = crate::config::disabled_error();
+        return (error_response(id, err.code, &err.message), false);
+    }
     let result = match method {
         "hello" => Ok(hello_result(server)),
         "pane.spawn" => spawn_pane(server, &params),
@@ -358,6 +430,13 @@ fn dispatch(server: &Arc<Server>, line: &str, peer: Option<i32>) -> (Value, bool
         _ => Err(HerdError::new(code::INVALID_REQUEST, "unknown method")),
     };
     (respond(id, result), false)
+}
+
+fn is_new_work(method: &str) -> bool {
+    matches!(
+        method,
+        "pane.spawn" | "pane.send_text" | "pane.prompt" | "pane.send_keys"
+    )
 }
 
 fn respond(id: Value, result: Result<Value, HerdError>) -> Value {
@@ -421,10 +500,12 @@ fn spawn_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> 
         }
     };
     let pane = install_pane(server, name, &cwd, &argv, pty)?;
+    let lifecycle = lock_meta(&pane.meta).lifecycle.as_str();
     Ok(json!({
         "name": pane.name,
         "id": pane.id,
         "pid": pane.pid,
+        "lifecycle": lifecycle,
     }))
 }
 
@@ -439,11 +520,13 @@ fn install_pane(
         let _ = pty::kill_ladder(pty.pid);
         HerdError::new(code::SPAWN_FAILED, "spawn failed")
     })?;
-    let now = unix_ms();
     let start_sec = ancestry::proc_info(pty.pid)
         .map(|info| info.start_sec)
         .unwrap_or(0);
-    let mut status = restored_status(server, name);
+    let mut status = {
+        let memory = lock_memory(&server.memory);
+        restore_status(memory.get(name), pty.pid, start_sec)
+    };
     if status.cwd.is_empty() {
         status.cwd = cwd.to_string();
     }
@@ -453,22 +536,8 @@ fn install_pane(
         pid: pty.pid,
         writer: Mutex::new(writer),
         vt: Mutex::new(Vt::new(vt::DEFAULT_COLS, vt::DEFAULT_ROWS)),
-        meta: Mutex::new(Meta {
-            cwd: cwd.to_string(),
-            argv: argv.to_vec(),
-            lifecycle: Lifecycle::Running,
-            started_ms: now,
-            last_change_ms: now,
-            last_output: Instant::now(),
-            exit_code: None,
-            status,
-            start_sec,
-            cpu_ns: 0,
-            cpu_ready: false,
-            title_seen: String::new(),
-            title_flips: 0,
-            title_flip_at: Instant::now(),
-        }),
+        meta: Mutex::new(new_meta(cwd, argv, status, start_sec)),
+        proc: Mutex::new(Proc::default()),
     });
     {
         let mut map = lock_map(&server.panes);
@@ -497,6 +566,27 @@ fn install_pane(
     Ok(pane)
 }
 
+fn new_meta(cwd: &str, argv: &[String], status: Status, start_sec: u64) -> Meta {
+    let now = unix_ms();
+    Meta {
+        cwd: cwd.to_string(),
+        argv: argv.to_vec(),
+        lifecycle: Lifecycle::Starting,
+        started_ms: now,
+        started_at: Instant::now(),
+        last_change_ms: now,
+        last_output: Instant::now(),
+        exit_code: None,
+        status,
+        start_sec,
+        cpu_ns: 0,
+        cpu_ready: false,
+        title_seen: String::new(),
+        title_flips: 0,
+        title_flip_at: Instant::now(),
+    }
+}
+
 fn reader_loop(server: Arc<Server>, pane: Arc<Pane>, fd: OwnedFd) {
     let raw = fd.as_raw_fd();
     let mut buf = [0u8; READ_CHUNK];
@@ -517,7 +607,15 @@ fn reader_loop(server: Arc<Server>, pane: Arc<Pane>, fd: OwnedFd) {
         }
         break;
     }
-    let code = reap_pane(&pane);
+    drop(fd);
+    // EOF only means every slave fd closed. The process may still run
+    // (it closed its terminal), so keep it live until it is really reaped.
+    let mut pause = Duration::from_millis(5);
+    while !try_reap(&pane) {
+        thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(200));
+    }
+    let code = mark_exited(&pane);
     remember_pane(&server, &pane);
     server.log.event(
         "pane_exit",
@@ -555,7 +653,7 @@ fn list_panes(server: &Arc<Server>) -> Value {
 
 fn summary(pane: &Pane) -> Value {
     let meta = lock_meta(&pane.meta);
-    let mut body = status_fields(&pane.name, meta.lifecycle, &meta);
+    let mut body = status_fields(&pane.name, &meta);
     body["pid"] = json!(pane.pid);
     body["cwd"] = json!(shown_cwd(&meta));
     body["cmd"] = json!(meta.argv.first().cloned().unwrap_or_default());
@@ -584,7 +682,8 @@ fn get_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
         "cursor_col": col,
         "cursor_visible": vt.cursor_visible(),
         "title": vt.title(),
-        "lifecycle": shown_lifecycle(meta.lifecycle, &meta.status),
+        "lifecycle": meta.lifecycle.as_str(),
+        "session_ended": meta.status.session_ended,
         "activity": meta.status.activity.as_str(),
         "source": meta.status.source.as_str(),
         "confidence": meta.status.source.confidence(),
@@ -619,6 +718,7 @@ fn read_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
     } else {
         vt::trim_trailing_empty(base)
     };
+    let (lines, truncated) = fit_lines(lines, READ_BUDGET);
     let (row, col) = vt.cursor();
     Ok(json!({
         "cols": vt.cols(),
@@ -628,7 +728,26 @@ fn read_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
         "cursor_visible": vt.cursor_visible(),
         "title": vt.title(),
         "lines": lines,
+        "truncated": truncated,
     }))
+}
+
+/// Drop the oldest lines until the JSON-encoded list fits in `budget` bytes.
+fn fit_lines(lines: Vec<String>, budget: usize) -> (Vec<String>, bool) {
+    let sizes: Vec<usize> = lines
+        .iter()
+        .map(|line| serde_json::to_string(line).map(|t| t.len()).unwrap_or(0) + 1)
+        .collect();
+    let mut total: usize = sizes.iter().sum::<usize>() + 2;
+    let mut skip = 0;
+    while total > budget && skip < lines.len() {
+        total -= sizes[skip];
+        skip += 1;
+    }
+    if skip == 0 {
+        return (lines, false);
+    }
+    (lines.into_iter().skip(skip).collect(), true)
 }
 
 fn send_text(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
@@ -648,9 +767,11 @@ fn send_text(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
 fn prompt(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
     let pane = lookup(server, params)?;
     let text = required_str(params, "text")?;
-    let clean = sanitize_prompt(text);
-    let mut bytes = write_pane(&pane, clean.as_bytes())?;
-    if lock_vt(&pane.vt).bracketed_paste() {
+    let paste = lock_vt(&pane.vt).bracketed_paste();
+    let body = prompt_body(text, paste);
+    let written_at = Instant::now();
+    let mut bytes = write_pane(&pane, &body)?;
+    if paste {
         thread::sleep(Duration::from_millis(20));
     }
     bytes += write_pane(&pane, b"\r")?;
@@ -662,7 +783,7 @@ fn prompt(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
         ],
     );
     if params.get("wait").and_then(|v| v.as_bool()).unwrap_or(false) {
-        return wait_on(&pane, params, Some("quiet"));
+        return wait_on(&pane, params, Some("quiet"), Some(written_at));
     }
     Ok(json!({"bytes": bytes}))
 }
@@ -689,10 +810,17 @@ fn send_keys(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
 
 fn wait_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
     let pane = lookup(server, params)?;
-    wait_on(&pane, params, Some("exited"))
+    wait_on(&pane, params, Some("exited"), None)
 }
 
-fn wait_on(pane: &Pane, params: &Value, default_until: Option<&str>) -> Result<Value, HerdError> {
+/// `after`, when set, is the moment input was written: `quiet` then needs
+/// output newer than that write, followed by the settle period.
+fn wait_on(
+    pane: &Pane,
+    params: &Value,
+    default_until: Option<&str>,
+    after: Option<Instant>,
+) -> Result<Value, HerdError> {
     let until = params
         .get("until")
         .and_then(|v| v.as_str())
@@ -723,10 +851,10 @@ fn wait_on(pane: &Pane, params: &Value, default_until: Option<&str>) -> Result<V
     let budget = Duration::from_millis(timeout_ms);
     loop {
         let meta = lock_meta(&pane.meta);
-        let exited = meta.lifecycle == Lifecycle::Exited || meta.status.session_ended;
-        let running = matches!(meta.lifecycle, Lifecycle::Running | Lifecycle::Starting)
-            && !meta.status.session_ended;
-        let quiet = meta.last_output.elapsed() >= QUIET_SETTLE || meta.lifecycle == Lifecycle::Exited;
+        let exited = meta.lifecycle == Lifecycle::Exited;
+        let running = matches!(meta.lifecycle, Lifecycle::Running | Lifecycle::Starting);
+        let fresh = after.is_none_or(|written| meta.last_output > written);
+        let quiet = exited || (fresh && meta.last_output.elapsed() >= QUIET_SETTLE);
         let activity = meta.status.activity;
         drop(meta);
         let matched = match until {
@@ -734,7 +862,8 @@ fn wait_on(pane: &Pane, params: &Value, default_until: Option<&str>) -> Result<V
             "quiet" => quiet,
             "running" => running,
             "working" => activity == Activity::Working,
-            "idle" => activity == Activity::Idle,
+            // A finished turn is idle too; `done` only adds "not yet seen".
+            "idle" => matches!(activity, Activity::Idle | Activity::Done),
             "blocked" => activity == Activity::Blocked,
             "done" => activity == Activity::Done,
             _ => false,
@@ -751,7 +880,7 @@ fn wait_on(pane: &Pane, params: &Value, default_until: Option<&str>) -> Result<V
 
 fn state_value(pane: &Pane) -> Value {
     let meta = lock_meta(&pane.meta);
-    status_fields(&pane.name, meta.lifecycle, &meta)
+    status_fields(&pane.name, &meta)
 }
 
 fn stop_method(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
@@ -766,21 +895,84 @@ fn stop_method(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError>
 }
 
 fn stop_pane(server: &Arc<Server>, pane: &Pane) -> Result<Option<i32>, HerdError> {
-    let code = pty::kill_ladder(pane.pid);
-    {
-        let mut meta = lock_meta(&pane.meta);
+    let signalled = !is_exited(pane);
+    let result = stop_process(pane);
+    if signalled {
+        server.log.event(
+            "pane_stop",
+            &[("name", &pane.name), ("pid", &pane.pid.to_string())],
+        );
+    }
+    remember_pane(server, pane);
+    result
+}
+
+/// Stop the pane's process group. A pane that has already exited (and was
+/// reaped) is never signalled, and neither is a pid whose start time no
+/// longer matches the process this pane started.
+fn stop_process(pane: &Pane) -> Result<Option<i32>, HerdError> {
+    if is_exited(pane) || lock_proc(&pane.proc).reaped {
+        return Ok(mark_exited(pane));
+    }
+    let reaped = pty::stop_ladder(|sig| signal_live(pane, sig), || try_reap(pane));
+    if reaped {
+        return Ok(mark_exited(pane));
+    }
+    if !process_matches(pane) {
+        return Err(HerdError::new(
+            code::UNAVAILABLE,
+            "pane process identity changed; not signalled",
+        ));
+    }
+    Err(HerdError::new(code::UNAVAILABLE, "pane did not exit"))
+}
+
+/// Send `sig` to the pane's group only while the process is unreaped and
+/// still matches its recorded start time. The check and the signal happen
+/// under the reap lock, so the reader thread cannot reap in between.
+fn signal_live(pane: &Pane, sig: i32) -> bool {
+    let proc = lock_proc(&pane.proc);
+    if proc.reaped || !process_matches(pane) {
+        return false;
+    }
+    pty::signal_group(pane.pid, sig).is_ok()
+}
+
+/// One non-blocking reap attempt. Returns true once the child is reaped.
+fn try_reap(pane: &Pane) -> bool {
+    let mut proc = lock_proc(&pane.proc);
+    if proc.reaped {
+        return true;
+    }
+    let mut status = 0;
+    let rc = unsafe { libc::waitpid(pane.pid, &mut status, libc::WNOHANG) };
+    if rc == pane.pid {
+        proc.reaped = true;
+        proc.code = Some(exit_status(status));
+    } else if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+        proc.reaped = true;
+    }
+    proc.reaped
+}
+
+/// Record exit after a confirmed reap. Returns the exit code.
+fn mark_exited(pane: &Pane) -> Option<i32> {
+    let code = {
+        let proc = lock_proc(&pane.proc);
+        if !proc.reaped {
+            return lock_meta(&pane.meta).exit_code;
+        }
+        proc.code
+    };
+    let mut meta = lock_meta(&pane.meta);
+    if meta.lifecycle != Lifecycle::Exited {
         meta.lifecycle = Lifecycle::Exited;
         meta.last_change_ms = unix_ms();
-        if meta.exit_code.is_none() {
-            meta.exit_code = code;
-        }
     }
-    server.log.event(
-        "pane_stop",
-        &[("name", &pane.name), ("pid", &pane.pid.to_string())],
-    );
-    remember_pane(server, pane);
-    Ok(code)
+    if meta.exit_code.is_none() {
+        meta.exit_code = code;
+    }
+    meta.exit_code
 }
 
 fn write_pane(pane: &Pane, bytes: &[u8]) -> Result<usize, HerdError> {
@@ -809,25 +1001,6 @@ fn name_taken(server: &Arc<Server>, name: &str) -> bool {
 
 fn is_exited(pane: &Pane) -> bool {
     lock_meta(&pane.meta).lifecycle == Lifecycle::Exited
-}
-
-fn reap_pane(pane: &Pane) -> Option<i32> {
-    let mut status = 0;
-    let rc = unsafe { libc::waitpid(pane.pid, &mut status, libc::WNOHANG) };
-    let code = if rc == pane.pid {
-        Some(exit_status(status))
-    } else {
-        None
-    };
-    let mut meta = lock_meta(&pane.meta);
-    if meta.lifecycle != Lifecycle::Exited {
-        meta.lifecycle = Lifecycle::Exited;
-        meta.last_change_ms = unix_ms();
-    }
-    if meta.exit_code.is_none() {
-        meta.exit_code = code;
-    }
-    meta.exit_code
 }
 
 fn exit_status(status: i32) -> i32 {
@@ -889,14 +1062,6 @@ fn unix_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn shown_lifecycle(lifecycle: Lifecycle, status: &Status) -> &'static str {
-    if lifecycle == Lifecycle::Exited || status.session_ended {
-        "exited"
-    } else {
-        lifecycle.as_str()
-    }
-}
-
 fn shown_cwd(meta: &Meta) -> String {
     if meta.status.cwd.is_empty() {
         meta.cwd.clone()
@@ -905,10 +1070,11 @@ fn shown_cwd(meta: &Meta) -> String {
     }
 }
 
-fn status_fields(name: &str, lifecycle: Lifecycle, meta: &Meta) -> Value {
+fn status_fields(name: &str, meta: &Meta) -> Value {
     json!({
         "name": name,
-        "lifecycle": shown_lifecycle(lifecycle, &meta.status),
+        "lifecycle": meta.lifecycle.as_str(),
+        "session_ended": meta.status.session_ended,
         "activity": meta.status.activity.as_str(),
         "source": meta.status.source.as_str(),
         "confidence": meta.status.source.confidence(),
@@ -924,6 +1090,7 @@ fn remembered_summary(rec: &Record) -> Value {
         "name": rec.name,
         "pid": 0,
         "lifecycle": "exited",
+        "session_ended": rec.status.session_ended,
         "activity": rec.status.activity.as_str(),
         "source": rec.status.source.as_str(),
         "confidence": rec.status.source.confidence(),
@@ -948,11 +1115,16 @@ fn remembered_get(server: &Arc<Server>, params: &Value) -> Result<Value, HerdErr
     Ok(remembered_summary(rec))
 }
 
-fn restored_status(server: &Arc<Server>, name: &str) -> Status {
-    let memory = lock_memory(&server.memory);
-    let Some(rec) = memory.get(name) else {
+/// Marks remembered for `name` carry over only to the same process: the
+/// pid and its start time must both match. A fresh process with a reused
+/// name starts clean (not `done`, no inherited session id).
+fn restore_status(rec: Option<&Record>, pid: i32, start_sec: u64) -> Status {
+    let Some(rec) = rec else {
         return Status::new();
     };
+    if start_sec == 0 || pid <= 0 || rec.last_pid != pid as u32 || rec.start_sec != start_sec {
+        return Status::new();
+    }
     let mut status = Status::new();
     status.completion_id = rec.status.completion_id;
     status.acked_id = rec.status.acked_id;
@@ -967,6 +1139,9 @@ fn restored_status(server: &Arc<Server>, name: &str) -> Status {
 
 fn note_output_hints(pane: &Pane, before: &str, after: &str) {
     let mut meta = lock_meta(&pane.meta);
+    if meta.lifecycle == Lifecycle::Starting {
+        meta.lifecycle = Lifecycle::Running;
+    }
     meta.last_output = Instant::now();
     meta.last_change_ms = unix_ms();
     if after != before && !after.is_empty() {
@@ -1032,7 +1207,7 @@ fn seen_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
             let id = id.unwrap_or(meta.status.completion_id);
             activity::acknowledge(&mut meta.status, id);
             meta.last_change_ms = unix_ms();
-            status_fields(&pane.name, meta.lifecycle, &meta)
+            status_fields(&pane.name, &meta)
         };
         remember_pane(server, &pane);
         server.log.event(
@@ -1238,8 +1413,19 @@ fn lock_map(
     map.lock().unwrap_or_else(|err| err.into_inner())
 }
 
+/// Also promotes `starting` to `running` once the grace period has passed,
+/// so every reader sees the same lifecycle.
 fn lock_meta(meta: &Mutex<Meta>) -> std::sync::MutexGuard<'_, Meta> {
-    meta.lock().unwrap_or_else(|err| err.into_inner())
+    let mut guard = meta.lock().unwrap_or_else(|err| err.into_inner());
+    if guard.lifecycle == Lifecycle::Starting && guard.started_at.elapsed() >= STARTING_GRACE {
+        guard.lifecycle = Lifecycle::Running;
+        guard.last_change_ms = unix_ms();
+    }
+    guard
+}
+
+fn lock_proc(proc: &Mutex<Proc>) -> std::sync::MutexGuard<'_, Proc> {
+    proc.lock().unwrap_or_else(|err| err.into_inner())
 }
 
 fn lock_vt(vt: &Mutex<Vt>) -> std::sync::MutexGuard<'_, Vt> {
@@ -1287,6 +1473,12 @@ impl Conn {
                 }
                 Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        || err.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return Err(HerdError::new(code::TIMEOUT, "connection idle"))
+                }
                 Err(_) => {
                     return Err(HerdError::new(code::INVALID_REQUEST, "read failed"))
                 }
@@ -1299,5 +1491,175 @@ impl Conn {
         data.push(b'\n');
         self.stream.write_all(&data)?;
         self.stream.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    fn sleeper() -> std::process::Child {
+        std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    }
+
+    fn test_pane(pid: i32, start_sec: u64) -> Pane {
+        let null = File::open("/dev/null").unwrap();
+        let mut meta = new_meta("/", &[], Status::new(), start_sec);
+        meta.lifecycle = Lifecycle::Running;
+        Pane {
+            name: "t".into(),
+            id: "t".into(),
+            pid,
+            writer: Mutex::new(OwnedFd::from(null)),
+            vt: Mutex::new(Vt::new(10, 3)),
+            meta: Mutex::new(meta),
+            proc: Mutex::new(Proc::default()),
+        }
+    }
+
+    fn alive(child: &mut std::process::Child) -> bool {
+        child.try_wait().map(|status| status.is_none()).unwrap_or(false)
+    }
+
+    #[test]
+    fn start_time_mismatch_is_never_signalled() {
+        let mut child = sleeper();
+        let pid = child.id() as i32;
+        let start = ancestry::proc_info(pid).unwrap().start_sec;
+        // The recorded start time stands for the process the pane started;
+        // a different live process now holds that pid.
+        let pane = test_pane(pid, start + 1000);
+        assert!(!signal_live(&pane, libc::SIGKILL));
+        let err = stop_process(&pane).unwrap_err();
+        assert!(err.message.contains("not signalled"), "{}", err.message);
+        thread::sleep(Duration::from_millis(100));
+        assert!(alive(&mut child), "a mismatched pid was signalled");
+        assert_ne!(lock_meta(&pane.meta).lifecycle, Lifecycle::Exited);
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn reaped_or_exited_panes_are_never_signalled() {
+        let mut child = sleeper();
+        let pid = child.id() as i32;
+        let start = ancestry::proc_info(pid).unwrap().start_sec;
+
+        let reaped = test_pane(pid, start);
+        lock_proc(&reaped.proc).reaped = true;
+        assert!(!signal_live(&reaped, libc::SIGKILL));
+        assert!(stop_process(&reaped).is_ok());
+
+        let exited = test_pane(pid, start);
+        lock_meta(&exited.meta).lifecycle = Lifecycle::Exited;
+        assert!(stop_process(&exited).is_ok());
+
+        thread::sleep(Duration::from_millis(100));
+        assert!(alive(&mut child), "an exited pane's pid was signalled");
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn live_matching_pane_is_stopped_and_reaped() {
+        let child = sleeper();
+        let pid = child.id() as i32;
+        let start = ancestry::proc_info(pid).unwrap().start_sec;
+        let pane = test_pane(pid, start);
+        let code = stop_process(&pane).unwrap();
+        assert_eq!(code, Some(128 + libc::SIGHUP));
+        assert!(lock_proc(&pane.proc).reaped);
+        assert_eq!(lock_meta(&pane.meta).lifecycle, Lifecycle::Exited);
+        // A second stop on the reaped pane sends nothing.
+        assert!(!signal_live(&pane, libc::SIGKILL));
+        assert_eq!(stop_process(&pane).unwrap(), Some(128 + libc::SIGHUP));
+        std::mem::forget(child);
+    }
+
+    #[test]
+    fn try_reap_does_not_report_a_running_child() {
+        let mut child = sleeper();
+        let pid = child.id() as i32;
+        let pane = test_pane(pid, 0);
+        assert!(!try_reap(&pane));
+        assert_eq!(mark_exited(&pane), None);
+        assert_ne!(lock_meta(&pane.meta).lifecycle, Lifecycle::Exited);
+        assert!(alive(&mut child));
+        child.kill().unwrap();
+        let start = Instant::now();
+        while !try_reap(&pane) && start.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(mark_exited(&pane), Some(128 + libc::SIGKILL));
+        assert_eq!(lock_meta(&pane.meta).lifecycle, Lifecycle::Exited);
+        std::mem::forget(child);
+    }
+
+    fn done_record(pid: u32, start_sec: u64) -> Record {
+        let mut status = Status::new();
+        status.activity = Activity::Done;
+        status.source = Source::Hook;
+        status.completion_id = 3;
+        status.acked_id = 2;
+        status.session_id = "old-session".into();
+        status.cwd = "/old".into();
+        Record {
+            name: "agent".into(),
+            status,
+            last_pid: pid,
+            start_sec,
+        }
+    }
+
+    #[test]
+    fn marks_restore_only_for_the_same_process() {
+        let rec = done_record(4242, 100);
+        let fresh = restore_status(Some(&rec), 5151, 200);
+        assert_eq!(fresh, Status::new(), "a new process inherited marks");
+        assert_eq!(restore_status(Some(&rec), 4242, 200), Status::new());
+        assert_eq!(restore_status(Some(&rec), 5151, 100), Status::new());
+        assert_eq!(restore_status(Some(&done_record(4242, 0)), 4242, 0), Status::new());
+        assert_eq!(restore_status(None, 4242, 100), Status::new());
+        let same = restore_status(Some(&rec), 4242, 100);
+        assert_eq!(same.activity, Activity::Done);
+        assert_eq!(same.session_id, "old-session");
+        assert_eq!(same.completion_id, 3);
+    }
+
+    #[test]
+    fn starting_promotes_to_running_after_grace() {
+        let pane = test_pane(0, 0);
+        {
+            let mut meta = lock_meta(&pane.meta);
+            meta.lifecycle = Lifecycle::Starting;
+            meta.started_at = Instant::now();
+        }
+        assert_eq!(lock_meta(&pane.meta).lifecycle, Lifecycle::Starting);
+        lock_meta(&pane.meta).started_at = Instant::now() - STARTING_GRACE;
+        assert_eq!(lock_meta(&pane.meta).lifecycle, Lifecycle::Running);
+    }
+
+    #[test]
+    fn history_reply_fits_the_response_cap() {
+        let mut vt = Vt::new(vt::DEFAULT_COLS, vt::DEFAULT_ROWS);
+        let line = format!("{}\r\n", "\"\\\u{20ac}".repeat(39));
+        for _ in 0..3000 {
+            vt.feed(line.as_bytes());
+        }
+        let (small, cut) = fit_lines(vt.history_lines(), 4096);
+        assert!(cut);
+        assert!(serde_json::to_vec(&small).unwrap().len() <= 4096);
+        assert_eq!(small.last(), vt.history_lines().last(), "newest lines were dropped");
+        let (lines, _) = fit_lines(vt.history_lines(), READ_BUDGET);
+        let reply = json!({"id": 1, "result": {"lines": lines, "truncated": true}});
+        assert!(serde_json::to_vec(&reply).unwrap().len() < MAX_RESPONSE_BYTES);
+        let (all, cut) = fit_lines(vec!["a".into(), "b".into()], 1000);
+        assert!(!cut);
+        assert_eq!(all, vec!["a".to_string(), "b".to_string()]);
     }
 }

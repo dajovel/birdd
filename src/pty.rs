@@ -364,7 +364,39 @@ pub fn kill_ladder(pid: i32) -> Option<i32> {
     wait_for(pid, Duration::from_secs(2))
 }
 
-fn signal_group(pid: i32, sig: i32) -> io::Result<()> {
+/// The same SIGHUP, SIGTERM, SIGKILL ladder, but every signal goes through
+/// `send`, which decides (under the caller's own lock) whether the process
+/// is still the one it started, and `reaped` is the only reaper. When `send`
+/// refuses, no signal is sent and the ladder stops. Returns whether the
+/// process has been reaped.
+pub fn stop_ladder(mut send: impl FnMut(i32) -> bool, mut reaped: impl FnMut() -> bool) -> bool {
+    let steps = [
+        (libc::SIGHUP, KILL_STEP),
+        (libc::SIGTERM, KILL_STEP),
+        (libc::SIGKILL, Duration::from_secs(2)),
+    ];
+    for (sig, budget) in steps {
+        if reaped() {
+            return true;
+        }
+        if !send(sig) {
+            return reaped();
+        }
+        let start = Instant::now();
+        loop {
+            if reaped() {
+                return true;
+            }
+            if start.elapsed() >= budget {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    reaped()
+}
+
+pub fn signal_group(pid: i32, sig: i32) -> io::Result<()> {
     if pid <= 0 {
         return Err(io::Error::other("refusing to signal an unspecified process"));
     }
@@ -478,6 +510,29 @@ mod tests {
     #[test]
     fn kill_step_is_a_quarter_second() {
         assert_eq!(KILL_STEP, Duration::from_millis(250));
+    }
+
+    #[test]
+    fn stop_ladder_sends_nothing_when_refused() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut asked = 0;
+        let reaped = stop_ladder(
+            |_| {
+                asked += 1;
+                false
+            },
+            || false,
+        );
+        assert!(!reaped);
+        assert_eq!(asked, 1, "ladder kept going after a refusal");
+        assert!(child.try_wait().unwrap().is_none(), "refused ladder still signalled");
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]

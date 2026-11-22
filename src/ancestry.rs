@@ -75,6 +75,28 @@ pub fn ancestors(pid: i32) -> Vec<i32> {
     out
 }
 
+/// Self first, then parents, each with its process start time (seconds).
+/// A spooled report stores these so a later drain can tell a recycled pid
+/// from the original process.
+pub fn ancestors_with_start(pid: i32) -> Vec<(i32, u64)> {
+    ancestors(pid)
+        .into_iter()
+        .filter_map(|p| proc_info(p).map(|info| (p, info.start_sec)))
+        .filter(|(_, start)| *start != 0)
+        .collect()
+}
+
+/// Keep only pids that still name the same process (pid and start time).
+pub fn still_same(entries: &[(i32, u64)]) -> Vec<i32> {
+    entries
+        .iter()
+        .filter(|(pid, start)| {
+            *start != 0 && proc_info(*pid).is_some_and(|info| info.start_sec == *start)
+        })
+        .map(|(pid, _)| *pid)
+        .collect()
+}
+
 pub fn cpu_ns(pid: i32) -> Option<u64> {
     if pid <= 0 {
         return None;
@@ -108,5 +130,16 @@ mod tests {
         let chain = ancestors(pid);
         assert_eq!(chain.first().copied(), Some(pid));
         assert!(chain.len() >= 2);
+    }
+
+    #[test]
+    fn still_same_drops_a_start_time_mismatch() {
+        let pid = std::process::id() as i32;
+        let start = proc_info(pid).unwrap().start_sec;
+        let with = ancestors_with_start(pid);
+        assert_eq!(with.first().copied(), Some((pid, start)));
+        assert_eq!(still_same(&[(pid, start)]), vec![pid]);
+        assert!(still_same(&[(pid, start + 1000)]).is_empty());
+        assert!(still_same(&[(pid, 0)]).is_empty());
     }
 }

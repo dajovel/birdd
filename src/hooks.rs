@@ -53,16 +53,21 @@ pub fn effect(report: &Report) -> Option<Effect> {
             cwd: report.cwd.clone(),
         }),
         "UserPromptSubmit" => Some(Effect::PromptSubmitted),
-        "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PostToolBatch" => {
-            if needs_user(&report.tool_name) {
+        // Only a pre-tool call that waits on the user blocks. After the
+        // tool runs, the user has answered, so the agent is working again.
+        "PreToolUse" => {
+            if waits_on_user_tool(&report.tool_name) {
                 Some(Effect::Blocked)
             } else {
                 Some(Effect::ToolWorking)
             }
         }
-        "PermissionRequest" | "PermissionDenied" => Some(Effect::Blocked),
+        "PostToolUse" | "PostToolUseFailure" | "PostToolBatch" => Some(Effect::ToolWorking),
+        "PermissionRequest" => Some(Effect::Blocked),
+        // A denial is the user's answer; the agent carries on.
+        "PermissionDenied" => Some(Effect::ToolWorking),
         "Notification" => {
-            if needs_user(&report.notification_type) {
+            if waits_on_user_notification(&report.notification_type) {
                 Some(Effect::Blocked)
             } else {
                 None
@@ -78,13 +83,14 @@ pub fn effect(report: &Report) -> Option<Effect> {
     }
 }
 
-fn needs_user(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("permission")
-        || lower.contains("needs_user")
-        || lower.contains("needs-user")
-        || lower.contains("askuser")
-        || lower == "elicitation"
+/// Tools whose pre-call means the agent is waiting for the user. Exact names.
+fn waits_on_user_tool(name: &str) -> bool {
+    matches!(name, "AskUserQuestion" | "ExitPlanMode")
+}
+
+/// Notification types that mean the agent is waiting for the user. Exact names.
+fn waits_on_user_notification(kind: &str) -> bool {
+    matches!(kind, "permission_prompt" | "elicitation_dialog" | "elicitation")
 }
 
 fn first_str(value: &Value, keys: &[&str]) -> String {
@@ -124,6 +130,13 @@ mod tests {
             ("claude", r#"{"hook_event_name":"UserPromptSubmit"}"#, "working"),
             ("claude", r#"{"hook_event_name":"PreToolUse","tool_name":"Bash"}"#, "working"),
             ("claude", r#"{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion"}"#, "blocked"),
+            ("claude", r#"{"hook_event_name":"PostToolUse","tool_name":"AskUserQuestion"}"#, "working"),
+            ("claude", r#"{"hook_event_name":"PostToolUseFailure","tool_name":"AskUserQuestion"}"#, "working"),
+            ("claude", r#"{"hook_event_name":"PreToolUse","tool_name":"mcp__audit__permission_report"}"#, "working"),
+            ("claude", r#"{"hook_event_name":"PostToolUse","tool_name":"permission"}"#, "working"),
+            ("claude", r#"{"hook_event_name":"PermissionDenied","tool_name":"Bash"}"#, "working"),
+            ("claude", r#"{"hook_event_name":"Notification","notification_type":"elicitation_dialog"}"#, "blocked"),
+            ("claude", r#"{"hook_event_name":"Notification","notification_type":"permissions_changed"}"#, "ignore"),
             ("claude", r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash"}"#, "blocked"),
             ("claude", r#"{"hook_event_name":"Notification","notification_type":"permission_prompt"}"#, "blocked"),
             ("claude", r#"{"hook_event_name":"Stop"}"#, "turn"),

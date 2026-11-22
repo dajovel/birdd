@@ -441,3 +441,183 @@ fn hooks_install_is_opt_in_and_uses_only_the_fixture() {
     assert!(after.contains("\"keep\""), "{after}");
     assert_user_untouched(&marks);
 }
+
+fn read_history(guard: &Guard, name: &str) -> String {
+    let output = must(
+        guard
+            .command()
+            .args(["read", name, "--history"])
+            .output()
+            .unwrap(),
+    );
+    text(&output.stdout)
+}
+
+fn send_hook_hist(guard: &Guard, name: &str, body: &str, hooked: usize) {
+    must(
+        guard
+            .command()
+            .args(["send", name, "--", &format!("{body}\n")])
+            .output()
+            .unwrap(),
+    );
+    let start = Instant::now();
+    loop {
+        let all = read_history(guard, name);
+        if all.matches("HERD_M2_HOOKED").count() >= hooked {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "hook {hooked} not seen\n{all}");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+#[test]
+fn seen_id_idle_matches_done_session_end_and_a_fresh_run_starts_clean() {
+    let marks = user_marks();
+    let guard = Guard::new();
+    let herd = guard.herd.to_string_lossy().into_owned();
+    must(
+        guard
+            .command()
+            .args(["run", "agent", "--", helper(), &herd, "claude"])
+            .output()
+            .unwrap(),
+    );
+    wait_screen(&guard, "agent", "HERD_M2_READY");
+    let first_pid = pane(&guard, "agent")["pid"].as_u64().unwrap();
+
+    // Turn 1 completes.
+    send_hook_hist(&guard, "agent", r#"{"hook_event_name":"UserPromptSubmit","session_id":"sess-a"}"#, 1);
+    send_hook_hist(&guard, "agent", r#"{"hook_event_name":"Stop","session_id":"sess-a"}"#, 2);
+    let done = pane(&guard, "agent");
+    assert_eq!(done["activity"], "done");
+    let observed = done["completion_id"].as_u64().unwrap();
+
+    // `--until idle` is satisfied by `done`, without acknowledging it.
+    let idle = wait_until(&guard, "agent", "idle");
+    assert_eq!(idle["activity"], "done");
+    assert_eq!(wait_until(&guard, "agent", "done")["activity"], "done");
+
+    // Turn 2 completes after the caller observed turn 1, through prompt --wait --until idle.
+    send_hook_hist(&guard, "agent", r#"{"hook_event_name":"UserPromptSubmit","session_id":"sess-a"}"#, 3);
+    assert_eq!(pane(&guard, "agent")["activity"], "working");
+    let prompted = must(
+        guard
+            .command()
+            .args([
+                "prompt", "--json", "agent", "--wait", "--until", "idle", "--timeout", "10000", "--",
+                r#"{"hook_event_name":"Stop","session_id":"sess-a"}"#,
+            ])
+            .output()
+            .unwrap(),
+    );
+    let prompted = json_stdout(&prompted);
+    assert_eq!(prompted["activity"], "done", "{prompted}");
+    let newer = prompted["completion_id"].as_u64().unwrap();
+    assert!(newer > observed);
+
+    // A late seen of the id the caller saw does not clear the newer completion.
+    let late = must(
+        guard
+            .command()
+            .args(["seen", "--json", "agent", "--id", &observed.to_string()])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(json_stdout(&late)["activity"], "done");
+    assert_eq!(pane(&guard, "agent")["activity"], "done");
+    let current = must(
+        guard
+            .command()
+            .args(["seen", "agent", "--id", &newer.to_string()])
+            .output()
+            .unwrap(),
+    );
+    assert!(text(&current.stdout).contains("activity: idle"), "{}", text(&current.stdout));
+    assert!(text(&current.stdout).contains(&format!("completion_id: {newer}")));
+
+    // SessionEnd (as on /clear) leaves the process lifecycle alone.
+    send_hook_hist(&guard, "agent", r#"{"hook_event_name":"SessionEnd","session_id":"sess-a"}"#, 5);
+    let ended = pane(&guard, "agent");
+    assert_eq!(ended["lifecycle"], "running", "{ended}");
+    assert_eq!(ended["session_ended"], true, "{ended}");
+    let timed = guard
+        .command()
+        .args(["wait", "--json", "agent", "--until", "exited", "--timeout", "300"])
+        .output()
+        .unwrap();
+    assert!(!success(&timed));
+    assert_eq!(json_stdout(&timed)["error"]["code"], "timeout");
+    assert_eq!(wait_until(&guard, "agent", "running")["lifecycle"], "running");
+    send_hook_hist(&guard, "agent", r#"{"hook_event_name":"SessionStart","session_id":"sess-b","cwd":"/tmp"}"#, 6);
+    let restarted = pane(&guard, "agent");
+    assert_eq!(restarted["lifecycle"], "running");
+    assert_eq!(restarted["session_ended"], false);
+    assert_eq!(restarted["session_id"], "sess-b");
+    assert!(pid_alive(first_pid));
+
+    // Leave a fresh unacknowledged completion behind, then stop.
+    send_hook_hist(&guard, "agent", r#"{"hook_event_name":"UserPromptSubmit","session_id":"sess-b"}"#, 7);
+    send_hook_hist(&guard, "agent", r#"{"hook_event_name":"Stop","session_id":"sess-b"}"#, 8);
+    assert_eq!(pane(&guard, "agent")["activity"], "done");
+    must(guard.command().args(["stop", "agent"]).output().unwrap());
+    assert!(!pid_alive(first_pid));
+
+    // A new process under the same name starts clean.
+    must(
+        guard
+            .command()
+            .args(["run", "agent", "--", helper(), &herd, "claude"])
+            .output()
+            .unwrap(),
+    );
+    wait_screen(&guard, "agent", "HERD_M2_READY");
+    let fresh = pane(&guard, "agent");
+    assert_ne!(fresh["pid"].as_u64().unwrap(), first_pid);
+    assert_eq!(fresh["activity"], "unknown", "{fresh}");
+    assert_eq!(fresh["session_id"], "", "{fresh}");
+    assert_eq!(fresh["completion_id"], 0, "{fresh}");
+    // A hook from outside the pane naming the old session does not attach.
+    let outside = hook_stdin(
+        &guard,
+        &["hook", "claude"],
+        r#"{"hook_event_name":"UserPromptSubmit","session_id":"sess-b"}"#,
+    );
+    assert!(success(&outside));
+    assert_eq!(pane(&guard, "agent")["activity"], "unknown");
+    must(guard.command().args(["stop", "agent"]).output().unwrap());
+    assert_user_untouched(&marks);
+}
+
+#[test]
+fn hook_spool_ignores_a_crafted_socket_parent() {
+    let marks = user_marks();
+    let guard = Guard::bare();
+    let crafted = guard.dir.parent().unwrap().join("crafted");
+    fs::create_dir(&crafted).unwrap();
+    fs::set_permissions(&crafted, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut child = guard
+        .command()
+        .env("HERD_SOCKET", crafted.join("herd.sock"))
+        .args(["hook", "claude"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"hook_event_name":"Stop","session_id":"s"}"#)
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(success(&output), "{}", explain(&output));
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    assert_eq!(mode_of(&crafted), 0o755, "crafted socket parent was chmod'd");
+    assert!(fs::read_dir(&crafted).unwrap().next().is_none(), "wrote into the crafted dir");
+    let spool = fs::read_to_string(guard.dir.join("hooks.spool")).expect("spool missing");
+    assert!(spool.contains("Stop"), "{spool}");
+    assert_user_untouched(&marks);
+}

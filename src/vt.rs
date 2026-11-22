@@ -9,6 +9,8 @@ pub const DEFAULT_COLS: usize = 120;
 pub const DEFAULT_ROWS: usize = 40;
 pub const SCROLLBACK_ROWS: usize = 2_000;
 pub const SCROLLBACK_BYTES: usize = 3 * 1024 * 1024;
+/// Most CSI parameters kept for one sequence. Past this the sequence is ignored.
+pub const MAX_CSI_PARAMS: usize = 32;
 
 const FLAG_BOLD: u8 = 1;
 const FLAG_UNDERLINE: u8 = 2;
@@ -310,7 +312,11 @@ impl Vt {
                 );
             }
             b';' => {
-                self.csi_params.push(self.csi_current);
+                if self.csi_params.len() < MAX_CSI_PARAMS {
+                    self.csi_params.push(self.csi_current);
+                } else {
+                    self.csi_ignore = true;
+                }
                 self.csi_current = None;
             }
             b'?' if self.csi_params.is_empty() && self.csi_current.is_none() && !self.csi_private => {
@@ -319,7 +325,11 @@ impl Vt {
             0x3c..=0x3f => self.csi_ignore = true,
             0x20..=0x2f => self.csi_ignore = true,
             0x40..=0x7e => {
-                self.csi_params.push(self.csi_current);
+                if self.csi_params.len() < MAX_CSI_PARAMS {
+                    self.csi_params.push(self.csi_current);
+                } else {
+                    self.csi_ignore = true;
+                }
                 let params = std::mem::take(&mut self.csi_params);
                 let private = self.csi_private;
                 let ignore = self.csi_ignore;
@@ -921,6 +931,23 @@ mod tests {
         let mut vt = Vt::with_caps(4, 1, 50, std::mem::size_of::<Cell>() * 4);
         vt.feed(b"a\r\nb\r\nc\r\n");
         assert!(vt.scrollback.len() <= 1);
+    }
+
+    #[test]
+    fn huge_csi_parameter_run_is_capped_and_ignored() {
+        let mut vt = Vt::new(20, 4);
+        vt.feed(b"ab");
+        let mut flood = b"\x1b[".to_vec();
+        flood.extend(std::iter::repeat(b';').take(1_000_000));
+        vt.feed(&flood);
+        assert!(vt.csi_params.len() <= MAX_CSI_PARAMS, "{}", vt.csi_params.len());
+        assert!(vt.csi_params.capacity() <= 4 * MAX_CSI_PARAMS);
+        // The final byte would home the cursor; the oversized sequence is dropped.
+        vt.feed(b"H");
+        assert_eq!(vt.cursor(), (0, 2));
+        assert!(vt.csi_params.is_empty());
+        vt.feed(b"c\x1b[1;1Hz");
+        assert_eq!(visible(&vt)[0], "zbc");
     }
 
     #[test]
