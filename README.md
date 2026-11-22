@@ -7,6 +7,9 @@ Milestone 1 speaks protocol version 1 over one local Unix socket. There is no TC
 ## Commands
 
 ```
+herd enable
+herd disable
+herd status
 herd run <name> [--cwd PATH] -- <cmd> [args...]
 herd list
 herd get <name>
@@ -18,9 +21,16 @@ herd wait <name> [--until STATE] [--timeout MS]
 herd stop <name>
 herd daemon start|stop|status
 herd socket-path
+herd help --agent
 ```
 
-`herd` starts the `herdd` binary that sits next to it when the socket is not live. Closing the CLI does not stop a pane. Only `herd stop`, or the pane process exiting, ends it.
+Herd is off until `herd enable`. The flag is `$XDG_CONFIG_HOME/herd/config.json`, or `~/.config/herd/config.json` when `XDG_CONFIG_HOME` is unset. A missing file, a missing `enabled` field, or `"enabled": false` means disabled. The directory is mode `0700` and the file is mode `0600`. The file stores only that flag.
+
+`herd enable` turns the flag on and does not spawn panes. `herd disable` turns it off for new work and does not kill panes that are already running. `herd run`, `herd send`, `herd prompt`, `herd keys`, and `herd daemon start` then fail with `disabled`. `list`, `read`, and `stop` can still talk to a daemon that is already up. `herd status` prints the flag, whether `herdd` is running, and the socket path, and it does not start the daemon.
+
+When Herd is enabled, `herd` starts the `herdd` binary that sits next to it when the socket is not live. Closing the CLI does not stop a pane. Only `herd stop`, or the pane process exiting, ends it.
+
+`herd help --agent` prints the agent guide. The same text is `AGENTS.md`.
 
 `herd read` prints the visible screen with trailing blank lines removed. `--history` adds scrollback. `--lines N` keeps the last N non-empty lines of the selected view. `--json` adds size, cursor, and title.
 

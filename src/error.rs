@@ -34,4 +34,5 @@ pub mod code {
     pub const SPAWN_FAILED: &str = "spawn_failed";
     pub const PEER_REJECTED: &str = "peer_rejected";
     pub const TOO_LARGE: &str = "too_large";
+    pub const DISABLED: &str = "disabled";
 }

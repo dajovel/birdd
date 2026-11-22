@@ -2,7 +2,7 @@
 
 Date: 22 November 2026, Europe/Zurich. Design for implementation. No SSH. Clean-room (no herdr source, manifests, or regexes). This replaces the earlier status-only and attach-TUI plans.
 
-**Approved to start.** Rust work lives in a new local repo at `~/herd` (no GitHub remote, no push). Neovim work, later, lives in the existing Neovim config repo on a **new branch off current `main`**, never based on or merged into `her6-floating-windows`. This run implements **Milestone 1 only**.
+**Approved to start.** Rust work lives in a new local repo at `~/herd` (no GitHub remote, no push). Neovim work, later, lives in the existing Neovim config repo on a **new branch off current `main`** (not branched from `her6-floating-windows`). It will depend on the her6 floating pane and Space f W page **once her6 is merged into main**; rebase onto that main, and do not bind new keys. This run implements Milestone 1 and the section 10 follow-up (toggle + agent guide).
 
 ## Goal
 
@@ -163,7 +163,7 @@ Assumes Rust 1.100 stable via `~/.cargo/bin` (already installed user-locally wit
 | **1** | **Headless core (this run)** | `~/herd` repo; `herdd` + `herd`; libc PTY spawn; original VT subset; socket 0600 + peer uid; `run` / `list` / `read` / `send` / `stop`; auto-start daemon; tests listed below; local commit. | **2–4 days** (a thin vertical slice can land in one focused day if the VT is kept small) |
 | 2 | Prompt, keys, wait, status hooks | `prompt` + Enter, `keys`, `wait`, hook helper + Claude mapping, done/seen, `herd seen`. | 2–3 days |
 | 3 | Hardening | Kill-ladder tests, canary log test, resize, alt-screen fidelity, stale sockets, pid reuse, scrollback caps, no-network lockfile test. | 1–2 days |
-| 4 | Neovim status list | New branch off `main` (suggested `herd-panes`), not `her6-floating-windows`. Lua client, list float/split, subscribe, mark seen. No embedded terminal. | 1.5–2 days |
+| 4 | Neovim status list | New branch off `main` (suggested `herd-panes`). After `her6-floating-windows` is merged to main, rebase and hook Space f H plus the herdr box on Space f W: OFF (default) keeps real herdr; ON uses Herd in those same slots. No new keymaps without approval. | 1.5–2 days |
 | 5 | Optional attach-in-existing-tab | `herd attach` raw tty for a tab the user already has. Only if still wanted. | 1 day |
 
 **Out of scope until separately approved:** SSH/remote, LaunchAgent, sending from Herd into Ghostty/iTerm focus, copying herdr detection tables, Apache-only crates, a Herd TUI window, Linux/Windows.
@@ -198,3 +198,78 @@ Manual smoke after tests (throwaway, then `stop` and no leftover processes): `ru
 - Report the commit hash, test results, and a short transcript of the smoke test.
 
 This file is the working spec for Milestone 1 and the map for later milestones.
+
+
+## 10. Additions (22 November 2026, 17:13–17:14 CET) — feature toggle and agent guide
+
+Milestone 1 core landed as commit `f6fc6de`. These additions are a short follow-up commit on the same `~/herd` repo (toggle + agent guide in the CLI). Neovim work stays on a later branch. **No Neovim keymap changes without explicit approval.**
+
+### 10.1 On/off toggle (for testing)
+
+A single user-level flag turns the whole Herd feature off and on again.
+
+**Default is OFF.** A missing config file, a missing `enabled` field, or `"enabled": false` all mean disabled. Fresh install does nothing until `herd enable`. This is so existing herdr workflows stay untouched until the user opts in.
+
+**CLI (implement now):**
+
+| Command | Effect |
+|---|---|
+| `herd disable` | Persist `enabled=false`. Do not auto-start `herdd`. If a daemon is already running, do **not** kill live panes; print that Herd is disabled for new work and that Neovim will use herdr again. `herd run`, `herd send`, `herd prompt`, `herd keys`, and `herd daemon start` must fail with a clear `disabled` error. `herd list` / `herd read` / `herd stop` may still work against an already-running daemon so the user can inspect or wind down panes. |
+| `herd enable` | Persist `enabled=true`. Auto-start and normal commands work again. Does not itself spawn panes. |
+| `herd status` | Print enabled/disabled, whether `herdd` is running, and the socket path. |
+
+**Config:** a small JSON file in the user config dir (`$XDG_CONFIG_HOME/herd/config.json`, or `~/.config/herd/config.json` when XDG is unset). Example: `{ "enabled": false }`. If the file is missing, treat as **disabled**. `herd enable` / `herd disable` rewrite only this flag, atomically, and do not put a personal name or home path in the file. Modes 0700 / 0600 as with other Herd state.
+
+**Daemon:** on startup, if `enabled` is false or unset, exit immediately with a clear error and do not bind the socket or spawn panes. Auto-start from the CLI must also check the flag first.
+
+**Neovim (later branch; reuse existing keys, do not add new ones without approval):**
+
+- Create a **new branch off current `main`**, not off `her6-floating-windows`.
+- **Dependency:** once `her6-floating-windows` is merged into `main`, this branch rebases (or merges) that work. The Space f H floating pane and the herdr box on the Space f W floating-windows page come from her6. Until that merge, the integration cannot hook those slots on a clean `main`. Note this dependency in the Neovim commit message and in a short comment at the integration point; do not cherry-pick or base the branch on her6 ahead of the merge unless asked.
+- **When Herd is OFF (the default):** Space f H and the herdr box on the Space f W page keep driving the **existing real herdr** floating pane. No Herd socket, no auto-start of `herdd`.
+- **When Herd is ON:** those **same slots** (Space f H, and the herdr box on Space f W) use Herd instead of herdr — same keys, different backend (Herd status list / `herd` CLI, not a Herd terminal UI).
+- Feature toggle in Neovim is by command only until a keymap is approved: `:HerdEnable`, `:HerdDisable`, `:HerdToggle`, `:HerdStatus` (shell out to the `herd` CLI). **Do not bind a new key** for the toggle. **Do not change** Space f H or Space f W; they stay as they are and only the backend behind them switches with the flag.
+
+**Proposed Neovim commands — for approval as commands, not new keymaps:**
+
+| Item | Proposal | Notes |
+|---|---|---|
+| Enable | `:HerdEnable` | Calls `herd enable`. After this, Space f H / the Space f W herdr box use Herd. |
+| Disable | `:HerdDisable` | Calls `herd disable`. Those keys fall back to herdr. |
+| Toggle feature | `:HerdToggle` | Flips the flag. |
+| Status | `:HerdStatus` | Calls `herd status`. |
+| New feature-toggle keymap | **none** | Do not add one unless approved. |
+| New panes-list keymap | **none** | Reuse Space f H and the Space f W herdr box. Do not add `<Space>fh` or change existing maps. |
+
+Tests: with no config file, `daemon start` and `run` fail `disabled` and no socket appears; `herd enable` then `run` / `list` / `stop` work; `herd disable` while a pane is live → pane is still listed and can be `stop`ped, but `run` of a new name fails; enable again restores `run`.
+
+### 10.2 Agent-facing instructions
+
+Add a concise guide so another local agent (or the user) can drive Herd without reading the full plan.
+
+**Files in `~/herd` (committed, no personal name or home path):**
+
+- `AGENTS.md` — short, at the repo root (this is what most agents look for).
+- `docs/agent-guide.md` — the same text, or a stub that points at `AGENTS.md`.
+
+**CLI:** `herd help --agent` prints that document to stdout (read from a path compiled in or shipped next to the binary; if missing, print a built-in copy of the same text).
+
+**The guide must cover, with copy-pasteable examples:**
+
+- How to discover Herd: `herd status`, `herd socket-path`, `herd list` / `herd list --json`.
+- How to read a pane: `herd read <name>`, `herd read <name> --history --lines 200`, `--json`.
+- How to send a prompt or raw text: `herd prompt <name> --wait --until idle -- "…"`, `herd send <name> -- "…"`, `herd keys <name> Enter`.
+- How to wait and stop: `herd wait <name> --until done --timeout 60000`, `herd stop <name>` (only when asked).
+- How to start a pane: `herd run <name> [--cwd PATH] -- <cmd> [args…]` (argv only, never `sh -c` with untrusted names).
+- That the user already has a terminal; Herd has no visible terminal UI; `herd read` is the attach-free view.
+- That other same-uid agents may use the same CLI.
+
+**Safety rules in the guide:**
+
+- Never send Escape to an agent pane unless the user clearly asked for that key.
+- Do not `herd stop` (or otherwise kill) an agent you were not asked to stop, especially someone else's pane.
+- Do not put secrets, tokens, or prompt content into log-facing arguments; do not ask Herd to log screen dumps. Herd itself must not log send/prompt payloads.
+- Check `herd status` first; if Herd is disabled, stop and say so rather than fighting the flag.
+- Do not add remotes, push, or edit the Neovim config unless asked.
+
+No keymaps are added as part of this section.

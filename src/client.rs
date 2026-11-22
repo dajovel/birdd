@@ -167,6 +167,7 @@ fn static_code(code_name: &str) -> &'static str {
         "spawn_failed" => code::SPAWN_FAILED,
         "peer_rejected" => code::PEER_REJECTED,
         "too_large" => code::TOO_LARGE,
+        "disabled" => code::DISABLED,
         _ => code::INVALID_REQUEST,
     }
 }
