@@ -885,6 +885,12 @@ fn attach_input(pane: &Pane, conn: &mut Conn, attach_id: u64, writable: bool) {
     let mut tmp = [0u8; 16 * 1024];
     let mut gate = EnabledGate::new();
     loop {
+        // Every pass, whatever arrived (input, resize, half a frame, or
+        // nothing): a disable or a dropped writer ends the attach here,
+        // so a client that keeps sending cannot keep it open.
+        if !gate.still() || !attach_listed(pane, attach_id) {
+            return;
+        }
         while let Some((kind, payload)) = frames.next_frame() {
             match kind {
                 attach::FRAME_INPUT => {
@@ -925,15 +931,14 @@ fn attach_input(pane: &Pane, conn: &mut Conn, attach_id: u64, writable: bool) {
             Err(err)
                 if err.kind() == std::io::ErrorKind::WouldBlock
                     || err.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                let listed = lock_attach(&pane.attach).list.iter().any(|a| a.id == attach_id);
-                if !listed || !gate.still() {
-                    return;
-                }
-            }
+            {}
             Err(_) => return,
         }
     }
+}
+
+fn attach_listed(pane: &Pane, attach_id: u64) -> bool {
+    lock_attach(&pane.attach).list.iter().any(|a| a.id == attach_id)
 }
 
 fn attach_writer(
