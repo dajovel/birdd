@@ -17,7 +17,7 @@ herd list --json
 
 `herd status` prints `enabled: true` or `enabled: false`, whether `herdd` is running, and the socket path. It does not start the daemon.
 
-`herd list` and `herd get` show lifecycle, activity, source, and confidence. Lifecycle is `starting`, `running`, or `exited`. Activity is `unknown`, `working`, `idle`, `blocked`, or `done`. Source `hook` is high confidence. Source `hint` is medium confidence and only distinguishes working from idle. Source `unknown` means there is no evidence yet. `unknown` is a real activity. Listing a pane does not acknowledge a completion.
+`herd list` and `herd get` show lifecycle, activity, source, and confidence. Lifecycle is `starting`, `running`, or `exited`, and follows the process only. A pane is `starting` until its first output or one second after spawn, then `running`. It is `exited` only after the process has been reaped. Activity is `unknown`, `working`, `idle`, `blocked`, or `done`. Source `hook` is high confidence. Source `hint` is medium confidence and only distinguishes working from idle. Source `unknown` means there is no evidence yet. `unknown` is a real activity. Listing a pane does not acknowledge a completion.
 
 ## Read
 
@@ -35,7 +35,7 @@ herd prompt NAME --wait --until quiet -- "text"
 herd keys NAME Enter
 ```
 
-`send` writes the argument as given and does not add a newline. `prompt` writes the text and then Enter.
+`send` writes the argument as given and does not add a newline. `prompt` writes the text and then Enter. When the program has bracketed paste on, `prompt` wraps the text in paste markers, so an embedded newline or CR is pasted, not submitted. `prompt --wait --until quiet` waits for output after the prompt, then for output to settle.
 
 ## Wait, done, and seen
 
@@ -45,18 +45,19 @@ herd wait NAME --until working --timeout 60000
 herd wait NAME --until idle --timeout 60000
 herd wait NAME --until blocked --timeout 60000
 herd wait NAME --until done --timeout 60000
+herd seen NAME --id N
 herd seen NAME
 herd seen --all
 herd stop NAME
 ```
 
-`--until` also accepts `quiet` and `running`. `quiet` means output has settled, or the process has exited. It does not mean the agent is idle. `--timeout` is milliseconds, at most 120000. A miss fails with `timeout`.
+`--until` also accepts `quiet` and `running`. `quiet` means output has settled, or the process has exited. It does not mean the agent is idle. `--until idle` also matches `done`, because a finished turn is idle. Use `--until done` when you need an unacknowledged completion. `--timeout` is milliseconds, at most 120000. A miss fails with `timeout`.
 
-`done` is a hook report that the main agent went from working or blocked to idle, and that completion has not been acknowledged. Silence, a CPU drop, a hint, or the process exiting does not create `done`. An agent that starts out idle is not `done`. Exit is lifecycle `exited`. A recorded completion stays recorded on its own.
+`done` is a hook report that the main agent went from working or blocked to idle, and that completion has not been acknowledged. Silence, a CPU drop, a hint, or the process exiting does not create `done`. An agent that starts out idle is not `done`. Exit is lifecycle `exited`. A recorded completion stays recorded on its own. A `SessionEnd` hook sets `session_ended: true` but does not change lifecycle; `/clear` ends one session and starts another while the process keeps running, and `wait --until exited` still waits for the process.
 
-`herd seen NAME` acknowledges the completion id from the pane you just observed. `herd seen --all` acknowledges each current completion. A new user prompt clears `done`. A late seen of an older completion does not clear a newer one.
+`herd seen NAME --id N` acknowledges completion `N`, the `completion_id` you read from `list`, `get`, `wait`, or `prompt --wait`. Prefer it: a newer completion that arrived after you looked stays `done`. `herd seen NAME` without `--id` acknowledges whatever completion is current. `herd seen --all` acknowledges each current completion. A new user prompt clears `done`. A late seen of an older completion does not clear a newer one.
 
-Run `herd stop` only when the user asked you to stop that pane. Leave panes you were not asked to stop, including someone else's pane.
+Run `herd stop` only when the user asked you to stop that pane. Stopping a pane that already exited sends no signal. Leave panes you were not asked to stop, including someone else's pane.
 
 ## Hooks
 
@@ -81,11 +82,11 @@ herd run NAME --cwd /tmp -- /usr/bin/env
 
 Pass an argv list after `--`. Keep untrusted names out of `sh -c`.
 
-`herd run`, `herd send`, `herd prompt`, `herd keys`, and `herd daemon start` fail with `disabled` while the flag is off. `herd list`, `herd read`, `herd wait`, `herd seen`, and `herd stop` can still reach a daemon that is already running, so live panes can be inspected and wound down. `herd disable` does not kill those panes. While Herd is disabled, Neovim uses herdr again.
+`herd run`, `herd send`, `herd prompt`, `herd keys`, and `herd daemon start` fail with `disabled` while the flag is off. The daemon enforces this too, so a direct socket client cannot bypass it. `herd list`, `herd read`, `herd wait`, `herd seen`, and `herd stop` can still reach a daemon that is already running, so live panes can be inspected and wound down. `herd disable` does not kill those panes. While Herd is disabled, Neovim uses herdr again.
 
 ## After a restart
 
-`herdd` keeps the screen in memory. When the daemon exits, the PTY closes. The process and the screen are gone. A small state file remembers pane names, completion marks, and the last hook session id and cwd. It does not remember the screen or a live process. After `herd daemon start`, those names show as lifecycle `exited` with pid 0. Herd does not resurrect the process. A later process can pick up a remembered name only after its pid and start time match.
+`herdd` keeps the screen in memory. When the daemon exits, the PTY closes. The process and the screen are gone. A small state file remembers pane names, completion marks, and the last hook session id and cwd. It does not remember the screen or a live process. After `herd daemon start`, those names show as lifecycle `exited` with pid 0. Herd does not resurrect the process. A later process can pick up a remembered name's marks only after its pid and start time match. A fresh `herd run NAME` reusing a remembered name starts clean: not `done`, no inherited session id.
 
 ## Safety
 

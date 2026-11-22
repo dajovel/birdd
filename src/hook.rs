@@ -25,7 +25,7 @@ pub fn ingest(args: &[String]) {
     if hooks::effect(&report).is_none() {
         return;
     }
-    let chain = ancestry::ancestors(std::process::id() as i32);
+    let chain = ancestry::ancestors_with_start(std::process::id() as i32);
     if let Some(socket) = socket_path() {
         let params = json!({
             "kind": report.kind,
@@ -38,11 +38,9 @@ pub fn ingest(args: &[String]) {
         if client::call_socket(&socket, "hook.report", params, Duration::from_millis(800)).is_ok() {
             return;
         }
-        if let Some(runtime) = socket.parent() {
-            let _ = spool::append(runtime, &report, &chain);
-            return;
-        }
     }
+    // Spool only into the real runtime directory. `HERD_SOCKET` names a
+    // socket to try; its parent is never created, chmod'd, or written.
     if let Ok(runtime) = runtime::runtime_dir() {
         let _ = spool::append(&runtime, &report, &chain);
     }

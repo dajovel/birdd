@@ -2,7 +2,9 @@
 
 use serde_json::Value;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -143,6 +145,7 @@ fn run_list_read_send_stop_and_cli_exit_leaves_the_pane() {
             .output()
             .unwrap(),
     );
+    let _ = wait_read(&guard, "pane", "HERD_M1_READY");
 
     let listed = must(guard.command().args(["list", "--json"]).output().unwrap());
     let panes = json_stdout(&listed);
@@ -571,7 +574,8 @@ fn enable_disable_round_trip_keeps_a_live_pane() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|pane| pane["name"] == "again" && pane["lifecycle"] == "running"));
+        .any(|pane| pane["name"] == "again"
+            && (pane["lifecycle"] == "running" || pane["lifecycle"] == "starting")));
     must(guard.command().args(["stop", "again"]).output().unwrap());
 
     let status = must(guard.command().args(["status", "--json"]).output().unwrap());
@@ -715,4 +719,288 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+fn pane_json(guard: &Guard, name: &str) -> Value {
+    let listed = must(guard.command().args(["list", "--json"]).output().unwrap());
+    json_stdout(&listed)
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["name"] == name).cloned())
+        .unwrap_or_else(|| panic!("pane {name} missing\n{}", text(&listed.stdout)))
+}
+
+fn raw_call(socket: &Path, line: &str) -> Value {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.write_all(line.as_bytes()).unwrap();
+    stream.write_all(b"\n").unwrap();
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply).unwrap();
+    serde_json::from_str(&reply).unwrap_or_else(|err| panic!("{err}: {reply:?}"))
+}
+
+#[test]
+fn stop_on_an_exited_pane_sends_no_signal_and_reports_exit() {
+    let guard = Guard::new();
+    must(
+        guard
+            .command()
+            .args(["run", "brief", "--", "/usr/bin/true"])
+            .output()
+            .unwrap(),
+    );
+    let waited = must(
+        guard
+            .command()
+            .args(["wait", "--json", "brief", "--until", "exited", "--timeout", "5000"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(json_stdout(&waited)["lifecycle"], "exited");
+    let stopped = must(
+        guard
+            .command()
+            .args(["stop", "--json", "brief"])
+            .output()
+            .unwrap(),
+    );
+    let body = json_stdout(&stopped);
+    assert_eq!(body["lifecycle"], "exited");
+    assert_eq!(body["exit_code"], 0);
+    let log = fs::read_to_string(guard.dir.join("herdd.log")).unwrap_or_default();
+    assert!(!log.contains("event=pane_stop name=brief"), "exited pane was signalled\n{log}");
+}
+
+#[test]
+fn daemon_refuses_new_work_over_the_socket_while_disabled() {
+    let guard = Guard::new();
+    must(
+        guard
+            .command()
+            .args(["run", "live", "--", helper()])
+            .output()
+            .unwrap(),
+    );
+    let _ = wait_read(&guard, "live", "HERD_M1_READY");
+    must(guard.command().args(["disable"]).output().unwrap());
+    let socket = guard.dir.join("herd.sock");
+    let requests = [
+        r#"{"id":1,"method":"pane.spawn","params":{"name":"sneak","argv":["/bin/sh"],"cwd":"/"}}"#,
+        r#"{"id":2,"method":"pane.send_text","params":{"name":"live","text":"x\n"}}"#,
+        r#"{"id":3,"method":"pane.prompt","params":{"name":"live","text":"x"}}"#,
+        r#"{"id":4,"method":"pane.send_keys","params":{"name":"live","keys":["Enter"]}}"#,
+    ];
+    for request in requests {
+        let reply = raw_call(&socket, request);
+        assert_eq!(reply["error"]["code"], "disabled", "{request}: {reply}");
+    }
+    let listed = raw_call(&socket, r#"{"id":5,"method":"pane.list","params":{}}"#);
+    let names: Vec<&str> = listed["result"]["panes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["live"], "{listed}");
+    let read = raw_call(&socket, r#"{"id":6,"method":"pane.read","params":{"name":"live"}}"#);
+    assert!(read["result"]["lines"].is_array(), "{read}");
+    assert!(!read_text(&guard, "live").contains("HERD_M1_ECHO"), "disabled send reached the pane");
+    must(guard.command().args(["stop", "live"]).output().unwrap());
+}
+
+#[test]
+fn idle_connection_is_closed_after_the_read_timeout() {
+    let guard = Guard::new();
+    must(guard.command().args(["daemon", "start"]).output().unwrap());
+    let socket = guard.dir.join("herd.sock");
+    let stream = UnixStream::connect(&socket).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let start = Instant::now();
+    let mut reader = BufReader::new(stream);
+    let mut reply = String::new();
+    reader.read_line(&mut reply).unwrap();
+    let elapsed = start.elapsed();
+    let value: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(value["error"]["code"], "timeout", "{reply}");
+    assert!(elapsed >= Duration::from_secs(4), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
+    let mut rest = String::new();
+    assert_eq!(reader.read_line(&mut rest).unwrap(), 0, "connection stayed open");
+    must(guard.command().args(["list"]).output().unwrap());
+}
+
+#[test]
+fn connection_cap_refuses_extras_and_recovers() {
+    let guard = Guard::new();
+    must(guard.command().args(["daemon", "start"]).output().unwrap());
+    let socket = guard.dir.join("herd.sock");
+    let mut held = Vec::new();
+    for _ in 0..32 {
+        held.push(UnixStream::connect(&socket).unwrap());
+    }
+    thread::sleep(Duration::from_millis(600));
+    let extra = UnixStream::connect(&socket).unwrap();
+    extra.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut reply = String::new();
+    BufReader::new(extra).read_line(&mut reply).unwrap();
+    let value: Value = serde_json::from_str(&reply).unwrap_or_else(|err| panic!("{err}: {reply:?}"));
+    assert_eq!(value["error"]["code"], "unavailable", "{reply}");
+    assert!(value["error"]["message"].as_str().unwrap().contains("busy"), "{reply}");
+    drop(held);
+    let start = Instant::now();
+    loop {
+        let out = guard.command().args(["list"]).output().unwrap();
+        if success(&out) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(3), "{}", explain(&out));
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn prompt_wait_quiet_waits_for_output_after_the_prompt() {
+    let guard = Guard::new();
+    must(
+        guard
+            .command()
+            .args(["run", "slow", "--", helper(), "--quiet-echo"])
+            .output()
+            .unwrap(),
+    );
+    let _ = wait_read(&guard, "slow", "HERD_M1_READY");
+    thread::sleep(Duration::from_millis(400));
+    let start = Instant::now();
+    let waited = must(
+        guard
+            .command()
+            .args(["prompt", "--json", "slow", "--wait", "--until", "quiet", "--timeout", "5000", "--", "LATEANSWER"])
+            .output()
+            .unwrap(),
+    );
+    let elapsed = start.elapsed();
+    assert_eq!(json_stdout(&waited)["lifecycle"], "running");
+    assert!(elapsed >= Duration::from_millis(300), "returned before any answer: {elapsed:?}");
+    let screen = read_text(&guard, "slow");
+    assert!(screen.contains("HERD_M1_ECHO:LATEANSWER"), "{screen}");
+}
+
+#[test]
+fn a_pane_that_closes_its_terminal_stays_running_until_reaped() {
+    let guard = Guard::new();
+    must(
+        guard
+            .command()
+            .args(["run", "detached", "--", helper(), "--detach-tty"])
+            .output()
+            .unwrap(),
+    );
+    let pane = pane_json(&guard, "detached");
+    let pid = pane["pid"].as_u64().unwrap();
+    thread::sleep(Duration::from_millis(800));
+    assert!(pid_alive(pid));
+    let live = pane_json(&guard, "detached");
+    assert_eq!(live["lifecycle"], "running", "{live}");
+    let timed = guard
+        .command()
+        .args(["wait", "--json", "detached", "--until", "exited", "--timeout", "300"])
+        .output()
+        .unwrap();
+    assert_eq!(json_stdout(&timed)["error"]["code"], "timeout", "{}", explain(&timed));
+    must(guard.command().args(["stop", "detached"]).output().unwrap());
+    assert!(!pid_alive(pid));
+    assert_eq!(pane_json(&guard, "detached")["lifecycle"], "exited");
+}
+
+#[test]
+fn large_history_read_stays_under_the_response_cap() {
+    let guard = Guard::new();
+    must(
+        guard
+            .command()
+            .args(["run", "flood", "--", helper(), "--flood", "2600"])
+            .output()
+            .unwrap(),
+    );
+    let start = Instant::now();
+    loop {
+        let screen = read_text(&guard, "flood");
+        if screen.contains("HERD_M1_READY") {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15), "flood never finished");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let output = must(
+        guard
+            .command()
+            .args(["read", "--json", "flood", "--history"])
+            .output()
+            .unwrap(),
+    );
+    assert!(output.stdout.len() < 1024 * 1024, "{}", output.stdout.len());
+    let body = json_stdout(&output);
+    let lines = body["lines"].as_array().unwrap();
+    assert!(lines.len() > 1000, "{}", lines.len());
+    assert!(lines.iter().any(|l| l.as_str().unwrap().contains("HERD_M1_READY")));
+}
+
+#[test]
+fn silent_pane_reports_starting_then_running() {
+    let guard = Guard::new();
+    must(guard.command().args(["daemon", "start"]).output().unwrap());
+    let run = must(
+        guard
+            .command()
+            .args(["run", "--json", "mute", "--", helper(), "--silent"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(json_stdout(&run)["lifecycle"], "starting");
+    assert_eq!(pane_json(&guard, "mute")["lifecycle"], "starting");
+    let running = must(
+        guard
+            .command()
+            .args(["wait", "--json", "mute", "--until", "running", "--timeout", "100"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(json_stdout(&running)["lifecycle"], "starting");
+    thread::sleep(Duration::from_millis(1200));
+    assert_eq!(pane_json(&guard, "mute")["lifecycle"], "running");
+
+    must(
+        guard
+            .command()
+            .args(["run", "talker", "--", helper()])
+            .output()
+            .unwrap(),
+    );
+    let _ = wait_read(&guard, "talker", "HERD_M1_READY");
+    assert_eq!(pane_json(&guard, "talker")["lifecycle"], "running");
+}
+
+#[test]
+fn prompt_uses_bracketed_paste_when_the_program_asks() {
+    let guard = Guard::new();
+    must(
+        guard
+            .command()
+            .args(["run", "paste", "--", helper(), "--paste"])
+            .output()
+            .unwrap(),
+    );
+    let _ = wait_read(&guard, "paste", "HERD_M1_READY");
+    must(
+        guard
+            .command()
+            .args(["prompt", "paste", "--", "x\u{1b}[201~\ry"])
+            .output()
+            .unwrap(),
+    );
+    let screen = wait_read(&guard, "paste", "HERD_M1_PASTE:");
+    assert!(
+        screen.contains("HERD_M1_PASTE:<ESC>[200~x<CR>y<ESC>[201~<CR>"),
+        "{screen}"
+    );
 }
