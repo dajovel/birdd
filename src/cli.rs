@@ -1,0 +1,609 @@
+//! `herd` command line. Flags are parsed here; the daemon receives argv lists.
+
+use crate::client::{self, call};
+use crate::error::{code, HerdError};
+use crate::name;
+use crate::runtime;
+use serde_json::{json, Value};
+use std::env;
+use std::io::{self, Write};
+use std::path::Path;
+use std::thread;
+use std::time::Duration;
+
+struct Outcome {
+    text: String,
+    exit: i32,
+}
+
+pub fn entry() -> i32 {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let json = json_flag(&args);
+    match dispatch(&args) {
+        Ok(outcome) => {
+            emit(&outcome.text);
+            outcome.exit
+        }
+        Err(err) => {
+            if json {
+                let body = json!({
+                    "error": {"code": err.code, "message": err.message}
+                });
+                emit(&body.to_string());
+            } else {
+                let _ = writeln!(io::stderr(), "herd: {}", err.message);
+            }
+            1
+        }
+    }
+}
+
+fn emit(text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if text.ends_with('\n') {
+        print!("{text}");
+    } else {
+        println!("{text}");
+    }
+}
+
+fn dispatch(args: &[String]) -> Result<Outcome, HerdError> {
+    if args.is_empty() || is_help(args) {
+        return Ok(Outcome {
+            text: help_text(),
+            exit: if args.is_empty() { 1 } else { 0 },
+        });
+    }
+    let (left, right, has_dd) = split_double_dash(args);
+    let json = left.iter().any(|arg| arg == "--json");
+    let left: Vec<&str> = left
+        .iter()
+        .filter(|arg| **arg != "--json")
+        .map(String::as_str)
+        .collect();
+    let cmd = left.first().copied().unwrap_or("");
+    match cmd {
+        "run" => cmd_run(&left[1..], right, has_dd, json),
+        "list" => cmd_list(&left[1..], json),
+        "get" => cmd_get(&left[1..], json),
+        "read" => cmd_read(&left[1..], json),
+        "send" => cmd_send(&left[1..], right, has_dd, json),
+        "prompt" => cmd_prompt(&left[1..], right, has_dd, json),
+        "keys" => cmd_keys(&left[1..], json),
+        "wait" => cmd_wait(&left[1..], json),
+        "stop" => cmd_stop(&left[1..], json),
+        "daemon" => cmd_daemon(&left[1..], json),
+        "socket-path" => cmd_socket_path(&left[1..]),
+        "help" => Ok(Outcome {
+            text: help_text(),
+            exit: 0,
+        }),
+        _ => Err(usage("unknown command")),
+    }
+}
+
+fn cmd_run(args: &[&str], cmd: &[String], has_dd: bool, json: bool) -> Result<Outcome, HerdError> {
+    if !has_dd || cmd.is_empty() {
+        return Err(usage("usage: herd run <name> [--cwd PATH] -- <cmd> [args...]"));
+    }
+    let name = args.first().copied().ok_or_else(|| usage("missing pane name"))?;
+    validate_name(name)?;
+    let mut cwd_arg = None;
+    let mut index = 1;
+    while index < args.len() {
+        if args[index] == "--cwd" {
+            let value = args.get(index + 1).ok_or_else(|| usage("missing --cwd path"))?;
+            cwd_arg = Some(*value);
+            index += 2;
+        } else {
+            return Err(usage("unknown argument"));
+        }
+    }
+    let cwd = match cwd_arg {
+        Some(path) => runtime::absolute(Path::new(path)).map_err(|_| {
+            HerdError::new(code::INVALID_REQUEST, "cwd is not usable")
+        })?,
+        None => env::current_dir().map_err(|_| {
+            HerdError::new(code::INVALID_REQUEST, "cwd is not usable")
+        })?,
+    };
+    let runtime_dir = prepared_runtime()?;
+    let result = call(
+        &runtime_dir,
+        "pane.spawn",
+        json!({
+            "name": name,
+            "cwd": cwd,
+            "argv": cmd,
+        }),
+        Duration::from_secs(10),
+    )?;
+    if json {
+        return Ok(ok(result.to_string()));
+    }
+    let pid = result.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
+    Ok(ok(format!("name: {name}\npid: {pid}")))
+}
+
+fn cmd_list(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+    if !args.is_empty() {
+        return Err(usage("usage: herd list"));
+    }
+    let runtime_dir = prepared_runtime()?;
+    let result = call(&runtime_dir, "pane.list", json!({}), Duration::from_secs(10))?;
+    let panes = result
+        .get("panes")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    if json_out {
+        return Ok(ok(panes.to_string()));
+    }
+    let mut lines = Vec::new();
+    if let Some(items) = panes.as_array() {
+        for pane in items {
+            let name = pane.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let pid = pane.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
+            let lifecycle = pane.get("lifecycle").and_then(|v| v.as_str()).unwrap_or("");
+            let activity = pane.get("activity").and_then(|v| v.as_str()).unwrap_or("");
+            let cwd = pane.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+            let cmd = pane.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+            lines.push(format!("{name}\t{pid}\t{lifecycle}/{activity}\t{cwd}\t{cmd}"));
+        }
+    }
+    Ok(ok(lines.join("\n")))
+}
+
+fn cmd_get(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+    let name = one_name(args, "usage: herd get <name>")?;
+    let runtime_dir = prepared_runtime()?;
+    let result = call(
+        &runtime_dir,
+        "pane.get",
+        json!({"name": name}),
+        Duration::from_secs(10),
+    )?;
+    if json_out {
+        return Ok(ok(result.to_string()));
+    }
+    Ok(ok(format_get(&result)))
+}
+
+fn cmd_read(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+    let mut name = None;
+    let mut history = false;
+    let mut screen = false;
+    let mut lines = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index] {
+            "--history" => history = true,
+            "--screen" => screen = true,
+            "--lines" => {
+                let value = args.get(index + 1).ok_or_else(|| usage("missing --lines value"))?;
+                lines = Some(parse_u64(value, "lines")?);
+                index += 1;
+            }
+            other if name.is_none() && !other.starts_with('-') => name = Some(other),
+            _ => return Err(usage("usage: herd read <name> [--lines N] [--history] [--screen]")),
+        }
+        index += 1;
+    }
+    let name = name.ok_or_else(|| usage("missing pane name"))?;
+    validate_name(name)?;
+    let runtime_dir = prepared_runtime()?;
+    let result = call(
+        &runtime_dir,
+        "pane.read",
+        json!({
+            "name": name,
+            "history": history,
+            "screen": screen,
+            "lines": lines,
+        }),
+        Duration::from_secs(10),
+    )?;
+    if json_out {
+        return Ok(ok(result.to_string()));
+    }
+    let lines = result
+        .get("lines")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    Ok(ok(lines))
+}
+
+fn cmd_send(args: &[&str], text_parts: &[String], has_dd: bool, json_out: bool) -> Result<Outcome, HerdError> {
+    if !has_dd {
+        return Err(usage("usage: herd send <name> -- <text>"));
+    }
+    let name = one_name(args, "usage: herd send <name> -- <text>")?;
+    if text_parts.is_empty() {
+        return Err(usage("missing text"));
+    }
+    let text = join_text(text_parts);
+    let runtime_dir = prepared_runtime()?;
+    let result = call(
+        &runtime_dir,
+        "pane.send_text",
+        json!({"name": name, "text": text}),
+        Duration::from_secs(10),
+    )?;
+    if json_out {
+        return Ok(ok(result.to_string()));
+    }
+    let bytes = result.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+    Ok(ok(format!("bytes: {bytes}")))
+}
+
+fn cmd_prompt(
+    args: &[&str],
+    right: &[String],
+    has_dd: bool,
+    json_out: bool,
+) -> Result<Outcome, HerdError> {
+    let mut name = None;
+    let mut wait = false;
+    let mut until = None;
+    let mut timeout_ms = None;
+    let mut words = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index] {
+            "--wait" => wait = true,
+            "--until" => {
+                until = Some(
+                    args.get(index + 1)
+                        .ok_or_else(|| usage("missing --until state"))?
+                        .to_string(),
+                );
+                index += 1;
+            }
+            "--timeout" => {
+                let value = args.get(index + 1).ok_or_else(|| usage("missing --timeout ms"))?;
+                timeout_ms = Some(parse_u64(value, "timeout")?);
+                index += 1;
+            }
+            other if name.is_none() && !other.starts_with('-') => name = Some(other),
+            other if !other.starts_with('-') => words.push(other.to_string()),
+            _ => return Err(usage("usage: herd prompt <name> [--wait] [--until STATE] [--timeout MS] <text>")),
+        }
+        index += 1;
+    }
+    let name = name.ok_or_else(|| usage("missing pane name"))?;
+    validate_name(name)?;
+    let text = if has_dd {
+        join_text(right)
+    } else {
+        words.join(" ")
+    };
+    if text.is_empty() {
+        return Err(usage("missing text"));
+    }
+    let runtime_dir = prepared_runtime()?;
+    let result = call(
+        &runtime_dir,
+        "pane.prompt",
+        json!({
+            "name": name,
+            "text": text,
+            "wait": wait,
+            "until": until,
+            "timeout_ms": timeout_ms,
+        }),
+        Duration::from_millis(timeout_ms.unwrap_or(30_000) + 5_000),
+    )?;
+    if json_out {
+        return Ok(ok(result.to_string()));
+    }
+    Ok(ok(format_state_or_bytes(&result)))
+}
+
+fn cmd_keys(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+    if args.is_empty() {
+        return Err(usage("usage: herd keys <name> <KEY>..."));
+    }
+    let name = args[0];
+    validate_name(name)?;
+    if args.len() < 2 {
+        return Err(usage("missing keys"));
+    }
+    let keys: Vec<&str> = args[1..].to_vec();
+    let runtime_dir = prepared_runtime()?;
+    let result = call(
+        &runtime_dir,
+        "pane.send_keys",
+        json!({"name": name, "keys": keys}),
+        Duration::from_secs(10),
+    )?;
+    if json_out {
+        return Ok(ok(result.to_string()));
+    }
+    let bytes = result.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+    Ok(ok(format!("bytes: {bytes}")))
+}
+
+fn cmd_wait(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+    let mut name = None;
+    let mut until = None;
+    let mut timeout_ms = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index] {
+            "--until" => {
+                until = Some(
+                    args.get(index + 1)
+                        .ok_or_else(|| usage("missing --until state"))?
+                        .to_string(),
+                );
+                index += 1;
+            }
+            "--timeout" => {
+                let value = args.get(index + 1).ok_or_else(|| usage("missing --timeout ms"))?;
+                timeout_ms = Some(parse_u64(value, "timeout")?);
+                index += 1;
+            }
+            other if name.is_none() && !other.starts_with('-') => name = Some(other),
+            _ => return Err(usage("usage: herd wait <name> [--until STATE] [--timeout MS]")),
+        }
+        index += 1;
+    }
+    let name = name.ok_or_else(|| usage("missing pane name"))?;
+    validate_name(name)?;
+    let runtime_dir = prepared_runtime()?;
+    let result = call(
+        &runtime_dir,
+        "pane.wait",
+        json!({
+            "name": name,
+            "until": until,
+            "timeout_ms": timeout_ms,
+        }),
+        Duration::from_millis(timeout_ms.unwrap_or(30_000) + 5_000),
+    )?;
+    if json_out {
+        return Ok(ok(result.to_string()));
+    }
+    Ok(ok(format_state_or_bytes(&result)))
+}
+
+fn cmd_stop(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+    let name = one_name(args, "usage: herd stop <name>")?;
+    let runtime_dir = prepared_runtime()?;
+    let result = call(
+        &runtime_dir,
+        "pane.stop",
+        json!({"name": name}),
+        Duration::from_secs(10),
+    )?;
+    if json_out {
+        return Ok(ok(result.to_string()));
+    }
+    let pid = result.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
+    Ok(ok(format!("name: {name}\npid: {pid}\nlifecycle: exited")))
+}
+
+fn cmd_daemon(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+    let action = args.first().copied().unwrap_or("");
+    if args.len() > 1 {
+        return Err(usage("usage: herd daemon start|stop|status"));
+    }
+    match action {
+        "start" => daemon_start(json_out),
+        "stop" => daemon_stop(json_out),
+        "status" => daemon_status(json_out),
+        _ => Err(usage("usage: herd daemon start|stop|status")),
+    }
+}
+
+fn daemon_start(json_out: bool) -> Result<Outcome, HerdError> {
+    let runtime_dir = prepared_runtime()?;
+    client::ensure_daemon(&runtime_dir)?;
+    status_from_hello(&runtime_dir, json_out, false)
+}
+
+fn daemon_stop(json_out: bool) -> Result<Outcome, HerdError> {
+    let runtime_dir = runtime::runtime_dir()?;
+    match call(&runtime_dir, "daemon.stop", json!({}), Duration::from_secs(10)) {
+        Ok(_) => {
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_secs(3) && client::try_hello(&runtime_dir).is_ok() {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        Err(err) if err.code == code::UNAVAILABLE => {}
+        Err(err) => return Err(err),
+    }
+    let socket = runtime::socket_path(&runtime_dir);
+    if json_out {
+        return Ok(ok(json!({"status": "stopped", "socket": socket}).to_string()));
+    }
+    Ok(ok(format!("status: stopped\nsocket: {}", socket.display())))
+}
+
+fn daemon_status(json_out: bool) -> Result<Outcome, HerdError> {
+    let runtime_dir = runtime::runtime_dir()?;
+    status_from_hello(&runtime_dir, json_out, true)
+}
+
+fn status_from_hello(runtime_dir: &Path, json_out: bool, allow_stopped: bool) -> Result<Outcome, HerdError> {
+    let socket = runtime::socket_path(runtime_dir);
+    match client::try_hello(runtime_dir) {
+        Ok(hello) if client::protocol_ok(&hello) => {
+            let pid = client::daemon_pid_from_hello(&hello).unwrap_or(0);
+            if json_out {
+                return Ok(ok(json!({
+                    "status": "running",
+                    "pid": pid,
+                    "socket": socket,
+                    "protocol": 1,
+                })
+                .to_string()));
+            }
+            Ok(ok(format!(
+                "status: running\npid: {pid}\nsocket: {}\nprotocol: 1",
+                socket.display()
+            )))
+        }
+        Ok(_) => Err(HerdError::new(
+            code::UNAVAILABLE,
+            "herdd speaks an unexpected protocol",
+        )),
+        Err(_) if allow_stopped => {
+            if json_out {
+                return Ok(Outcome {
+                    text: json!({"status": "stopped", "socket": socket}).to_string(),
+                    exit: 1,
+                });
+            }
+            Ok(Outcome {
+                text: format!(
+                    "status: stopped\nsocket: {}\nnote: a stopped daemon does not keep panes",
+                    socket.display()
+                ),
+                exit: 1,
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn cmd_socket_path(args: &[&str]) -> Result<Outcome, HerdError> {
+    if !args.is_empty() {
+        return Err(usage("usage: herd socket-path"));
+    }
+    let runtime_dir = runtime::runtime_dir()?;
+    Ok(ok(runtime::socket_path(&runtime_dir).display().to_string()))
+}
+
+fn prepared_runtime() -> Result<std::path::PathBuf, HerdError> {
+    let runtime_dir = runtime::runtime_dir()?;
+    client::ensure_daemon(&runtime_dir)?;
+    Ok(runtime_dir)
+}
+
+fn one_name<'a>(args: &[&'a str], usage_text: &str) -> Result<&'a str, HerdError> {
+    if args.len() != 1 {
+        return Err(usage(usage_text));
+    }
+    validate_name(args[0])?;
+    Ok(args[0])
+}
+
+fn validate_name(name: &str) -> Result<(), HerdError> {
+    if name::validate(name) {
+        Ok(())
+    } else {
+        Err(HerdError::new(code::INVALID_NAME, "invalid pane name"))
+    }
+}
+
+fn parse_u64(text: &str, label: &str) -> Result<u64, HerdError> {
+    text.parse::<u64>().map_err(|_| {
+        HerdError::new(code::INVALID_REQUEST, format!("{label} must be a number"))
+    })
+}
+
+fn join_text(parts: &[String]) -> String {
+    if parts.len() == 1 {
+        parts[0].clone()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn format_get(value: &Value) -> String {
+    let field = |key: &str| value.get(key).map(|v| v.to_string()).unwrap_or_else(|| "-".into());
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("-")
+            .to_string()
+    };
+    format!(
+        "name: {}\nid: {}\npid: {}\nstarted_unix_ms: {}\ncwd: {}\nargv: {}\nsize: {}x{}\ncursor: {},{}\ntitle: {}\nlifecycle: {}\nactivity: {}\nevidence: {}\nlast_change_unix_ms: {}\nexit_code: {}",
+        text("name"),
+        text("id"),
+        field("pid"),
+        field("started_unix_ms"),
+        text("cwd"),
+        field("argv"),
+        field("cols"),
+        field("rows"),
+        field("cursor_row"),
+        field("cursor_col"),
+        text("title"),
+        text("lifecycle"),
+        text("activity"),
+        text("evidence"),
+        field("last_change_unix_ms"),
+        field("exit_code"),
+    )
+}
+
+fn format_state_or_bytes(value: &Value) -> String {
+    if let Some(lifecycle) = value.get("lifecycle").and_then(|v| v.as_str()) {
+        let activity = value.get("activity").and_then(|v| v.as_str()).unwrap_or("unknown");
+        return format!("lifecycle: {lifecycle}\nactivity: {activity}");
+    }
+    let bytes = value.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+    format!("bytes: {bytes}")
+}
+
+fn ok(text: String) -> Outcome {
+    Outcome { text, exit: 0 }
+}
+
+fn usage(message: &str) -> HerdError {
+    HerdError::new(code::INVALID_REQUEST, message)
+}
+
+fn json_flag(args: &[String]) -> bool {
+    let (left, _, _) = split_double_dash(args);
+    left.iter().any(|arg| arg == "--json")
+}
+
+fn is_help(args: &[String]) -> bool {
+    let (left, _, has_dd) = split_double_dash(args);
+    !has_dd && left.iter().any(|arg| arg == "--help" || arg == "-h")
+}
+
+fn split_double_dash(args: &[String]) -> (Vec<String>, &[String], bool) {
+    if let Some(index) = args.iter().position(|arg| arg == "--") {
+        (args[..index].to_vec(), &args[index + 1..], true)
+    } else {
+        (args.to_vec(), &[], false)
+    }
+}
+
+fn help_text() -> String {
+    "\
+herd — headless agent panes
+
+  herd run <name> [--cwd PATH] -- <cmd> [args...]
+  herd list
+  herd get <name>
+  herd read <name> [--lines N] [--history] [--screen]
+  herd send <name> -- <text>
+  herd prompt <name> [--wait] [--until STATE] [--timeout MS] <text>
+  herd keys <name> <KEY>...
+  herd wait <name> [--until STATE] [--timeout MS]
+  herd stop <name>
+  herd daemon start|stop|status
+  herd socket-path
+
+Commands accept --json. Activity stays unknown in milestone 1.
+prompt --wait and wait understand exited, quiet, and running.
+A stopped daemon does not keep panes or their screens.
+"
+    .to_string()
+}

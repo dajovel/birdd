@@ -1,0 +1,342 @@
+//! Runtime directory and Unix-socket paths.
+//!
+//! The directory must be a real directory (not a symlink) owned by this user
+//! and mode `0700`. The socket is `herd.sock`.
+
+use crate::error::{code, HerdError};
+use std::env;
+use std::fs;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub const SOCKET_NAME: &str = "herd.sock";
+pub const LOCK_NAME: &str = "herdd.lock";
+pub const LOG_NAME: &str = "herdd.log";
+pub const ERR_NAME: &str = "herdd.err";
+
+pub fn absolute(path: &Path) -> io::Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(env::current_dir()?.join(path))
+    }
+}
+
+/// Resolve the runtime directory. Does not create it.
+pub fn runtime_dir() -> Result<PathBuf, HerdError> {
+    if let Some(value) = env::var_os("HERD_RUNTIME_DIR") {
+        if value.is_empty() {
+            return Err(HerdError::new(
+                code::UNAVAILABLE,
+                "HERD_RUNTIME_DIR is empty",
+            ));
+        }
+        return absolute(&PathBuf::from(value)).map_err(|_| {
+            HerdError::new(code::UNAVAILABLE, "runtime directory is not usable")
+        });
+    }
+    let base = darwin_user_temp().map_err(|_| {
+        HerdError::new(
+            code::UNAVAILABLE,
+            "user temp directory is not available",
+        )
+    })?;
+    Ok(base.join("herd"))
+}
+
+pub fn socket_path(runtime: &Path) -> PathBuf {
+    runtime.join(SOCKET_NAME)
+}
+
+fn darwin_user_temp() -> io::Result<PathBuf> {
+    let mut buf = vec![0u8; 1024];
+    let n = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+        )
+    };
+    if n == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if n > buf.len() {
+        buf.resize(n, 0);
+        let n2 = unsafe {
+            libc::confstr(
+                libc::_CS_DARWIN_USER_TEMP_DIR,
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+            )
+        };
+        if n2 == 0 || n2 > buf.len() {
+            return Err(io::Error::other("user temp directory path is too long"));
+        }
+    }
+    // `confstr` counts the trailing NUL.
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    buf.truncate(end);
+    let text = String::from_utf8(buf)
+        .map_err(|_| io::Error::other("user temp directory is not utf-8"))?;
+    if text.is_empty() {
+        return Err(io::Error::other("user temp directory is empty"));
+    }
+    Ok(PathBuf::from(text))
+}
+
+fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::other("path contains an interior nul"))
+}
+
+/// Create or tighten the runtime directory. Rejects symlinks and other owners.
+pub fn ensure_runtime_dir(path: &Path) -> Result<(), HerdError> {
+    match lstat_kind(path) {
+        Ok(NodeKind::Symlink) => Err(HerdError::new(
+            code::UNAVAILABLE,
+            "runtime directory rejected: symlink",
+        )),
+        Ok(NodeKind::Other) => Err(HerdError::new(
+            code::UNAVAILABLE,
+            "runtime directory rejected: not a directory",
+        )),
+        Ok(NodeKind::Dir) => {
+            let fd = open_dir_nofollow(path).map_err(runtime_io)?;
+            check_dir_fd(fd)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let c = c_path(path).map_err(runtime_io)?;
+            let rc = unsafe { libc::mkdir(c.as_ptr(), 0o700) };
+            if rc != 0 {
+                return Err(runtime_io(io::Error::last_os_error()));
+            }
+            let fd = open_dir_nofollow(path).map_err(runtime_io)?;
+            check_dir_fd(fd)
+        }
+        Err(err) => Err(runtime_io(err)),
+    }
+}
+
+enum NodeKind {
+    Dir,
+    Symlink,
+    Other,
+}
+
+fn lstat_kind(path: &Path) -> io::Result<NodeKind> {
+    let c = c_path(path)?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::lstat(c.as_ptr(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let kind = st.st_mode & libc::S_IFMT;
+    if kind == libc::S_IFLNK {
+        Ok(NodeKind::Symlink)
+    } else if kind == libc::S_IFDIR {
+        Ok(NodeKind::Dir)
+    } else {
+        Ok(NodeKind::Other)
+    }
+}
+
+fn runtime_io(err: io::Error) -> HerdError {
+    let reason = match err.raw_os_error() {
+        Some(libc::ELOOP) => "symlink",
+        Some(libc::ENOTDIR) => "not a directory",
+        Some(libc::EPERM) | Some(libc::EACCES) => "permission denied",
+        _ => "rejected",
+    };
+    HerdError::new(
+        code::UNAVAILABLE,
+        format!("runtime directory rejected: {reason}"),
+    )
+}
+
+struct DirFd(OwnedFd);
+
+fn open_dir_nofollow(path: &Path) -> io::Result<DirFd> {
+    let c = c_path(path)?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe { libc::open(c.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(DirFd(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+fn check_dir_fd(dir: DirFd) -> Result<(), HerdError> {
+    let fd = dir.0.as_raw_fd();
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat(fd, &mut st) };
+    if rc != 0 {
+        return Err(runtime_io(io::Error::last_os_error()));
+    }
+    if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+        return Err(HerdError::new(
+            code::UNAVAILABLE,
+            "runtime directory rejected: symlink",
+        ));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(HerdError::new(
+            code::UNAVAILABLE,
+            "runtime directory rejected: not a directory",
+        ));
+    }
+    let uid = unsafe { libc::geteuid() };
+    if st.st_uid != uid {
+        return Err(HerdError::new(
+            code::UNAVAILABLE,
+            "runtime directory rejected: owner",
+        ));
+    }
+    if (st.st_mode & 0o777) != 0o700 {
+        let rc = unsafe { libc::fchmod(fd, 0o700) };
+        if rc != 0 {
+            return Err(runtime_io(io::Error::last_os_error()));
+        }
+        let mut st2: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st2) } != 0 || (st2.st_mode & 0o777) != 0o700 {
+            return Err(HerdError::new(
+                code::UNAVAILABLE,
+                "runtime directory rejected: mode",
+            ));
+        }
+    }
+    // Keep `dir` open until the check finishes so the inode cannot be swapped
+    // for a symlink between the stat and the chmod.
+    drop(dir);
+    Ok(())
+}
+
+/// Advisory single-instance lock. The returned file must stay open.
+pub fn try_lock(runtime: &Path) -> io::Result<Option<std::fs::File>> {
+    let path = runtime.join(LOCK_NAME);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    Ok(Some(file))
+}
+
+pub fn sibling_herdd() -> Result<PathBuf, HerdError> {
+    let exe = env::current_exe().map_err(|_| {
+        HerdError::new(code::UNAVAILABLE, "cannot locate the herd binary")
+    })?;
+    let dir = exe.parent().ok_or_else(|| {
+        HerdError::new(code::UNAVAILABLE, "cannot locate the herd binary")
+    })?;
+    let path = dir.join("herdd");
+    if !path.is_file() {
+        return Err(HerdError::new(
+            code::UNAVAILABLE,
+            "sibling herdd is not next to herd",
+        ));
+    }
+    Ok(path)
+}
+
+/// Spawn the sibling daemon. The parent process of `herdd` exits after detach;
+/// this function does not wait for the socket.
+pub fn spawn_sibling(runtime: &Path) -> Result<std::process::Child, HerdError> {
+    let herdd = sibling_herdd()?;
+    Command::new(herdd)
+        .env("HERD_RUNTIME_DIR", runtime)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|_| HerdError::new(code::UNAVAILABLE, "could not start herdd"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn creates_a_private_directory() {
+        let tmp = std::env::temp_dir().join(format!(
+            "herd-rt-{}-{}",
+            std::process::id(),
+            unique()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        ensure_runtime_dir(&tmp).unwrap();
+        assert_eq!(mode_of(&tmp), 0o700);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tightens_a_loose_directory() {
+        let tmp = std::env::temp_dir().join(format!(
+            "herd-rt-loose-{}-{}",
+            std::process::id(),
+            unique()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir(&tmp).unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_runtime_dir(&tmp).unwrap();
+        assert_eq!(mode_of(&tmp), 0o700);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_a_symlink() {
+        let base = std::env::temp_dir().join(format!(
+            "herd-rt-link-{}-{}",
+            std::process::id(),
+            unique()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir(&base).unwrap();
+        let real = base.join("real");
+        fs::create_dir(&real).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = ensure_runtime_dir(&link).unwrap_err();
+        assert_eq!(err.code, code::UNAVAILABLE);
+        assert!(err.message.contains("symlink"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rejects_a_file() {
+        let path = std::env::temp_dir().join(format!(
+            "herd-rt-file-{}-{}",
+            std::process::id(),
+            unique()
+        ));
+        let _ = fs::remove_file(&path);
+        fs::write(&path, b"x").unwrap();
+        let err = ensure_runtime_dir(&path).unwrap_err();
+        assert_eq!(err.code, code::UNAVAILABLE);
+        let _ = fs::remove_file(&path);
+    }
+
+    fn unique() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
+    }
+}

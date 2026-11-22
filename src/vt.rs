@@ -1,0 +1,933 @@
+//! Original VT subset for a headless pane.
+//!
+//! Visible grid, capped scrollback, and a parser that keeps its state across
+//! split reads so a sequence cut between `read` calls is not dropped.
+
+use std::collections::VecDeque;
+
+pub const DEFAULT_COLS: usize = 120;
+pub const DEFAULT_ROWS: usize = 40;
+pub const SCROLLBACK_ROWS: usize = 2_000;
+pub const SCROLLBACK_BYTES: usize = 3 * 1024 * 1024;
+
+const FLAG_BOLD: u8 = 1;
+const FLAG_UNDERLINE: u8 = 2;
+const FLAG_INVERSE: u8 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Color {
+    Default,
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pen {
+    flags: u8,
+    fg: Color,
+    bg: Color,
+}
+
+impl Pen {
+    fn reset() -> Self {
+        Self {
+            flags: 0,
+            fg: Color::Default,
+            bg: Color::Default,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cell {
+    pub ch: char,
+    pub bold: bool,
+    pub underline: bool,
+    pub inverse: bool,
+    pub fg: Color,
+    pub bg: Color,
+}
+
+impl Cell {
+    fn blank() -> Self {
+        Self::from_pen(' ', Pen::reset())
+    }
+
+    fn from_pen(ch: char, pen: Pen) -> Self {
+        Self {
+            ch,
+            bold: pen.flags & FLAG_BOLD != 0,
+            underline: pen.flags & FLAG_UNDERLINE != 0,
+            inverse: pen.flags & FLAG_INVERSE != 0,
+            fg: pen.fg,
+            bg: pen.bg,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Screen {
+    cells: Vec<Cell>,
+    row: usize,
+    col: usize,
+    wrap: bool,
+}
+
+impl Screen {
+    fn new(cols: usize, rows: usize) -> Self {
+        Self {
+            cells: vec![Cell::blank(); cols * rows],
+            row: 0,
+            col: 0,
+            wrap: false,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum State {
+    Ground,
+    Esc,
+    Csi,
+    Osc,
+    /// Consume until ST (`ESC \`) or BEL. Used for strings we do not apply.
+    SkipString,
+    SkipStringEsc,
+}
+
+/// In-process terminal screen.
+pub struct Vt {
+    cols: usize,
+    rows: usize,
+    primary: Screen,
+    alternate: Screen,
+    alt: bool,
+    pen: Pen,
+    scrollback: VecDeque<Vec<Cell>>,
+    scroll_bytes: usize,
+    row_cap: usize,
+    byte_cap: usize,
+    title: String,
+    cursor_visible: bool,
+    bracketed_paste: bool,
+    state: State,
+    csi_private: bool,
+    csi_ignore: bool,
+    csi_params: Vec<Option<u16>>,
+    csi_current: Option<u16>,
+    osc: Vec<u8>,
+    osc_overflow: bool,
+    utf8: Vec<u8>,
+}
+
+impl Vt {
+    pub fn new(cols: usize, rows: usize) -> Self {
+        Self::with_caps(cols, rows, SCROLLBACK_ROWS, SCROLLBACK_BYTES)
+    }
+
+    pub fn with_caps(cols: usize, rows: usize, row_cap: usize, byte_cap: usize) -> Self {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        Self {
+            cols,
+            rows,
+            primary: Screen::new(cols, rows),
+            alternate: Screen::new(cols, rows),
+            alt: false,
+            pen: Pen::reset(),
+            scrollback: VecDeque::new(),
+            scroll_bytes: 0,
+            row_cap,
+            byte_cap,
+            title: String::new(),
+            cursor_visible: true,
+            bracketed_paste: false,
+            state: State::Ground,
+            csi_private: false,
+            csi_ignore: false,
+            csi_params: Vec::new(),
+            csi_current: None,
+            osc: Vec::new(),
+            osc_overflow: false,
+            utf8: Vec::new(),
+        }
+    }
+
+    pub fn cols(&self) -> u16 {
+        self.cols as u16
+    }
+
+    pub fn rows(&self) -> u16 {
+        self.rows as u16
+    }
+
+    pub fn cursor(&self) -> (u16, u16) {
+        let screen = self.active();
+        (screen.row as u16, screen.col as u16)
+    }
+
+    pub fn cursor_visible(&self) -> bool {
+        self.cursor_visible
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn bracketed_paste(&self) -> bool {
+        self.bracketed_paste
+    }
+
+    pub fn cell(&self, row: usize, col: usize) -> Cell {
+        let screen = self.active();
+        screen.cells[row * self.cols + col]
+    }
+
+    pub fn screen_lines(&self) -> Vec<String> {
+        self.render_rows(self.active_rows())
+    }
+
+    pub fn history_lines(&self) -> Vec<String> {
+        let mut rows: Vec<Vec<Cell>> = self.scrollback.iter().cloned().collect();
+        rows.extend(self.active_rows());
+        self.render_rows(rows)
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.byte(b);
+        }
+    }
+
+    fn active(&self) -> &Screen {
+        if self.alt {
+            &self.alternate
+        } else {
+            &self.primary
+        }
+    }
+
+    fn active_mut(&mut self) -> &mut Screen {
+        if self.alt {
+            &mut self.alternate
+        } else {
+            &mut self.primary
+        }
+    }
+
+    fn active_rows(&self) -> Vec<Vec<Cell>> {
+        let screen = self.active();
+        screen
+            .cells
+            .chunks(self.cols)
+            .map(|chunk| chunk.to_vec())
+            .collect()
+    }
+
+    fn render_rows(&self, rows: Vec<Vec<Cell>>) -> Vec<String> {
+        rows.into_iter().map(|row| line_text(&row)).collect()
+    }
+
+    fn byte(&mut self, b: u8) {
+        match self.state {
+            State::Ground => self.ground(b),
+            State::Esc => self.esc(b),
+            State::Csi => self.csi(b),
+            State::Osc => self.osc(b),
+            State::SkipString => self.skip_string(b),
+            State::SkipStringEsc => self.skip_string_esc(b),
+        }
+    }
+
+    fn ground(&mut self, b: u8) {
+        if !self.utf8.is_empty() {
+            self.utf8.push(b);
+            if let Some(ch) = take_utf8(&mut self.utf8) {
+                self.write_char(ch);
+            }
+            return;
+        }
+        match b {
+            0x1b => self.state = State::Esc,
+            b'\n' => self.linefeed(),
+            b'\r' => self.carriage_return(),
+            0x08 => self.backspace(),
+            b'\t' => self.tab(),
+            0x07 => {}
+            0x00..=0x1f | 0x7f => {}
+            0x20..=0x7e => self.write_char(b as char),
+            _ => {
+                self.utf8.push(b);
+                if let Some(ch) = take_utf8(&mut self.utf8) {
+                    self.write_char(ch);
+                }
+            }
+        }
+    }
+
+    fn esc(&mut self, b: u8) {
+        match b {
+            b'[' => {
+                self.csi_private = false;
+                self.csi_ignore = false;
+                self.csi_params.clear();
+                self.csi_current = None;
+                self.state = State::Csi;
+            }
+            b']' => {
+                self.osc.clear();
+                self.osc_overflow = false;
+                self.state = State::Osc;
+            }
+            // DCS / PM / APC / SOS: ignore through ST.
+            b'P' | b'X' | b'^' | b'_' => self.state = State::SkipString,
+            0x18 | 0x1a => self.state = State::Ground,
+            _ => self.state = State::Ground,
+        }
+    }
+
+    fn csi(&mut self, b: u8) {
+        match b {
+            0x00..=0x1f => {
+                // Execute C0 and keep the sequence open, except CAN/SUB.
+                if b == 0x18 || b == 0x1a {
+                    self.state = State::Ground;
+                } else {
+                    let saved = std::mem::replace(&mut self.state, State::Ground);
+                    self.ground(b);
+                    if matches!(self.state, State::Ground) {
+                        self.state = saved;
+                    }
+                }
+            }
+            0x30..=0x39 => {
+                let digit = (b - b'0') as u16;
+                self.csi_current = Some(
+                    self.csi_current
+                        .unwrap_or(0)
+                        .saturating_mul(10)
+                        .saturating_add(digit),
+                );
+            }
+            b';' => {
+                self.csi_params.push(self.csi_current);
+                self.csi_current = None;
+            }
+            b'?' if self.csi_params.is_empty() && self.csi_current.is_none() && !self.csi_private => {
+                self.csi_private = true;
+            }
+            0x3c..=0x3f => self.csi_ignore = true,
+            0x20..=0x2f => self.csi_ignore = true,
+            0x40..=0x7e => {
+                self.csi_params.push(self.csi_current);
+                let params = std::mem::take(&mut self.csi_params);
+                let private = self.csi_private;
+                let ignore = self.csi_ignore;
+                self.state = State::Ground;
+                if !ignore {
+                    self.dispatch_csi(b, private, &params);
+                }
+            }
+            _ => self.state = State::Ground,
+        }
+    }
+
+    fn dispatch_csi(&mut self, final_byte: u8, private: bool, params: &[Option<u16>]) {
+        if private {
+            if final_byte == b'h' || final_byte == b'l' {
+                let on = final_byte == b'h';
+                for p in param_numbers(params) {
+                    match p {
+                        25 => self.cursor_visible = on,
+                        47 | 1049 => self.set_alternate(on),
+                        2004 => self.bracketed_paste = on,
+                        _ => {}
+                    }
+                }
+            }
+            return;
+        }
+        match final_byte {
+            b'A' => self.move_row(-(motion(params) as isize)),
+            b'B' => self.move_row(motion(params) as isize),
+            b'C' => self.move_col(motion(params) as isize),
+            b'D' => self.move_col(-(motion(params) as isize)),
+            b'G' => self.set_col(one_based(params.first().copied().flatten())),
+            b'H' | b'f' => {
+                let row = one_based(params.first().copied().flatten());
+                let col = one_based(params.get(1).copied().flatten());
+                self.set_cursor(row, col);
+            }
+            b'J' => self.erase_display(params.first().copied().flatten().unwrap_or(0)),
+            b'K' => self.erase_line(params.first().copied().flatten().unwrap_or(0)),
+            b'S' => self.scroll_up(motion(params)),
+            b'T' => self.scroll_down(motion(params)),
+            b'm' => self.sgr(params),
+            _ => {}
+        }
+    }
+
+    fn osc(&mut self, b: u8) {
+        if b == 0x07 {
+            self.finish_osc();
+            return;
+        }
+        if b == 0x1b {
+            self.state = State::SkipStringEsc;
+            // Distinguish title OSC from a generic skip by finishing if the
+            // next byte is `\`. Stash that this OSC was real via state.
+            // `SkipStringEsc` is shared; a flag on the struct records origin.
+            self.osc_was_title();
+            return;
+        }
+        if self.osc.len() < 512 {
+            self.osc.push(b);
+        } else {
+            self.osc_overflow = true;
+        }
+    }
+
+    fn osc_was_title(&mut self) {
+        // Reuse csi_ignore as "this string is an OSC title" while skipping ST.
+        self.csi_ignore = true;
+    }
+
+    fn skip_string(&mut self, b: u8) {
+        if b == 0x07 {
+            self.state = State::Ground;
+            return;
+        }
+        if b == 0x1b {
+            self.csi_ignore = false;
+            self.state = State::SkipStringEsc;
+        }
+    }
+
+    fn skip_string_esc(&mut self, b: u8) {
+        if b == b'\\' && self.csi_ignore {
+            self.finish_osc();
+            return;
+        }
+        if b == b'\\' {
+            self.state = State::Ground;
+            return;
+        }
+        // Not ST. If we came from OSC, keep collecting when it is still OSC.
+        if self.csi_ignore {
+            self.osc.push(0x1b);
+            self.state = State::Osc;
+            self.osc(b);
+        } else {
+            self.state = State::SkipString;
+        }
+    }
+
+    fn finish_osc(&mut self) {
+        self.state = State::Ground;
+        if self.osc_overflow {
+            self.osc.clear();
+            return;
+        }
+        let text = String::from_utf8_lossy(&self.osc);
+        let Some((cmd, rest)) = text.split_once(';') else {
+            return;
+        };
+        if cmd == "0" || cmd == "2" {
+            let mut title = String::new();
+            for ch in rest.chars().take(256) {
+                if !ch.is_control() {
+                    title.push(ch);
+                }
+            }
+            self.title = title;
+        }
+        self.osc.clear();
+    }
+
+    fn write_char(&mut self, ch: char) {
+        if self.active().wrap {
+            self.active_mut().wrap = false;
+            self.active_mut().col = 0;
+            self.linefeed_inner();
+        }
+        let col = self.active().col;
+        let row = self.active().row;
+        let pen = self.pen;
+        self.put(row, col, Cell::from_pen(ch, pen));
+        if col + 1 >= self.cols {
+            self.active_mut().wrap = true;
+        } else {
+            self.active_mut().col = col + 1;
+        }
+    }
+
+    fn put(&mut self, row: usize, col: usize, cell: Cell) {
+        let cols = self.cols;
+        let screen = self.active_mut();
+        screen.cells[row * cols + col] = cell;
+    }
+
+    fn carriage_return(&mut self) {
+        let screen = self.active_mut();
+        screen.col = 0;
+        screen.wrap = false;
+    }
+
+    fn backspace(&mut self) {
+        let screen = self.active_mut();
+        screen.wrap = false;
+        if screen.col > 0 {
+            screen.col -= 1;
+        }
+    }
+
+    fn tab(&mut self) {
+        let cols = self.cols;
+        let (row, start) = {
+            let screen = self.active_mut();
+            screen.wrap = false;
+            (screen.row, screen.col)
+        };
+        let next = start.saturating_add(8) & !7;
+        if next >= cols {
+            let screen = self.active_mut();
+            screen.col = cols - 1;
+            screen.wrap = true;
+        } else {
+            let pen = self.pen;
+            for col in start..next {
+                self.put(row, col, Cell::from_pen(' ', pen));
+            }
+            self.active_mut().col = next;
+        }
+    }
+
+    fn linefeed(&mut self) {
+        self.active_mut().wrap = false;
+        self.linefeed_inner();
+    }
+
+    fn linefeed_inner(&mut self) {
+        if self.active().row + 1 >= self.rows {
+            self.scroll_up(1);
+        } else {
+            self.active_mut().row += 1;
+        }
+    }
+
+    fn move_row(&mut self, delta: isize) {
+        let rows = self.rows as isize;
+        let screen = self.active_mut();
+        let next = (screen.row as isize + delta).clamp(0, rows - 1) as usize;
+        screen.row = next;
+        screen.wrap = false;
+    }
+
+    fn move_col(&mut self, delta: isize) {
+        let cols = self.cols as isize;
+        let screen = self.active_mut();
+        let next = (screen.col as isize + delta).clamp(0, cols - 1) as usize;
+        screen.col = next;
+        screen.wrap = false;
+    }
+
+    fn set_col(&mut self, col: usize) {
+        let cols = self.cols;
+        let screen = self.active_mut();
+        screen.col = col.min(cols - 1);
+        screen.wrap = false;
+    }
+
+    fn set_cursor(&mut self, row: usize, col: usize) {
+        let rows = self.rows;
+        let cols = self.cols;
+        let screen = self.active_mut();
+        screen.row = row.min(rows - 1);
+        screen.col = col.min(cols - 1);
+        screen.wrap = false;
+    }
+
+    fn erase_display(&mut self, mode: u16) {
+        let cols = self.cols;
+        let rows = self.rows;
+        let (row, col) = {
+            let s = self.active();
+            (s.row, s.col)
+        };
+        let blank = Cell::blank();
+        match mode {
+            1 => {
+                for r in 0..row {
+                    self.fill_row(r, 0, cols, blank);
+                }
+                self.fill_row(row, 0, col + 1, blank);
+            }
+            2 => {
+                for r in 0..rows {
+                    self.fill_row(r, 0, cols, blank);
+                }
+            }
+            3 => {
+                self.scrollback.clear();
+                self.scroll_bytes = 0;
+            }
+            _ => {
+                self.fill_row(row, col, cols, blank);
+                for r in (row + 1)..rows {
+                    self.fill_row(r, 0, cols, blank);
+                }
+            }
+        }
+    }
+
+    fn erase_line(&mut self, mode: u16) {
+        let cols = self.cols;
+        let (row, col) = {
+            let s = self.active();
+            (s.row, s.col)
+        };
+        let blank = Cell::blank();
+        match mode {
+            1 => self.fill_row(row, 0, col + 1, blank),
+            2 => self.fill_row(row, 0, cols, blank),
+            _ => self.fill_row(row, col, cols, blank),
+        }
+    }
+
+    fn fill_row(&mut self, row: usize, from: usize, to: usize, cell: Cell) {
+        let cols = self.cols;
+        let screen = self.active_mut();
+        for col in from..to {
+            screen.cells[row * cols + col] = cell;
+        }
+    }
+
+    fn scroll_up(&mut self, n: usize) {
+        let n = n.min(self.rows);
+        let alt = self.alt;
+        for _ in 0..n {
+            let row = self.take_top_row();
+            if !alt {
+                self.push_scrollback(row);
+            }
+            self.push_blank_row();
+        }
+    }
+
+    fn scroll_down(&mut self, n: usize) {
+        let n = n.min(self.rows);
+        let cols = self.cols;
+        for _ in 0..n {
+            let screen = self.active_mut();
+            let len = screen.cells.len();
+            screen.cells.truncate(len - cols);
+            let mut blank = vec![Cell::blank(); cols];
+            blank.append(&mut screen.cells);
+            screen.cells = blank;
+        }
+    }
+
+    fn take_top_row(&mut self) -> Vec<Cell> {
+        let cols = self.cols;
+        let screen = self.active_mut();
+        screen.cells.drain(0..cols).collect()
+    }
+
+    fn push_blank_row(&mut self) {
+        let cols = self.cols;
+        self.active_mut()
+            .cells
+            .extend(std::iter::repeat(Cell::blank()).take(cols));
+    }
+
+    fn push_scrollback(&mut self, row: Vec<Cell>) {
+        let cost = row.len().saturating_mul(std::mem::size_of::<Cell>());
+        self.scrollback.push_back(row);
+        self.scroll_bytes = self.scroll_bytes.saturating_add(cost);
+        while self.scrollback.len() > self.row_cap
+            || (self.scroll_bytes > self.byte_cap && !self.scrollback.is_empty())
+        {
+            if let Some(old) = self.scrollback.pop_front() {
+                let cost = old.len().saturating_mul(std::mem::size_of::<Cell>());
+                self.scroll_bytes = self.scroll_bytes.saturating_sub(cost);
+            }
+        }
+    }
+
+    fn set_alternate(&mut self, on: bool) {
+        if on == self.alt {
+            return;
+        }
+        if on {
+            self.alternate = Screen::new(self.cols, self.rows);
+            self.alt = true;
+        } else {
+            self.alt = false;
+        }
+    }
+
+    fn sgr(&mut self, params: &[Option<u16>]) {
+        let nums: Vec<u16> = if params.is_empty() {
+            vec![0]
+        } else {
+            params.iter().map(|p| p.unwrap_or(0)).collect()
+        };
+        let mut i = 0;
+        while i < nums.len() {
+            match nums[i] {
+                0 => self.pen = Pen::reset(),
+                1 => self.pen.flags |= FLAG_BOLD,
+                4 => self.pen.flags |= FLAG_UNDERLINE,
+                7 => self.pen.flags |= FLAG_INVERSE,
+                22 => self.pen.flags &= !FLAG_BOLD,
+                24 => self.pen.flags &= !FLAG_UNDERLINE,
+                27 => self.pen.flags &= !FLAG_INVERSE,
+                30..=37 => self.pen.fg = Color::Indexed((nums[i] - 30) as u8),
+                40..=47 => self.pen.bg = Color::Indexed((nums[i] - 40) as u8),
+                90..=97 => self.pen.fg = Color::Indexed((nums[i] - 90 + 8) as u8),
+                100..=107 => self.pen.bg = Color::Indexed((nums[i] - 100 + 8) as u8),
+                39 => self.pen.fg = Color::Default,
+                49 => self.pen.bg = Color::Default,
+                38 | 48 => {
+                    let fg = nums[i] == 38;
+                    if nums.get(i + 1) == Some(&5) {
+                        if let Some(&n) = nums.get(i + 2) {
+                            let color = Color::Indexed(n.min(255) as u8);
+                            if fg {
+                                self.pen.fg = color;
+                            } else {
+                                self.pen.bg = color;
+                            }
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    if nums.get(i + 1) == Some(&2) {
+                        if let (Some(&r), Some(&g), Some(&b)) =
+                            (nums.get(i + 2), nums.get(i + 3), nums.get(i + 4))
+                        {
+                            let color = Color::Rgb(r.min(255) as u8, g.min(255) as u8, b.min(255) as u8);
+                            if fg {
+                                self.pen.fg = color;
+                            } else {
+                                self.pen.bg = color;
+                            }
+                            i += 5;
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+}
+
+fn line_text(row: &[Cell]) -> String {
+    let mut text: String = row.iter().map(|cell| cell.ch).collect();
+    while text.ends_with(' ') {
+        text.pop();
+    }
+    text
+}
+
+/// Drop trailing empty lines. Internal empty lines stay.
+pub fn trim_trailing_empty(lines: Vec<String>) -> Vec<String> {
+    let mut lines = lines;
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    lines
+}
+
+pub fn last_nonempty(lines: &[String], n: usize) -> Vec<String> {
+    let kept: Vec<String> = lines.iter().filter(|line| !line.is_empty()).cloned().collect();
+    if n >= kept.len() {
+        kept
+    } else {
+        kept[kept.len() - n..].to_vec()
+    }
+}
+
+fn param_numbers(params: &[Option<u16>]) -> Vec<u16> {
+    if params.is_empty() {
+        vec![0]
+    } else {
+        params.iter().map(|p| p.unwrap_or(0)).collect()
+    }
+}
+
+/// Cursor-motion count. Missing and zero both mean 1.
+fn motion(params: &[Option<u16>]) -> usize {
+    match params.first().copied().flatten() {
+        None | Some(0) => 1,
+        Some(n) => n as usize,
+    }
+}
+
+fn one_based(value: Option<u16>) -> usize {
+    match value {
+        None | Some(0) => 0,
+        Some(n) => (n as usize) - 1,
+    }
+}
+
+fn take_utf8(buf: &mut Vec<u8>) -> Option<char> {
+    let width = utf8_width(buf[0]);
+    if width == 0 {
+        buf.clear();
+        return None;
+    }
+    if buf.len() < width {
+        return None;
+    }
+    let ch = std::str::from_utf8(&buf[..width])
+        .ok()
+        .and_then(|s| s.chars().next())
+        .unwrap_or('\u{fffd}');
+    buf.drain(..width);
+    Some(ch)
+}
+
+fn utf8_width(first: u8) -> usize {
+    if first & 0x80 == 0 {
+        1
+    } else if first & 0xe0 == 0xc0 {
+        2
+    } else if first & 0xf0 == 0xe0 {
+        3
+    } else if first & 0xf8 == 0xf0 {
+        4
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn visible(vt: &Vt) -> Vec<String> {
+        trim_trailing_empty(vt.screen_lines())
+    }
+
+    #[test]
+    fn plain_text_cr_lf_bs_and_tab() {
+        let mut vt = Vt::new(20, 4);
+        vt.feed(b"ab\x08c\r\n");
+        vt.feed(b"a\tb");
+        let lines = visible(&vt);
+        assert_eq!(lines[0], "ac");
+        assert_eq!(lines[1], "a       b");
+    }
+
+    #[test]
+    fn cursor_addressing_and_erase() {
+        let mut vt = Vt::new(10, 4);
+        vt.feed(b"abcdef");
+        vt.feed(b"\x1b[1;2H");
+        assert_eq!(vt.cursor(), (0, 1));
+        vt.feed(b"Z");
+        assert!(visible(&vt)[0].starts_with("aZ"));
+        vt.feed(b"\x1b[2J");
+        assert!(visible(&vt).is_empty() || visible(&vt).iter().all(|l| l.is_empty()));
+        vt.feed(b"xy");
+        vt.feed(b"\x1b[1K");
+        let line = visible(&vt).into_iter().next().unwrap_or_default();
+        assert!(!line.contains('x'));
+    }
+
+    #[test]
+    fn implicit_scroll_keeps_capped_history() {
+        let mut vt = Vt::with_caps(8, 2, 2, 10_000);
+        vt.feed(b"a\r\nb\r\nc\r\nd\r\n");
+        let history = trim_trailing_empty(vt.history_lines());
+        assert!(history.iter().any(|l| l == "b") || history.iter().any(|l| l == "c") || history.iter().any(|l| l == "d"));
+        assert!(vt.scrollback.len() <= 2);
+        assert!(!history.iter().any(|l| l == "a"));
+    }
+
+    #[test]
+    fn sgr_sets_bold_and_colors() {
+        let mut vt = Vt::new(10, 2);
+        vt.feed(b"\x1b[1;31mX\x1b[0m");
+        let cell = vt.cell(0, 0);
+        assert_eq!(cell.ch, 'X');
+        assert!(cell.bold);
+        assert_eq!(cell.fg, Color::Indexed(1));
+        vt.feed(b"\x1b[4;7mY");
+        let y = vt.cell(0, 1);
+        assert!(y.underline && y.inverse);
+        vt.feed(b"\x1b[38;5;200mZ");
+        assert_eq!(vt.cell(0, 2).fg, Color::Indexed(200));
+        vt.feed(b"\x1b[38;2;1;2;3mQ");
+        assert_eq!(vt.cell(0, 3).fg, Color::Rgb(1, 2, 3));
+    }
+
+    #[test]
+    fn alternate_screen_and_cursor_visibility() {
+        let mut vt = Vt::new(10, 3);
+        vt.feed(b"primary");
+        vt.feed(b"\x1b[?1049h");
+        vt.feed(b"ALT");
+        assert_eq!(visible(&vt), vec!["ALT".to_string()]);
+        vt.feed(b"\x1b[?25l");
+        assert!(!vt.cursor_visible());
+        vt.feed(b"\x1b[?1049l");
+        assert_eq!(visible(&vt), vec!["primary".to_string()]);
+        vt.feed(b"\x1b[?25h");
+        assert!(vt.cursor_visible());
+    }
+
+    #[test]
+    fn osc_title_and_split_sequences() {
+        let mut vt = Vt::new(10, 2);
+        vt.feed(b"\x1b]0;hello");
+        assert_eq!(vt.title(), "");
+        vt.feed(b"\x07");
+        assert_eq!(vt.title(), "hello");
+        vt.feed(b"\x1b]2;two");
+        vt.feed(b"\x1b\\");
+        assert_eq!(vt.title(), "two");
+
+        vt.feed(b"\x1b");
+        vt.feed(b"[1;1H");
+        vt.feed(b"Z");
+        assert_eq!(vt.cell(0, 0).ch, 'Z');
+
+        vt.feed(b"\x1b[2");
+        vt.feed(b"J");
+        assert_eq!(vt.cell(0, 0).ch, ' ');
+
+        // Unknown finals are consumed; the following graphic character remains.
+        vt.feed(b"\x1b[1;1H\x1b[999~Z");
+        assert_eq!(vt.cell(0, 0).ch, 'Z');
+    }
+
+    #[test]
+    fn split_utf8_and_bel() {
+        let mut vt = Vt::new(10, 2);
+        vt.feed(&[0xc2]);
+        assert_eq!(vt.cell(0, 0).ch, ' ');
+        vt.feed(&[0xa9]);
+        assert_eq!(vt.cell(0, 0).ch, '\u{a9}');
+        vt.feed(b"\x07!");
+        assert_eq!(vt.cell(0, 1).ch, '!');
+    }
+
+    #[test]
+    fn byte_cap_drops_oldest_rows() {
+        let mut vt = Vt::with_caps(4, 1, 50, std::mem::size_of::<Cell>() * 4);
+        vt.feed(b"a\r\nb\r\nc\r\n");
+        assert!(vt.scrollback.len() <= 1);
+    }
+
+    #[test]
+    fn line_filters() {
+        let lines = vec!["a".into(), "".into(), "b".into(), "".into()];
+        assert_eq!(trim_trailing_empty(lines.clone()), vec!["a", "", "b"]);
+        assert_eq!(last_nonempty(&lines, 1), vec!["b"]);
+        assert_eq!(last_nonempty(&lines, 5), vec!["a", "b"]);
+    }
+}
