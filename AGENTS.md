@@ -77,10 +77,42 @@ Install and uninstall are opt-in. They require `--dir`, show the change, and wri
 
 ```
 herd run NAME -- /bin/sh
-herd run NAME --cwd /tmp -- /usr/bin/env
+herd run --name NAME -- /bin/sh
+herd run --name NAME --cwd /tmp -- /usr/bin/env
 ```
 
-Pass an argv list after `--`. Keep untrusted names out of `sh -c`.
+Pass an argv list after `--`. Keep untrusted names out of `sh -c`. Give the name once, either positionally or with `--name`. Names match `[A-Za-z0-9._-]`, are 1 to 64 characters, and do not start with `-`.
+
+## Names
+
+```
+herd rename OLD NEW
+herd rename --json OLD NEW
+```
+
+`herd rename` renames a live or remembered pane in one step. The new name shows at once in `list`, `get`, `wait`, `seen`, hook results, and the log, and it is saved with the remembered marks. An illegal name fails with `invalid_name`. A name already used by a live or remembered pane fails with `name_taken`. A missing pane fails with `not_found`. Renaming does not touch the process. Rename only panes the user asked you to rename.
+
+## Sounds and notifications
+
+```
+herd config
+herd config sounds on
+herd config notifications on
+herd config sounds off
+herd config notifications off
+```
+
+Sounds and notifications are off until you turn them on, even after `herd enable`. When a live pane becomes `done` or `blocked`, Herd can play a system sound with `/usr/bin/afplay` (`Glass` for done, `Sosumi` for blocked) and show a notification with `/usr/bin/osascript`. The notification says only the pane name and the state, for example `agent: done`. It never includes prompt text, screen text, or hook payloads. Both run as argv lists, not through a shell, and Herd does not wait for them. `working`, `idle`, and `unknown` never alert.
+
+The flags live in the same `config.json` as `enabled`, and `herd enable` and `herd disable` keep them:
+
+```
+{ "enabled": true, "sounds": false, "notifications": false,
+  "sound_events": { "done": true, "blocked": true },
+  "notification_events": { "done": true, "blocked": true } }
+```
+
+`sounds` and `notifications` default to false. Each per-event key defaults to true once its master flag is on; set one to `false` to silence that event. Do not turn alerts on unless the user asked for them.
 
 `herd run`, `herd send`, `herd prompt`, `herd keys`, and `herd daemon start` fail with `disabled` while the flag is off. The daemon enforces this too, so a direct socket client cannot bypass it. `herd list`, `herd read`, `herd wait`, `herd seen`, and `herd stop` can still reach a daemon that is already running, so live panes can be inspected and wound down. `herd disable` does not kill those panes. While Herd is disabled, Neovim uses herdr again.
 

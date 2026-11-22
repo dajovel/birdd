@@ -79,6 +79,8 @@ fn dispatch(args: &[String]) -> Result<Outcome, HerdError> {
         "keys" => cmd_keys(&left[1..], json),
         "wait" => cmd_wait(&left[1..], json),
         "seen" => cmd_seen(&left[1..], json),
+        "rename" => cmd_rename(&left[1..], json),
+        "config" => cmd_config(&left[1..], json),
         "hooks" => cmd_hooks(&left[1..]),
         "stop" => cmd_stop(&left[1..], json),
         "enable" => cmd_enable(&left[1..], json),
@@ -92,22 +94,42 @@ fn dispatch(args: &[String]) -> Result<Outcome, HerdError> {
 }
 
 fn cmd_run(args: &[&str], cmd: &[String], has_dd: bool, json: bool) -> Result<Outcome, HerdError> {
+    let run_usage = "usage: herd run <name> [--cwd PATH] -- <cmd> [args...]\n       herd run --name <name> [--cwd PATH] -- <cmd> [args...]";
     if !has_dd || cmd.is_empty() {
-        return Err(usage("usage: herd run <name> [--cwd PATH] -- <cmd> [args...]"));
+        return Err(usage(run_usage));
     }
-    let name = args.first().copied().ok_or_else(|| usage("missing pane name"))?;
-    validate_name(name)?;
+    let mut positional = None;
+    let mut flagged = None;
     let mut cwd_arg = None;
-    let mut index = 1;
+    let mut index = 0;
     while index < args.len() {
-        if args[index] == "--cwd" {
-            let value = args.get(index + 1).ok_or_else(|| usage("missing --cwd path"))?;
-            cwd_arg = Some(*value);
-            index += 2;
-        } else {
-            return Err(usage("unknown argument"));
+        match args[index] {
+            "--cwd" => {
+                let value = args.get(index + 1).ok_or_else(|| usage("missing --cwd path"))?;
+                cwd_arg = Some(*value);
+                index += 2;
+            }
+            "--name" => {
+                let value = args.get(index + 1).ok_or_else(|| usage("missing --name value"))?;
+                if flagged.is_some() {
+                    return Err(usage("--name given twice"));
+                }
+                flagged = Some(*value);
+                index += 2;
+            }
+            other if index == 0 && positional.is_none() && !other.starts_with("--") => {
+                positional = Some(other);
+                index += 1;
+            }
+            _ => return Err(usage("unknown argument")),
         }
     }
+    let name = match (positional, flagged) {
+        (Some(_), Some(_)) => return Err(usage("give the name once: positional or --name")),
+        (Some(name), None) | (None, Some(name)) => name,
+        (None, None) => return Err(usage("missing pane name")),
+    };
+    validate_name(name)?;
     let cwd = match cwd_arg {
         Some(path) => runtime::absolute(Path::new(path)).map_err(|_| {
             HerdError::new(code::INVALID_REQUEST, "cwd is not usable")
@@ -448,6 +470,67 @@ fn cmd_seen(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
         return Ok(ok(result.to_string()));
     }
     Ok(ok(format_state_or_bytes(&result)))
+}
+
+fn cmd_rename(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+    let [old, new] = args else {
+        return Err(usage("usage: herd rename <old> <new>"));
+    };
+    validate_name(old)?;
+    validate_name(new)?;
+    let runtime_dir = observe_runtime()?;
+    let result = call(
+        &runtime_dir,
+        "pane.rename",
+        json!({"name": old, "new_name": new}),
+        Duration::from_secs(10),
+    )?;
+    if json_out {
+        return Ok(ok(result.to_string()));
+    }
+    Ok(ok(format!("renamed: {old} -> {new}\n{}", format_state_or_bytes(&result))))
+}
+
+fn cmd_config(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+    match args {
+        [] => {}
+        [key, value] => {
+            let on = match *value {
+                "on" | "true" => true,
+                "off" | "false" => false,
+                _ => return Err(usage("usage: herd config [sounds|notifications on|off]")),
+            };
+            let key = match *key {
+                "sounds" => "sounds",
+                "notifications" => "notifications",
+                _ => return Err(usage("usage: herd config [sounds|notifications on|off]")),
+            };
+            config::set_flag(key, on)?;
+        }
+        _ => return Err(usage("usage: herd config [sounds|notifications on|off]")),
+    }
+    let alerts = config::alerts();
+    let enabled = config::is_enabled();
+    if json_out {
+        return Ok(ok(json!({
+            "enabled": enabled,
+            "sounds": alerts.sounds,
+            "notifications": alerts.notifications,
+            "sound_events": {"done": alerts.sound_done, "blocked": alerts.sound_blocked},
+            "notification_events": {"done": alerts.notify_done, "blocked": alerts.notify_blocked},
+        })
+        .to_string()));
+    }
+    let word = |b: bool| if b { "on" } else { "off" };
+    Ok(ok(format!(
+        "enabled: {enabled}\nsounds: {}\nnotifications: {}\nsound_events: done={} blocked={}\nnotification_events: done={} blocked={}",
+        word(alerts.sounds),
+        word(alerts.notifications),
+        word(alerts.sound_done),
+        word(alerts.sound_blocked),
+        word(alerts.notify_done),
+        word(alerts.notify_blocked),
+    )))
 }
 
 fn cmd_hooks(args: &[&str]) -> Result<Outcome, HerdError> {
@@ -812,8 +895,9 @@ fn format_state_or_bytes(value: &Value) -> String {
             .get("completion_id")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
+        let name = value.get("name").and_then(|v| v.as_str()).unwrap_or("-");
         return format!(
-            "lifecycle: {lifecycle}\nactivity: {activity}\nsource: {source}\nconfidence: {confidence}\ncompletion_id: {completion}"
+            "name: {name}\nlifecycle: {lifecycle}\nactivity: {activity}\nsource: {source}\nconfidence: {confidence}\ncompletion_id: {completion}"
         );
     }
     let bytes = value.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -883,6 +967,8 @@ Herd is off until `herd enable`.
   herd disable
   herd status
   herd run <name> [--cwd PATH] -- <cmd> [args...]
+  herd run --name <name> [--cwd PATH] -- <cmd> [args...]
+  herd rename <old> <new>
   herd list
   herd get <name>
   herd read <name> [--lines N] [--history] [--screen]
@@ -892,6 +978,9 @@ Herd is off until `herd enable`.
   herd wait <name> [--until STATE] [--timeout MS]
   herd seen <name> [--id N]
   herd seen --all
+  herd config
+  herd config sounds on|off
+  herd config notifications on|off
   herd hook <claude|codex>
   herd hooks print|install|uninstall <claude|codex> [--dir PATH]
   herd stop <name>
@@ -906,6 +995,9 @@ wait and prompt --wait understand exited, quiet, running, working, idle,
 blocked, and done. `idle` also matches `done`. Pass the completion_id you
 observed to `herd seen <name> --id N` so a newer completion is not cleared. `herd hook` prints nothing, exits 0, and does not start herdd.
 install and uninstall require --dir.
+Sounds and notifications are off until `herd config sounds on` or
+`herd config notifications on`, even after `herd enable`. They fire when a
+live pane becomes done or blocked, and show only the pane name and state.
 A stopped daemon does not keep the process or the screen. Remembered names
 come back as exited and do not revive a process.
 "

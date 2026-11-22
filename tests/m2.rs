@@ -621,3 +621,61 @@ fn hook_spool_ignores_a_crafted_socket_parent() {
     assert!(spool.contains("Stop"), "{spool}");
     assert_user_untouched(&marks);
 }
+
+#[test]
+fn a_remembered_name_follows_rename_across_restarts() {
+    let marks = user_marks();
+    let guard = Guard::new();
+    let herd = guard.herd.to_string_lossy().into_owned();
+    must(
+        guard
+            .command()
+            .args(["run", "--name", "agent", "--", helper(), &herd, "claude"])
+            .output()
+            .unwrap(),
+    );
+    wait_screen(&guard, "agent", "HERD_M2_READY");
+    send_hook_hist(&guard, "agent", r#"{"hook_event_name":"SessionStart","session_id":"sess-r","cwd":"/tmp"}"#, 1);
+    let live = must(guard.command().args(["rename", "--json", "agent", "worker"]).output().unwrap());
+    let live = json_stdout(&live);
+    assert_eq!(live["name"], "worker");
+    assert_eq!(live["old_name"], "agent");
+    assert_eq!(live["session_id"], "sess-r");
+    // A hook from inside the renamed pane reports the new name.
+    send_hook_hist(&guard, "worker", r#"{"hook_event_name":"UserPromptSubmit","session_id":"sess-r"}"#, 2);
+    assert_eq!(pane(&guard, "worker")["activity"], "working");
+    let state_path = guard.data_home.join("herd").join("state.json");
+    let state = fs::read_to_string(&state_path).unwrap();
+    assert!(state.contains("\"worker\""), "{state}");
+    assert!(!state.contains("\"agent\""), "{state}");
+
+    must(guard.command().args(["daemon", "stop"]).output().unwrap());
+    must(guard.command().args(["daemon", "start"]).output().unwrap());
+    let remembered = pane(&guard, "worker");
+    assert_eq!(remembered["lifecycle"], "exited");
+    assert_eq!(remembered["session_id"], "sess-r");
+
+    let renamed = must(guard.command().args(["rename", "--json", "worker", "archived"]).output().unwrap());
+    let renamed = json_stdout(&renamed);
+    assert_eq!(renamed["name"], "archived");
+    assert_eq!(renamed["lifecycle"], "exited");
+    let listed = must(guard.command().args(["list", "--json"]).output().unwrap());
+    let names: Vec<String> = json_stdout(&listed)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names, vec!["archived".to_string()]);
+    let listed_text = must(guard.command().args(["list"]).output().unwrap());
+    assert!(text(&listed_text.stdout).starts_with("archived\t0\texited/"), "{}", text(&listed_text.stdout));
+
+    must(guard.command().args(["daemon", "stop"]).output().unwrap());
+    must(guard.command().args(["daemon", "start"]).output().unwrap());
+    let again = pane(&guard, "archived");
+    assert_eq!(again["session_id"], "sess-r");
+    assert_eq!(again["cwd"], "/tmp");
+    let seen = must(guard.command().args(["seen", "archived"]).output().unwrap());
+    assert!(text(&seen.stdout).contains("name: archived"), "{}", text(&seen.stdout));
+    assert_user_untouched(&marks);
+}
