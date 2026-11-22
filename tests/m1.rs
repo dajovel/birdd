@@ -1004,3 +1004,121 @@ fn prompt_uses_bracketed_paste_when_the_program_asks() {
         "{screen}"
     );
 }
+
+#[test]
+fn run_by_name_flag_or_positional_and_rename_a_live_pane() {
+    let guard = Guard::new();
+    let flagged = must(
+        guard
+            .command()
+            .args(["run", "--name", "flagged", "--", helper()])
+            .output()
+            .unwrap(),
+    );
+    assert!(text(&flagged.stdout).contains("name: flagged"), "{}", explain(&flagged));
+    must(
+        guard
+            .command()
+            .args(["run", "plain", "--", helper()])
+            .output()
+            .unwrap(),
+    );
+    let _ = wait_read(&guard, "flagged", "HERD_M1_READY");
+    let _ = wait_read(&guard, "plain", "HERD_M1_READY");
+    let pid = pane_json(&guard, "flagged")["pid"].as_u64().unwrap();
+
+    for bad in [
+        vec!["run", "--json", "--name", "has space", "--", helper()],
+        vec!["run", "--json", "--name", "-x", "--", helper()],
+    ] {
+        let out = guard.command().args(&bad).output().unwrap();
+        assert!(!success(&out), "{bad:?}");
+        assert_eq!(json_stdout(&out)["error"]["code"], "invalid_name", "{bad:?}");
+    }
+    let both = guard
+        .command()
+        .args(["run", "one", "--name", "two", "--", helper()])
+        .output()
+        .unwrap();
+    assert!(!success(&both), "{}", explain(&both));
+    let none = guard.command().args(["run", "--", helper()]).output().unwrap();
+    assert!(!success(&none), "{}", explain(&none));
+    let taken = guard
+        .command()
+        .args(["run", "--json", "--name", "plain", "--", helper()])
+        .output()
+        .unwrap();
+    assert_eq!(json_stdout(&taken)["error"]["code"], "name_taken");
+
+    let renamed = must(
+        guard
+            .command()
+            .args(["rename", "flagged", "renamed"])
+            .output()
+            .unwrap(),
+    );
+    let shown = text(&renamed.stdout);
+    assert!(shown.contains("renamed: flagged -> renamed"), "{shown}");
+    assert!(shown.contains("name: renamed"), "{shown}");
+
+    let listed = must(guard.command().args(["list"]).output().unwrap());
+    let listed_text = text(&listed.stdout);
+    assert!(listed_text.lines().any(|l| l.starts_with("renamed\t")), "{listed_text}");
+    assert!(!listed_text.lines().any(|l| l.starts_with("flagged\t")), "{listed_text}");
+    let entry = pane_json(&guard, "renamed");
+    assert_eq!(entry["pid"].as_u64().unwrap(), pid);
+    assert_eq!(entry["name"], "renamed");
+
+    let got = must(guard.command().args(["get", "--json", "renamed"]).output().unwrap());
+    assert_eq!(json_stdout(&got)["name"], "renamed");
+    let got_text = must(guard.command().args(["get", "renamed"]).output().unwrap());
+    assert!(text(&got_text.stdout).starts_with("name: renamed\n"));
+    let gone = guard.command().args(["get", "--json", "flagged"]).output().unwrap();
+    assert_eq!(json_stdout(&gone)["error"]["code"], "not_found");
+    let waited = must(
+        guard
+            .command()
+            .args(["wait", "renamed", "--until", "running", "--timeout", "1000"])
+            .output()
+            .unwrap(),
+    );
+    assert!(text(&waited.stdout).contains("name: renamed"), "{}", text(&waited.stdout));
+    let waited_json = must(
+        guard
+            .command()
+            .args(["wait", "--json", "renamed", "--until", "running", "--timeout", "1000"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(json_stdout(&waited_json)["name"], "renamed");
+
+    let token = "RENAMEDTOKEN";
+    must(
+        guard
+            .command()
+            .args(["send", "renamed", "--", &format!("{token}\n")])
+            .output()
+            .unwrap(),
+    );
+    let _ = wait_read(&guard, "renamed", token);
+
+    for (args, code) in [
+        (["rename", "renamed", "plain"], "name_taken"),
+        (["rename", "renamed", "renamed"], "name_taken"),
+        (["rename", "renamed", "bad/name"], "invalid_name"),
+        (["rename", "nosuch", "fresh"], "not_found"),
+    ] {
+        let mut full = vec!["--json"];
+        full.extend_from_slice(&args);
+        let out = guard.command().args(&full).output().unwrap();
+        assert!(!success(&out), "{args:?}");
+        assert_eq!(json_stdout(&out)["error"]["code"], code, "{args:?}");
+    }
+
+    let log = fs::read_to_string(guard.dir.join("herdd.log")).unwrap_or_default();
+    assert!(log.contains("event=pane_rename name=renamed old_name=flagged"), "{log}");
+    assert!(!log.contains(token), "{log}");
+    must(guard.command().args(["stop", "renamed"]).output().unwrap());
+    assert!(!pid_alive(pid));
+    must(guard.command().args(["stop", "plain"]).output().unwrap());
+}

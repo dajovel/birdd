@@ -1,6 +1,7 @@
 //! `herdd`: one process per user, owner of the PTYs, no network and no UI.
 
 use crate::activity::{self, Activity, Source, Status};
+use crate::alert;
 use crate::ancestry;
 use crate::error::{code, HerdError};
 use crate::hooks::{self, Report};
@@ -48,6 +49,16 @@ enum Lifecycle {
     Exited,
 }
 
+impl Pane {
+    fn name(&self) -> String {
+        self.name.lock().unwrap_or_else(|err| err.into_inner()).clone()
+    }
+
+    fn set_name(&self, name: &str) {
+        *self.name.lock().unwrap_or_else(|err| err.into_inner()) = name.to_string();
+    }
+}
+
 impl Lifecycle {
     fn as_str(self) -> &'static str {
         match self {
@@ -85,7 +96,8 @@ struct Proc {
 }
 
 struct Pane {
-    name: String,
+    /// Changed only by `pane.rename`, under the pane map and memory locks.
+    name: Mutex<String>,
     id: String,
     pid: i32,
     writer: Mutex<OwnedFd>,
@@ -422,6 +434,7 @@ fn dispatch(server: &Arc<Server>, line: &str, peer: Option<i32>) -> (Value, bool
         "pane.stop" => stop_method(server, &params),
         "pane.seen" => seen_pane(server, &params),
         "pane.seen_all" => Ok(seen_all(server)),
+        "pane.rename" => rename_pane(server, &params),
         "hook.report" => hook_report(server, &params, peer),
         "daemon.stop" => {
             return (ok_response(id, json!({"stopping": true})), true);
@@ -502,7 +515,7 @@ fn spawn_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> 
     let pane = install_pane(server, name, &cwd, &argv, pty)?;
     let lifecycle = lock_meta(&pane.meta).lifecycle.as_str();
     Ok(json!({
-        "name": pane.name,
+        "name": pane.name(),
         "id": pane.id,
         "pid": pane.pid,
         "lifecycle": lifecycle,
@@ -531,7 +544,7 @@ fn install_pane(
         status.cwd = cwd.to_string();
     }
     let pane = Arc::new(Pane {
-        name: name.to_string(),
+        name: Mutex::new(name.to_string()),
         id: random_hex(8),
         pid: pty.pid,
         writer: Mutex::new(writer),
@@ -620,7 +633,7 @@ fn reader_loop(server: Arc<Server>, pane: Arc<Pane>, fd: OwnedFd) {
     server.log.event(
         "pane_exit",
         &[
-            ("name", &pane.name),
+            ("name", &pane.name()),
             ("pid", &pane.pid.to_string()),
             (
                 "code",
@@ -653,7 +666,7 @@ fn list_panes(server: &Arc<Server>) -> Value {
 
 fn summary(pane: &Pane) -> Value {
     let meta = lock_meta(&pane.meta);
-    let mut body = status_fields(&pane.name, &meta);
+    let mut body = status_fields(&pane.name(), &meta);
     body["pid"] = json!(pane.pid);
     body["cwd"] = json!(shown_cwd(&meta));
     body["cmd"] = json!(meta.argv.first().cloned().unwrap_or_default());
@@ -670,7 +683,7 @@ fn get_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
     let vt = lock_vt(&pane.vt);
     let (row, col) = vt.cursor();
     Ok(json!({
-        "name": pane.name,
+        "name": pane.name(),
         "id": pane.id,
         "pid": pane.pid,
         "started_unix_ms": meta.started_ms,
@@ -757,7 +770,7 @@ fn send_text(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
     server.log.event(
         "pane_send",
         &[
-            ("name", &pane.name),
+            ("name", &pane.name()),
             ("bytes", &bytes.to_string()),
         ],
     );
@@ -778,7 +791,7 @@ fn prompt(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
     server.log.event(
         "pane_prompt",
         &[
-            ("name", &pane.name),
+            ("name", &pane.name()),
             ("bytes", &bytes.to_string()),
         ],
     );
@@ -800,7 +813,7 @@ fn send_keys(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
     server.log.event(
         "pane_keys",
         &[
-            ("name", &pane.name),
+            ("name", &pane.name()),
             ("count", &keys.len().to_string()),
             ("bytes", &bytes.to_string()),
         ],
@@ -880,14 +893,14 @@ fn wait_on(
 
 fn state_value(pane: &Pane) -> Value {
     let meta = lock_meta(&pane.meta);
-    status_fields(&pane.name, &meta)
+    status_fields(&pane.name(), &meta)
 }
 
 fn stop_method(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
     let pane = lookup(server, params)?;
     let code = stop_pane(server, &pane)?;
     Ok(json!({
-        "name": pane.name,
+        "name": pane.name(),
         "pid": pane.pid,
         "lifecycle": "exited",
         "exit_code": code,
@@ -900,7 +913,7 @@ fn stop_pane(server: &Arc<Server>, pane: &Pane) -> Result<Option<i32>, HerdError
     if signalled {
         server.log.event(
             "pane_stop",
-            &[("name", &pane.name), ("pid", &pane.pid.to_string())],
+            &[("name", &pane.name()), ("pid", &pane.pid.to_string())],
         );
     }
     remember_pane(server, pane);
@@ -1174,24 +1187,81 @@ fn note_output_hints(pane: &Pane, before: &str, after: &str) {
 }
 
 fn remember_pane(server: &Arc<Server>, pane: &Pane) {
-    let meta = lock_meta(&pane.meta);
-    let rec = Record {
-        name: pane.name.clone(),
-        status: meta.status.clone(),
-        last_pid: pane.pid.max(0) as u32,
-        start_sec: meta.start_sec,
+    let (status, start_sec) = {
+        let meta = lock_meta(&pane.meta);
+        (meta.status.clone(), meta.start_sec)
     };
-    drop(meta);
-    remember_record(server, rec);
-}
-
-fn remember_record(server: &Arc<Server>, rec: Record) {
+    // Read the name while holding the memory lock: a concurrent rename holds
+    // the same lock, so the record cannot land under a stale name.
     let mut memory = lock_memory(&server.memory);
-    memory.insert(rec.name.clone(), rec);
+    let name = pane.name();
+    let rec = Record {
+        name: name.clone(),
+        status,
+        last_pid: pane.pid.max(0) as u32,
+        start_sec,
+    };
+    memory.insert(name, rec);
     let snapshot = memory.clone();
     drop(memory);
     if let Some(dir) = &server.data_dir {
         let _ = persist::store(dir, &snapshot);
+    }
+}
+
+fn rename_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+    let old = required_str(params, "name")?;
+    let new = required_str(params, "new_name")?;
+    if !name::validate(old) || !name::validate(new) {
+        return Err(HerdError::new(code::INVALID_NAME, "invalid pane name"));
+    }
+    if old == new {
+        return Err(HerdError::new(code::NAME_TAKEN, "pane name is taken"));
+    }
+    let (live, snapshot) = {
+        let mut map = lock_map(&server.panes);
+        let mut memory = lock_memory(&server.memory);
+        if map.contains_key(new) || memory.contains_key(new) {
+            return Err(HerdError::new(code::NAME_TAKEN, "pane name is taken"));
+        }
+        if !map.contains_key(old) && !memory.contains_key(old) {
+            return Err(HerdError::new(code::NOT_FOUND, "no such pane"));
+        }
+        let live = map.remove(old);
+        if let Some(pane) = &live {
+            pane.set_name(new);
+            map.insert(new.to_string(), Arc::clone(pane));
+        }
+        if let Some(mut rec) = memory.remove(old) {
+            rec.name = new.to_string();
+            memory.insert(new.to_string(), rec);
+        }
+        (live, memory.clone())
+    };
+    if let Some(pane) = &live {
+        remember_pane(server, pane);
+    } else if let Some(dir) = &server.data_dir {
+        let _ = persist::store(dir, &snapshot);
+    }
+    server
+        .log
+        .event("pane_rename", &[("name", new), ("old_name", old)]);
+    match &live {
+        Some(pane) => {
+            let meta = lock_meta(&pane.meta);
+            let mut body = status_fields(&pane.name(), &meta);
+            body["old_name"] = json!(old);
+            Ok(body)
+        }
+        None => {
+            let memory = lock_memory(&server.memory);
+            let rec = memory
+                .get(new)
+                .ok_or_else(|| HerdError::new(code::NOT_FOUND, "no such pane"))?;
+            let mut body = remembered_summary(rec);
+            body["old_name"] = json!(old);
+            Ok(body)
+        }
     }
 }
 
@@ -1207,7 +1277,7 @@ fn seen_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
             let id = id.unwrap_or(meta.status.completion_id);
             activity::acknowledge(&mut meta.status, id);
             meta.last_change_ms = unix_ms();
-            status_fields(&pane.name, &meta)
+            status_fields(&pane.name(), &meta)
         };
         remember_pane(server, &pane);
         server.log.event(
@@ -1243,7 +1313,7 @@ fn seen_all(server: &Arc<Server>) -> Value {
         let id = meta.status.completion_id;
         activity::acknowledge(&mut meta.status, id);
         meta.last_change_ms = unix_ms();
-        names.push(pane.name.clone());
+        names.push(pane.name());
         drop(meta);
         remember_pane(server, pane);
     }
@@ -1284,7 +1354,7 @@ fn apply_report(
 ) -> Result<Value, HerdError> {
     if let Some(pane) = find_live(server, &ancestors, &report.session_id) {
         apply_live(server, &pane, report, effect);
-        return Ok(json!({"applied": true, "name": pane.name}));
+        return Ok(json!({"applied": true, "name": pane.name()}));
     }
     if report.session_id.is_empty() {
         return Ok(json!({"applied": false}));
@@ -1324,8 +1394,9 @@ fn apply_report(
 }
 
 fn apply_live(server: &Arc<Server>, pane: &Pane, report: &Report, effect: activity::Effect) {
-    let activity = {
+    let (before, after) = {
         let mut meta = lock_meta(&pane.meta);
+        let before = meta.status.activity;
         activity::apply_hook(&mut meta.status, effect);
         if !report.session_id.is_empty() {
             meta.status.session_id = report.session_id.clone();
@@ -1334,15 +1405,45 @@ fn apply_live(server: &Arc<Server>, pane: &Pane, report: &Report, effect: activi
             meta.status.cwd = report.cwd.clone();
         }
         meta.last_change_ms = unix_ms();
-        meta.status.activity.as_str().to_string()
+        (before, meta.status.activity)
     };
+    let activity = after.as_str();
     remember_pane(server, pane);
+    alert_on_change(server, pane, before, after);
     server.log.event(
         "hook",
         &[
-            ("name", pane.name.as_str()),
-            ("activity", activity.as_str()),
+            ("name", pane.name().as_str()),
+            ("activity", activity),
             ("source", "hook"),
+        ],
+    );
+}
+
+/// Sound and/or notify when a live pane newly becomes done or blocked.
+/// Settings are read from the config file each time, so toggles apply at
+/// once. Only the pane name and state are logged.
+fn alert_on_change(server: &Arc<Server>, pane: &Pane, before: Activity, after: Activity) {
+    if before == after {
+        return;
+    }
+    let event = match after {
+        Activity::Done => alert::Event::Done,
+        Activity::Blocked => alert::Event::Blocked,
+        _ => return,
+    };
+    let name = pane.name();
+    let plans = alert::plan(&crate::config::alerts(), event, &name);
+    if plans.is_empty() {
+        return;
+    }
+    let started = alert::fire(plans);
+    server.log.event(
+        "alert",
+        &[
+            ("name", name.as_str()),
+            ("state", event.as_str()),
+            ("started", &started.to_string()),
         ],
     );
 }
@@ -1512,7 +1613,7 @@ mod tests {
         let mut meta = new_meta("/", &[], Status::new(), start_sec);
         meta.lifecycle = Lifecycle::Running;
         Pane {
-            name: "t".into(),
+            name: Mutex::new("t".into()),
             id: "t".into(),
             pid,
             writer: Mutex::new(OwnedFd::from(null)),

@@ -1,7 +1,14 @@
 //! User on/off flag. Missing file, missing field, or false means disabled.
 //!
 //! The file is `$XDG_CONFIG_HOME/herd/config.json`, or `~/.config/herd/config.json`
-//! when `XDG_CONFIG_HOME` is unset. It stores only `{ "enabled": true|false }`.
+//! when `XDG_CONFIG_HOME` is unset. Keys:
+//!
+//! - `enabled` (default false)
+//! - `sounds`, `notifications` (default false, independent of `enabled`)
+//! - `sound_events`, `notification_events`: `{ "done": bool, "blocked": bool }`,
+//!   each event defaulting to true once its master flag is on.
+//!
+//! Writing one key keeps the others.
 
 use crate::error::{code, HerdError};
 use crate::runtime;
@@ -35,6 +42,52 @@ pub fn set_enabled(enabled: bool) -> Result<(), HerdError> {
     write_flag(&dir, enabled)
 }
 
+/// Set `sounds` or `notifications`, keeping every other key.
+pub fn set_flag(key: &str, on: bool) -> Result<(), HerdError> {
+    if key != "sounds" && key != "notifications" {
+        return Err(HerdError::new(code::INVALID_REQUEST, "unknown config key"));
+    }
+    let dir = config_dir()?;
+    write_key(&dir, key, Value::Bool(on))
+}
+
+/// Alert settings. Everything is off unless the file says otherwise.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Alerts {
+    pub sounds: bool,
+    pub notifications: bool,
+    pub sound_done: bool,
+    pub sound_blocked: bool,
+    pub notify_done: bool,
+    pub notify_blocked: bool,
+}
+
+pub fn alerts() -> Alerts {
+    config_dir()
+        .ok()
+        .and_then(|dir| read_object(&dir.join(FILE_NAME)))
+        .map(|value| alerts_from(&value))
+        .unwrap_or_default()
+}
+
+fn alerts_from(value: &Value) -> Alerts {
+    let flag = |key: &str| value.get(key).and_then(Value::as_bool) == Some(true);
+    // A per-event override is only honoured when it is a real boolean false.
+    let event = |group: &str, key: &str| {
+        value.get(group).and_then(|g| g.get(key)).and_then(Value::as_bool) != Some(false)
+    };
+    let sounds = flag("sounds");
+    let notifications = flag("notifications");
+    Alerts {
+        sounds,
+        notifications,
+        sound_done: sounds && event("sound_events", "done"),
+        sound_blocked: sounds && event("sound_events", "blocked"),
+        notify_done: notifications && event("notification_events", "done"),
+        notify_blocked: notifications && event("notification_events", "blocked"),
+    }
+}
+
 fn config_dir() -> Result<PathBuf, HerdError> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         if !xdg.is_empty() {
@@ -58,34 +111,60 @@ fn config_dir() -> Result<PathBuf, HerdError> {
 }
 
 fn flag_is_true(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
+    read_object(path)
+        .map(|value| value.get("enabled").and_then(Value::as_bool) == Some(true))
+        .unwrap_or(false)
+}
+
+/// The config object, if the file is a small regular file holding a JSON object.
+fn read_object(path: &Path) -> Option<Value> {
+    let meta = fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() || meta.len() > 4096 {
-        return false;
+        return None;
     }
-    let Ok(text) = fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else {
-        return false;
-    };
-    value.get("enabled").and_then(Value::as_bool) == Some(true)
+    let text = fs::read_to_string(path).ok()?;
+    let value = serde_json::from_str::<Value>(&text).ok()?;
+    value.is_object().then_some(value)
 }
 
 fn write_flag(dir: &Path, enabled: bool) -> Result<(), HerdError> {
+    write_key(dir, "enabled", Value::Bool(enabled))
+}
+
+/// Rewrite the config with `key` set, keeping the other keys of a valid
+/// existing object. `enabled` is always written first.
+fn write_key(dir: &Path, key: &str, value: Value) -> Result<(), HerdError> {
     ensure_config_dir(dir)?;
+    let mut object = read_object(&dir.join(FILE_NAME))
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    object.insert(key.to_string(), value);
+    let mut ordered = serde_json::Map::new();
+    ordered.insert(
+        "enabled".to_string(),
+        Value::Bool(object.get("enabled").and_then(Value::as_bool) == Some(true)),
+    );
+    for (k, v) in object {
+        if k != "enabled" {
+            ordered.insert(k, v);
+        }
+    }
+    let mut body = serde_json::to_vec(&Value::Object(ordered))
+        .map_err(|_| HerdError::new(code::UNAVAILABLE, "could not write the config"))?;
+    body.push(b'\n');
+    if body.len() > 4096 {
+        return Err(HerdError::new(code::UNAVAILABLE, "config is too large"));
+    }
+    write_body(dir, &body)
+}
+
+fn write_body(dir: &Path, body: &[u8]) -> Result<(), HerdError> {
     let dest = dir.join(FILE_NAME);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp = dir.join(format!(".{}.{nonce}.tmp", std::process::id()));
-    let body: &[u8] = if enabled {
-        b"{\"enabled\":true}\n"
-    } else {
-        b"{\"enabled\":false}\n"
-    };
     let result = (|| {
         let mut file = OpenOptions::new()
             .write(true)
@@ -326,6 +405,49 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
         let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn alert_flags_default_off_and_survive_enable_and_disable() {
+        let parent = scratch();
+        let dir = parent.join("herd");
+        let file = dir.join(FILE_NAME);
+        assert_eq!(alerts_from(&serde_json::json!({})), Alerts::default());
+        assert_eq!(
+            alerts_from(&serde_json::json!({"enabled": true})),
+            Alerts::default(),
+            "enable alone turned alerts on"
+        );
+        write_flag(&dir, true).unwrap();
+        write_key(&dir, "sounds", Value::Bool(true)).unwrap();
+        write_key(&dir, "notifications", Value::Bool(true)).unwrap();
+        write_flag(&dir, false).unwrap();
+        write_flag(&dir, true).unwrap();
+        let value = read_object(&file).unwrap();
+        let got = alerts_from(&value);
+        assert!(got.sounds && got.notifications, "{value}");
+        assert!(got.sound_done && got.sound_blocked && got.notify_done && got.notify_blocked);
+        assert!(flag_is_true(&file));
+        assert_eq!(mode_of(&file), 0o600);
+        write_key(&dir, "sounds", Value::Bool(false)).unwrap();
+        let got = alerts_from(&read_object(&file).unwrap());
+        assert!(!got.sounds && !got.sound_done && got.notifications);
+        let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn per_event_overrides_only_switch_off_with_a_real_false() {
+        let value = serde_json::json!({
+            "sounds": true,
+            "notifications": true,
+            "sound_events": {"done": false},
+            "notification_events": {"done": true, "blocked": false},
+        });
+        let got = alerts_from(&value);
+        assert!(!got.sound_done && got.sound_blocked);
+        assert!(got.notify_done && !got.notify_blocked);
+        let off = serde_json::json!({"sounds": "true", "sound_events": {"done": true}});
+        assert_eq!(alerts_from(&off), Alerts::default());
     }
 
     #[test]
