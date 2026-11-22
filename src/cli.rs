@@ -19,6 +19,10 @@ struct Outcome {
 
 pub fn entry() -> i32 {
     let args: Vec<String> = env::args().skip(1).collect();
+    if leading_command(&args) == Some("hook") {
+        crate::hook::ingest(&hook_args(&args));
+        return 0;
+    }
     let json = json_flag(&args);
     match dispatch(&args) {
         Ok(outcome) => {
@@ -74,6 +78,8 @@ fn dispatch(args: &[String]) -> Result<Outcome, HerdError> {
         "prompt" => cmd_prompt(&left[1..], right, has_dd, json),
         "keys" => cmd_keys(&left[1..], json),
         "wait" => cmd_wait(&left[1..], json),
+        "seen" => cmd_seen(&left[1..], json),
+        "hooks" => cmd_hooks(&left[1..]),
         "stop" => cmd_stop(&left[1..], json),
         "enable" => cmd_enable(&left[1..], json),
         "disable" => cmd_disable(&left[1..], json),
@@ -148,9 +154,13 @@ fn cmd_list(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
             let pid = pane.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
             let lifecycle = pane.get("lifecycle").and_then(|v| v.as_str()).unwrap_or("");
             let activity = pane.get("activity").and_then(|v| v.as_str()).unwrap_or("");
+            let source = pane.get("source").and_then(|v| v.as_str()).unwrap_or("");
+            let confidence = pane.get("confidence").and_then(|v| v.as_str()).unwrap_or("");
             let cwd = pane.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
             let cmd = pane.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
-            lines.push(format!("{name}\t{pid}\t{lifecycle}/{activity}\t{cwd}\t{cmd}"));
+            lines.push(format!(
+                "{name}\t{pid}\t{lifecycle}/{activity}\t{source}/{confidence}\t{cwd}\t{cmd}"
+            ));
         }
     }
     Ok(ok(lines.join("\n")))
@@ -374,6 +384,102 @@ fn cmd_wait(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
         return Ok(ok(result.to_string()));
     }
     Ok(ok(format_state_or_bytes(&result)))
+}
+
+fn cmd_seen(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+    if args == ["--all"] {
+        let runtime_dir = observe_runtime()?;
+        let result = call(
+            &runtime_dir,
+            "pane.seen_all",
+            json!({}),
+            Duration::from_secs(10),
+        )?;
+        if json_out {
+            return Ok(ok(result.to_string()));
+        }
+        let count = result.get("seen").and_then(|v| v.as_u64()).unwrap_or(0);
+        return Ok(ok(format!("seen: {count}")));
+    }
+    let name = one_name(args, "usage: herd seen <name>|--all")?;
+    let runtime_dir = observe_runtime()?;
+    let current = call(
+        &runtime_dir,
+        "pane.get",
+        json!({"name": name}),
+        Duration::from_secs(10),
+    )?;
+    let id = current
+        .get("completion_id")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let result = call(
+        &runtime_dir,
+        "pane.seen",
+        json!({"name": name, "completion_id": id}),
+        Duration::from_secs(10),
+    )?;
+    if json_out {
+        return Ok(ok(result.to_string()));
+    }
+    Ok(ok(format_state_or_bytes(&result)))
+}
+
+fn cmd_hooks(args: &[&str]) -> Result<Outcome, HerdError> {
+    let mut action = None;
+    let mut kind = None;
+    let mut dir = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index] {
+            "--dir" => {
+                dir = Some(
+                    *args
+                        .get(index + 1)
+                        .ok_or_else(|| usage("missing --dir path"))?,
+                );
+                index += 2;
+            }
+            other if action.is_none() && !other.starts_with('-') => {
+                action = Some(other);
+                index += 1;
+            }
+            other if kind.is_none() && !other.starts_with('-') => {
+                kind = Some(other);
+                index += 1;
+            }
+            _ => {
+                return Err(usage(
+                    "usage: herd hooks print|install|uninstall <claude|codex> [--dir PATH]",
+                ))
+            }
+        }
+    }
+    let action = action.ok_or_else(|| {
+        usage("usage: herd hooks print|install|uninstall <claude|codex> [--dir PATH]")
+    })?;
+    let kind = kind.ok_or_else(|| usage("hook kind must be claude or codex"))?;
+    let exe = env::current_exe().map_err(|_| {
+        HerdError::new(code::UNAVAILABLE, "could not find the herd binary")
+    })?;
+    match action {
+        "print" => Ok(ok(crate::hookcfg::snippet(&exe, kind)?)),
+        "install" | "uninstall" => {
+            let dir = dir.ok_or_else(|| {
+                usage("usage: herd hooks install|uninstall <claude|codex> --dir PATH")
+            })?;
+            let path = Path::new(dir);
+            let text = if action == "install" {
+                crate::hookcfg::install(path, &exe, kind)?
+            } else {
+                crate::hookcfg::uninstall(path, &exe, kind)?
+            };
+            Ok(ok(text))
+        }
+        _ => Err(usage(
+            "usage: herd hooks print|install|uninstall <claude|codex> [--dir PATH]",
+        )),
+    }
 }
 
 fn cmd_stop(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
@@ -644,7 +750,7 @@ fn format_get(value: &Value) -> String {
             .to_string()
     };
     format!(
-        "name: {}\nid: {}\npid: {}\nstarted_unix_ms: {}\ncwd: {}\nargv: {}\nsize: {}x{}\ncursor: {},{}\ntitle: {}\nlifecycle: {}\nactivity: {}\nevidence: {}\nlast_change_unix_ms: {}\nexit_code: {}",
+        "name: {}\nid: {}\npid: {}\nstarted_unix_ms: {}\ncwd: {}\nargv: {}\nsize: {}x{}\ncursor: {},{}\ntitle: {}\nlifecycle: {}\nactivity: {}\nsource: {}\nconfidence: {}\nevidence: {}\nlast_change_unix_ms: {}\nexit_code: {}",
         text("name"),
         text("id"),
         field("pid"),
@@ -658,6 +764,8 @@ fn format_get(value: &Value) -> String {
         text("title"),
         text("lifecycle"),
         text("activity"),
+        text("source"),
+        text("confidence"),
         text("evidence"),
         field("last_change_unix_ms"),
         field("exit_code"),
@@ -667,7 +775,14 @@ fn format_get(value: &Value) -> String {
 fn format_state_or_bytes(value: &Value) -> String {
     if let Some(lifecycle) = value.get("lifecycle").and_then(|v| v.as_str()) {
         let activity = value.get("activity").and_then(|v| v.as_str()).unwrap_or("unknown");
-        return format!("lifecycle: {lifecycle}\nactivity: {activity}");
+        let source = value.get("source").and_then(|v| v.as_str()).unwrap_or("unknown");
+        let confidence = value
+            .get("confidence")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        return format!(
+            "lifecycle: {lifecycle}\nactivity: {activity}\nsource: {source}\nconfidence: {confidence}"
+        );
     }
     let bytes = value.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
     format!("bytes: {bytes}")
@@ -689,6 +804,33 @@ fn json_flag(args: &[String]) -> bool {
 fn is_help(args: &[String]) -> bool {
     let (left, _, has_dd) = split_double_dash(args);
     !has_dd && left.iter().any(|arg| arg == "--help" || arg == "-h")
+}
+
+fn leading_command(args: &[String]) -> Option<&str> {
+    let end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    args[..end]
+        .iter()
+        .find(|arg| *arg != "--json")
+        .map(String::as_str)
+}
+
+fn hook_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = false;
+    for arg in args {
+        if !seen {
+            if arg == "hook" {
+                seen = true;
+                out.push(arg.clone());
+            }
+            continue;
+        }
+        if arg == "--" || arg == "--json" {
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out
 }
 
 fn split_double_dash(args: &[String]) -> (Vec<String>, &[String], bool) {
@@ -716,14 +858,23 @@ Herd is off until `herd enable`.
   herd prompt <name> [--wait] [--until STATE] [--timeout MS] <text>
   herd keys <name> <KEY>...
   herd wait <name> [--until STATE] [--timeout MS]
+  herd seen <name>
+  herd seen --all
+  herd hook <claude|codex>
+  herd hooks print|install|uninstall <claude|codex> [--dir PATH]
   herd stop <name>
   herd daemon start|stop|status
   herd socket-path
   herd help --agent
 
-Commands accept --json. Activity stays unknown in milestone 1.
-prompt --wait and wait understand exited, quiet, and running.
-A stopped daemon does not keep panes or their screens.
+Commands accept --json. Herd stays off until `herd enable`.
+Activity comes from hooks at high confidence. A hint is medium confidence
+and can only suggest working or idle. Hints never report blocked or done.
+wait and prompt --wait understand exited, quiet, running, working, idle,
+blocked, and done. `herd hook` prints nothing, exits 0, and does not start herdd.
+install and uninstall require --dir.
+A stopped daemon does not keep the process or the screen. Remembered names
+come back as exited and do not revive a process.
 "
     .to_string()
 }

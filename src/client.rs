@@ -65,8 +65,16 @@ pub fn call(
     params: Value,
     timeout: Duration,
 ) -> Result<Value, HerdError> {
-    let path = runtime::socket_path(runtime_dir);
-    let mut stream = std::os::unix::net::UnixStream::connect(&path).map_err(|_| {
+    call_socket(&runtime::socket_path(runtime_dir), method, params, timeout)
+}
+
+pub fn call_socket(
+    path: &Path,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value, HerdError> {
+    let mut stream = std::os::unix::net::UnixStream::connect(path).map_err(|_| {
         HerdError::new(code::UNAVAILABLE, "herdd is not running")
     })?;
     let _ = stream.set_read_timeout(Some(timeout));

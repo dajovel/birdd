@@ -22,3 +22,7 @@ path = "src/bin/herdd.rs"
 [[bin]]
 name = "herd_m1_helper"
 path = "support/herd_m1_helper.rs"
+
+[[bin]]
+name = "herd_m2_helper"
+path = "support/herd_m2_helper.rs"
