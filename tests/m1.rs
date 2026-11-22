@@ -15,6 +15,7 @@ struct Guard {
     herd: PathBuf,
     dir: PathBuf,
     config_home: PathBuf,
+    data_home: PathBuf,
 }
 
 impl Guard {
@@ -33,12 +34,15 @@ impl Guard {
         let base = std::env::temp_dir().join(format!("herd-m1-{nanos}-{n}"));
         let dir = base.join("rt");
         let config_home = base.join("cfg");
+        let data_home = base.join("data");
         fs::create_dir_all(&dir).unwrap();
         fs::create_dir_all(&config_home).unwrap();
+        fs::create_dir_all(&data_home).unwrap();
         Self {
             herd: PathBuf::from(env!("CARGO_BIN_EXE_herd")),
             dir,
             config_home,
+            data_home,
         }
     }
 
@@ -46,6 +50,7 @@ impl Guard {
         let mut cmd = Command::new(&self.herd);
         cmd.env("HERD_RUNTIME_DIR", &self.dir);
         cmd.env("XDG_CONFIG_HOME", &self.config_home);
+        cmd.env("XDG_DATA_HOME", &self.data_home);
         cmd
     }
 }
@@ -266,10 +271,13 @@ fn symlink_runtime_dir_is_rejected() {
     let link = base.join("link");
     std::os::unix::fs::symlink(&real, &link).unwrap();
     let config = base.join("cfg");
+    let data = base.join("data");
     fs::create_dir(&config).unwrap();
+    fs::create_dir(&data).unwrap();
     let herd = PathBuf::from(env!("CARGO_BIN_EXE_herd"));
     let enable = Command::new(&herd)
         .env("XDG_CONFIG_HOME", &config)
+        .env("XDG_DATA_HOME", &data)
         .env("HERD_RUNTIME_DIR", &real)
         .args(["enable"])
         .output()
@@ -277,12 +285,14 @@ fn symlink_runtime_dir_is_rejected() {
     assert!(success(&enable), "{}", explain(&enable));
     let output = Command::new(&herd)
         .env("XDG_CONFIG_HOME", &config)
+        .env("XDG_DATA_HOME", &data)
         .env("HERD_RUNTIME_DIR", &link)
         .args(["daemon", "start"])
         .output()
         .unwrap();
     let _ = Command::new(&herd)
         .env("XDG_CONFIG_HOME", &config)
+        .env("XDG_DATA_HOME", &data)
         .env("HERD_RUNTIME_DIR", &real)
         .args(["daemon", "stop"])
         .output();
@@ -452,6 +462,7 @@ fn fresh_install_stays_off_and_does_not_bind_a_socket() {
     let direct = Command::new(&herdd)
         .env("HERD_RUNTIME_DIR", &guard.dir)
         .env("XDG_CONFIG_HOME", &guard.config_home)
+        .env("XDG_DATA_HOME", &guard.data_home)
         .output()
         .unwrap();
     assert!(!success(&direct), "{}", explain(&direct));
