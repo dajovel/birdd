@@ -35,4 +35,5 @@ pub mod code {
     pub const PEER_REJECTED: &str = "peer_rejected";
     pub const TOO_LARGE: &str = "too_large";
     pub const DISABLED: &str = "disabled";
+    pub const ATTACH_BUSY: &str = "attach_busy";
 }

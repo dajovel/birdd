@@ -164,7 +164,7 @@ fn peer_uid(fd: i32) -> Option<u32> {
     }
 }
 
-fn static_code(code_name: &str) -> &'static str {
+pub fn static_code(code_name: &str) -> &'static str {
     match code_name {
         "invalid_name" => code::INVALID_NAME,
         "not_found" => code::NOT_FOUND,
@@ -176,6 +176,7 @@ fn static_code(code_name: &str) -> &'static str {
         "peer_rejected" => code::PEER_REJECTED,
         "too_large" => code::TOO_LARGE,
         "disabled" => code::DISABLED,
+        "attach_busy" => code::ATTACH_BUSY,
         _ => code::INVALID_REQUEST,
     }
 }

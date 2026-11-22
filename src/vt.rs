@@ -12,6 +12,12 @@ pub const SCROLLBACK_BYTES: usize = 3 * 1024 * 1024;
 /// Most CSI parameters kept for one sequence. Past this the sequence is ignored.
 pub const MAX_CSI_PARAMS: usize = 32;
 
+/// Private modes replayed to a new attach so its terminal sends the same
+/// keys and mouse reports the program asked for.
+const REPLAYED_MODES: &[u16] = &[1, 9, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 2004];
+/// Columns or rows accepted by `resize`.
+pub const MAX_DIM: usize = 1000;
+
 const FLAG_BOLD: u8 = 1;
 const FLAG_UNDERLINE: u8 = 2;
 const FLAG_INVERSE: u8 = 4;
@@ -112,6 +118,9 @@ pub struct Vt {
     title: String,
     cursor_visible: bool,
     bracketed_paste: bool,
+    /// Private modes the attach snapshot replays (cursor keys, mouse, focus).
+    modes: Vec<u16>,
+    app_keypad: bool,
     state: State,
     csi_private: bool,
     csi_ignore: bool,
@@ -144,6 +153,8 @@ impl Vt {
             title: String::new(),
             cursor_visible: true,
             bracketed_paste: false,
+            modes: Vec::new(),
+            app_keypad: false,
             state: State::Ground,
             csi_private: false,
             csi_ignore: false,
@@ -199,6 +210,69 @@ impl Vt {
         for &b in bytes {
             self.byte(b);
         }
+    }
+
+    /// Change the grid size. Rows are kept from the top unless the cursor
+    /// would fall off the bottom; then the top rows scroll into history
+    /// (primary screen only) so the cursor line stays visible.
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        let cols = cols.clamp(1, MAX_DIM);
+        let rows = rows.clamp(1, MAX_DIM);
+        if cols == self.cols && rows == self.rows {
+            return;
+        }
+        let (old_cols, old_rows) = (self.cols, self.rows);
+        let (primary, gone) = resize_screen(&self.primary, old_cols, old_rows, cols, rows);
+        let (alternate, _) = resize_screen(&self.alternate, old_cols, old_rows, cols, rows);
+        self.primary = primary;
+        self.alternate = alternate;
+        self.cols = cols;
+        self.rows = rows;
+        for row in gone {
+            self.push_scrollback(row);
+        }
+    }
+
+    /// Bytes that redraw this screen, with colors, on a fresh terminal of
+    /// the same size: up to `history` scrollback rows (primary screen only),
+    /// then the visible grid, cursor, replayed modes, and the current pen.
+    pub fn snapshot_ansi(&self, history: usize) -> Vec<u8> {
+        let mut out = String::from("\x1b[0m");
+        if self.alt {
+            out.push_str("\x1b[?1049h");
+        } else if !self.scrollback.is_empty() {
+            out.push_str("\x1b[H\x1b[2J");
+            let skip = self.scrollback.len().saturating_sub(history);
+            for row in self.scrollback.iter().skip(skip) {
+                render_row(&mut out, row);
+                out.push_str("\r\n");
+            }
+            // Scroll the history rows off the visible screen.
+            for _ in 0..self.rows {
+                out.push('\n');
+            }
+        }
+        out.push_str("\x1b[H\x1b[2J");
+        for (index, row) in self.active().cells.chunks(self.cols).enumerate() {
+            if row.iter().all(is_plain_blank) {
+                continue;
+            }
+            out.push_str(&format!("\x1b[{};1H", index + 1));
+            render_row(&mut out, row);
+        }
+        let (row, col) = self.cursor();
+        out.push_str(&format!("\x1b[{};{}H", row + 1, col + 1));
+        if !self.cursor_visible {
+            out.push_str("\x1b[?25l");
+        }
+        for mode in &self.modes {
+            out.push_str(&format!("\x1b[?{mode}h"));
+        }
+        if self.app_keypad {
+            out.push_str("\x1b=");
+        }
+        out.push_str(&sgr_text(&Cell::from_pen(' ', self.pen)));
+        out.into_bytes()
     }
 
     fn active(&self) -> &Screen {
@@ -283,6 +357,14 @@ impl Vt {
             }
             // DCS / PM / APC / SOS: ignore through ST.
             b'P' | b'X' | b'^' | b'_' => self.state = State::SkipString,
+            b'=' => {
+                self.app_keypad = true;
+                self.state = State::Ground;
+            }
+            b'>' => {
+                self.app_keypad = false;
+                self.state = State::Ground;
+            }
             0x18 | 0x1a => self.state = State::Ground,
             _ => self.state = State::Ground,
         }
@@ -352,6 +434,12 @@ impl Vt {
                         47 | 1049 => self.set_alternate(on),
                         2004 => self.bracketed_paste = on,
                         _ => {}
+                    }
+                    if REPLAYED_MODES.contains(&p) {
+                        self.modes.retain(|m| *m != p);
+                        if on {
+                            self.modes.push(p);
+                        }
                     }
                 }
             }
@@ -734,6 +822,87 @@ impl Vt {
     }
 }
 
+fn resize_screen(
+    screen: &Screen,
+    old_cols: usize,
+    old_rows: usize,
+    cols: usize,
+    rows: usize,
+) -> (Screen, Vec<Vec<Cell>>) {
+    let shift = if screen.row >= rows { screen.row + 1 - rows } else { 0 };
+    let gone: Vec<Vec<Cell>> = (0..shift)
+        .map(|r| screen.cells[r * old_cols..(r + 1) * old_cols].to_vec())
+        .collect();
+    let mut next = Screen::new(cols, rows);
+    let keep = cols.min(old_cols);
+    for r in 0..rows {
+        let src = r + shift;
+        if src >= old_rows {
+            break;
+        }
+        let from = &screen.cells[src * old_cols..src * old_cols + keep];
+        next.cells[r * cols..r * cols + keep].copy_from_slice(from);
+    }
+    next.row = screen.row - shift;
+    next.col = screen.col.min(cols - 1);
+    next.wrap = false;
+    (next, gone)
+}
+
+fn is_plain_blank(cell: &Cell) -> bool {
+    cell.ch == ' ' && !cell.inverse && !cell.underline && cell.bg == Color::Default
+}
+
+/// Append one row with SGR changes; trailing plain blanks are dropped.
+fn render_row(out: &mut String, row: &[Cell]) {
+    let end = row.iter().rposition(|cell| !is_plain_blank(cell)).map_or(0, |i| i + 1);
+    let mut pen = Cell::blank();
+    for cell in &row[..end] {
+        if !same_style(cell, &pen) {
+            out.push_str(&sgr_text(cell));
+            pen = *cell;
+        }
+        out.push(if cell.ch.is_control() { ' ' } else { cell.ch });
+    }
+    if !same_style(&pen, &Cell::blank()) {
+        out.push_str("\x1b[0m");
+    }
+}
+
+fn same_style(a: &Cell, b: &Cell) -> bool {
+    a.bold == b.bold
+        && a.underline == b.underline
+        && a.inverse == b.inverse
+        && a.fg == b.fg
+        && a.bg == b.bg
+}
+
+fn sgr_text(cell: &Cell) -> String {
+    let mut parts = vec!["0".to_string()];
+    if cell.bold {
+        parts.push("1".into());
+    }
+    if cell.underline {
+        parts.push("4".into());
+    }
+    if cell.inverse {
+        parts.push("7".into());
+    }
+    color_params(&mut parts, cell.fg, 30, 90, 38);
+    color_params(&mut parts, cell.bg, 40, 100, 48);
+    format!("\x1b[{}m", parts.join(";"))
+}
+
+fn color_params(parts: &mut Vec<String>, color: Color, base: u16, bright: u16, ext: u16) {
+    match color {
+        Color::Default => {}
+        Color::Indexed(n) if n < 8 => parts.push((base + n as u16).to_string()),
+        Color::Indexed(n) if n < 16 => parts.push((bright + n as u16 - 8).to_string()),
+        Color::Indexed(n) => parts.push(format!("{ext};5;{n}")),
+        Color::Rgb(r, g, b) => parts.push(format!("{ext};2;{r};{g};{b}")),
+    }
+}
+
 fn line_text(row: &[Cell]) -> String {
     let mut text: String = row.iter().map(|cell| cell.ch).collect();
     while text.ends_with(' ') {
@@ -948,6 +1117,56 @@ mod tests {
         assert!(vt.csi_params.is_empty());
         vt.feed(b"c\x1b[1;1Hz");
         assert_eq!(visible(&vt)[0], "zbc");
+    }
+
+    #[test]
+    fn snapshot_redraws_colors_cursor_and_modes() {
+        let mut vt = Vt::new(20, 3);
+        vt.feed(b"\x1b[?1h\x1b[?2004h\x1b=\x1b[1;31mRED\x1b[0m ok\x1b[38;2;1;2;3mT");
+        let snap = String::from_utf8(vt.snapshot_ansi(100)).unwrap();
+        assert!(snap.contains("\x1b[0;1;31mRED\x1b[0m ok"), "{snap:?}");
+        assert!(snap.contains("\x1b[0;38;2;1;2;3mT"), "{snap:?}");
+        assert!(snap.contains("\x1b[?1h") && snap.contains("\x1b[?2004h") && snap.contains("\x1b="));
+        assert!(snap.ends_with("\x1b[1;8H\x1b[?1h\x1b[?2004h\x1b=\x1b[0;38;2;1;2;3m"), "{snap:?}");
+        let mut copy = Vt::new(20, 3);
+        copy.feed(snap.as_bytes());
+        assert_eq!(visible(&copy), visible(&vt));
+        assert_eq!(copy.cell(0, 0), vt.cell(0, 0));
+        assert_eq!(copy.cursor(), vt.cursor());
+        vt.feed(b"\x1b[?1l");
+        assert!(!String::from_utf8(vt.snapshot_ansi(0)).unwrap().contains("\x1b[?1h"));
+    }
+
+    #[test]
+    fn snapshot_carries_history_and_alternate_screen() {
+        let mut vt = Vt::new(10, 2);
+        vt.feed(b"one\r\ntwo\r\nthree");
+        let snap = vt.snapshot_ansi(100);
+        let mut copy = Vt::new(10, 2);
+        copy.feed(&snap);
+        assert_eq!(visible(&copy), visible(&vt));
+        assert!(trim_trailing_empty(copy.history_lines()).contains(&"one".to_string()));
+        vt.feed(b"\x1b[?1049hALT");
+        let snap = String::from_utf8(vt.snapshot_ansi(100)).unwrap();
+        assert!(snap.starts_with("\x1b[0m\x1b[?1049h"), "{snap:?}");
+        assert!(!snap.contains("one"));
+    }
+
+    #[test]
+    fn resize_keeps_content_and_cursor_line() {
+        let mut vt = Vt::new(10, 4);
+        vt.feed(b"a\r\nb\r\nc\r\nd");
+        vt.resize(5, 2);
+        assert_eq!((vt.cols(), vt.rows()), (5, 2));
+        assert_eq!(visible(&vt), vec!["c".to_string(), "d".to_string()]);
+        assert_eq!(vt.cursor(), (1, 1));
+        assert!(trim_trailing_empty(vt.history_lines()).starts_with(&["a".to_string(), "b".to_string()]));
+        vt.resize(12, 6);
+        assert_eq!(visible(&vt), vec!["c".to_string(), "d".to_string()]);
+        vt.feed(b"\x1b[6;12HZ");
+        assert_eq!(vt.cell(5, 11).ch, 'Z');
+        vt.resize(0, 100_000);
+        assert_eq!((vt.cols(), vt.rows()), (1, MAX_DIM as u16));
     }
 
     #[test]

@@ -74,6 +74,7 @@ fn dispatch(args: &[String]) -> Result<Outcome, HerdError> {
         "list" => cmd_list(&left[1..], json),
         "get" => cmd_get(&left[1..], json),
         "read" => cmd_read(&left[1..], json),
+        "attach" => cmd_attach(&left[1..]),
         "send" => cmd_send(&left[1..], right, has_dd, json),
         "prompt" => cmd_prompt(&left[1..], right, has_dd, json),
         "keys" => cmd_keys(&left[1..], json),
@@ -252,6 +253,49 @@ fn cmd_read(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
         })
         .unwrap_or_default();
     Ok(ok(lines))
+}
+
+fn cmd_attach(args: &[&str]) -> Result<Outcome, HerdError> {
+    let attach_usage = "usage: herd attach <name> [--observe] [--cols N --rows N]";
+    let mut name = None;
+    let mut observe = false;
+    let mut cols = None;
+    let mut rows = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index] {
+            "--observe" => observe = true,
+            flag @ ("--cols" | "--rows") => {
+                let value = args.get(index + 1).ok_or_else(|| usage(attach_usage))?;
+                let n = parse_u64(value, &flag[2..])?;
+                if n == 0 || n > crate::vt::MAX_DIM as u64 {
+                    return Err(usage("size is out of range"));
+                }
+                if flag == "--cols" {
+                    cols = Some(n as u16);
+                } else {
+                    rows = Some(n as u16);
+                }
+                index += 1;
+            }
+            other if name.is_none() && !other.starts_with('-') => name = Some(other),
+            _ => return Err(usage(attach_usage)),
+        }
+        index += 1;
+    }
+    let name = name.ok_or_else(|| usage("missing pane name"))?;
+    validate_name(name)?;
+    let size = match (cols, rows) {
+        (Some(c), Some(r)) => Some((c, r)),
+        (None, None) => None,
+        _ => return Err(usage("give both --cols and --rows")),
+    };
+    let runtime_dir = prepared_runtime()?;
+    let exit = crate::attach::run(
+        &runtime_dir,
+        &crate::attach::Options { name, observe, size },
+    )?;
+    Ok(Outcome { text: String::new(), exit })
 }
 
 fn cmd_send(args: &[&str], text_parts: &[String], has_dd: bool, json_out: bool) -> Result<Outcome, HerdError> {
@@ -972,6 +1016,7 @@ Herd is off until `herd enable`.
   herd list
   herd get <name>
   herd read <name> [--lines N] [--history] [--screen]
+  herd attach <name> [--observe] [--cols N --rows N]
   herd send <name> -- <text>
   herd prompt <name> [--wait] [--until STATE] [--timeout MS] <text>
   herd keys <name> <KEY>...
@@ -998,6 +1043,9 @@ install and uninstall require --dir.
 Sounds and notifications are off until `herd config sounds on` or
 `herd config notifications on`, even after `herd enable`. They fire when a
 live pane becomes done or blocked, and show only the pane name and state.
+attach streams the pane's live screen, with color, on this terminal and
+forwards your keys to it. One writable attach per pane; --observe watches
+without writing. Closing attach detaches; the pane keeps running.
 A stopped daemon does not keep the process or the screen. Remembered names
 come back as exited and do not revive a process.
 "

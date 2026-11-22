@@ -2,6 +2,7 @@
 
 use crate::activity::{self, Activity, Source, Status};
 use crate::alert;
+use crate::attach::{self, FrameReader};
 use crate::ancestry;
 use crate::error::{code, HerdError};
 use crate::hooks::{self, Report};
@@ -24,6 +25,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -41,6 +43,13 @@ const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// `pane.read` lines are trimmed (oldest first) to keep the reply under the
 /// protocol cap with room for the other fields.
 const READ_BUDGET: usize = MAX_RESPONSE_BYTES - 64 * 1024;
+/// Scrollback rows sent ahead of the screen in an attach snapshot.
+const SNAPSHOT_HISTORY: usize = 1_000;
+/// Output queued for one attach. A client that falls this far behind is
+/// dropped; it can attach again and gets a fresh snapshot.
+const ATTACH_QUEUE_CAP: usize = 8 * 1024 * 1024;
+/// How often a live attach rechecks that Herd is still enabled.
+const ATTACH_ENABLED_CHECK: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lifecycle {
@@ -104,6 +113,30 @@ struct Pane {
     vt: Mutex<Vt>,
     meta: Mutex<Meta>,
     proc: Mutex<Proc>,
+    /// Live attaches. Locked after `vt`, so a snapshot and the stream that
+    /// follows it never miss or repeat bytes.
+    attach: Mutex<Attachers>,
+}
+
+/// One attached client. Output goes through `tx` to its writer thread.
+struct Attacher {
+    id: u64,
+    writable: bool,
+    tx: mpsc::Sender<Vec<u8>>,
+    pending: Arc<AtomicUsize>,
+    dropped: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct Attachers {
+    next_id: u64,
+    list: Vec<Attacher>,
+}
+
+impl Attachers {
+    fn has_writer(&self) -> bool {
+        self.list.iter().any(|a| a.writable)
+    }
 }
 
 struct Server {
@@ -353,6 +386,11 @@ fn client_thread(server: Arc<Server>, stream: UnixStream) {
             Ok(None) => return,
             Ok(Some(line)) => {
                 let text = String::from_utf8_lossy(&line);
+                if let Some((id, params)) = attach_request(&text) {
+                    // The connection becomes the attach stream.
+                    attach_session(&server, conn, id, &params);
+                    return;
+                }
                 let (response, stop_daemon) = dispatch(&server, &text, peer);
                 if conn.write_json(&response).is_err() {
                     return;
@@ -448,7 +486,7 @@ fn dispatch(server: &Arc<Server>, line: &str, peer: Option<i32>) -> (Value, bool
 fn is_new_work(method: &str) -> bool {
     matches!(
         method,
-        "pane.spawn" | "pane.send_text" | "pane.prompt" | "pane.send_keys"
+        "pane.spawn" | "pane.send_text" | "pane.prompt" | "pane.send_keys" | "pane.attach"
     )
 }
 
@@ -551,6 +589,7 @@ fn install_pane(
         vt: Mutex::new(Vt::new(vt::DEFAULT_COLS, vt::DEFAULT_ROWS)),
         meta: Mutex::new(new_meta(cwd, argv, status, start_sec)),
         proc: Mutex::new(Proc::default()),
+        attach: Mutex::new(Attachers::default()),
     });
     {
         let mut map = lock_map(&server.panes);
@@ -606,9 +645,16 @@ fn reader_loop(server: Arc<Server>, pane: Arc<Pane>, fd: OwnedFd) {
     loop {
         let n = unsafe { libc::read(raw, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
         if n > 0 {
-            let before = lock_vt(&pane.vt).title().to_string();
-            lock_vt(&pane.vt).feed(&buf[..n as usize]);
-            let after = lock_vt(&pane.vt).title().to_string();
+            let chunk = &buf[..n as usize];
+            let (before, after) = {
+                let mut vt = lock_vt(&pane.vt);
+                let before = vt.title().to_string();
+                vt.feed(chunk);
+                // Fan out under the vt lock: an attach registers under the
+                // same lock, so its snapshot and this chunk never overlap.
+                fan_out(&pane, chunk);
+                (before, vt.title().to_string())
+            };
             note_output_hints(&pane, &before, &after);
             continue;
         }
@@ -629,6 +675,9 @@ fn reader_loop(server: Arc<Server>, pane: Arc<Pane>, fd: OwnedFd) {
         pause = (pause * 2).min(Duration::from_millis(200));
     }
     let code = mark_exited(&pane);
+    // No more output: end every attach once its queue has drained. This
+    // comes after the reap so a client that asks sees lifecycle `exited`.
+    lock_attach(&pane.attach).list.clear();
     remember_pane(&server, &pane);
     server.log.event(
         "pane_exit",
@@ -641,6 +690,242 @@ fn reader_loop(server: Arc<Server>, pane: Arc<Pane>, fd: OwnedFd) {
             ),
         ],
     );
+}
+
+/// Queue PTY output for every attach. Called with the vt lock held.
+fn fan_out(pane: &Pane, bytes: &[u8]) {
+    let mut attach = lock_attach(&pane.attach);
+    if attach.list.is_empty() {
+        return;
+    }
+    attach.list.retain(|a| {
+        let pending = a.pending.fetch_add(bytes.len(), Ordering::SeqCst) + bytes.len();
+        if pending > ATTACH_QUEUE_CAP {
+            a.dropped.store(true, Ordering::SeqCst);
+            return false;
+        }
+        a.tx.send(bytes.to_vec()).is_ok()
+    });
+}
+
+/// `Some((id, params))` when the line is a `pane.attach` request.
+fn attach_request(line: &str) -> Option<(Value, Value)> {
+    let parsed: Value = serde_json::from_str(line).ok()?;
+    if parsed.get("method").and_then(|m| m.as_str()) != Some("pane.attach") {
+        return None;
+    }
+    let id = parsed.get("id").cloned().unwrap_or(Value::Null);
+    let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
+    Some((id, params))
+}
+
+fn attach_size(params: &Value) -> Result<Option<(u16, u16)>, HerdError> {
+    let get = |key: &str| -> Result<Option<u16>, HerdError> {
+        match params.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .filter(|n| (1..=vt::MAX_DIM as u64).contains(n))
+                .map(|n| Some(n as u16))
+                .ok_or_else(|| HerdError::new(code::INVALID_REQUEST, "invalid size")),
+        }
+    };
+    match (get("cols")?, get("rows")?) {
+        (Some(cols), Some(rows)) => Ok(Some((cols, rows))),
+        (None, None) => Ok(None),
+        _ => Err(HerdError::new(code::INVALID_REQUEST, "give both cols and rows")),
+    }
+}
+
+/// Resize the PTY (the kernel signals the program with SIGWINCH) and the
+/// screen. The caller holds the vt lock.
+fn resize_locked(pane: &Pane, vt: &mut Vt, cols: u16, rows: u16) {
+    if vt.cols() == cols && vt.rows() == rows {
+        return;
+    }
+    let ws = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let writer = lock_fd(&pane.writer);
+    unsafe { libc::ioctl(writer.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
+    drop(writer);
+    vt.resize(cols as usize, rows as usize);
+}
+
+/// Run one attach on `conn` until the client detaches, the pane exits, the
+/// client falls too far behind, or Herd is disabled.
+///
+/// Writer rule: one writable attach per pane. A second `write` attach is
+/// refused with `attach_busy`; `observe` attaches are unlimited, see the same
+/// stream, and have their input ignored. Resize is applied from the writer,
+/// or from an observer while no writer is attached.
+fn attach_session(server: &Arc<Server>, mut conn: Conn, id: Value, params: &Value) {
+    let fail = |conn: &mut Conn, err: HerdError| {
+        let _ = conn.write_json(&error_response(id.clone(), err.code, &err.message));
+    };
+    if !crate::config::is_enabled() {
+        return fail(&mut conn, crate::config::disabled_error());
+    }
+    let pane = match lookup(server, params) {
+        Ok(pane) => pane,
+        Err(err) => return fail(&mut conn, err),
+    };
+    if is_exited(&pane) {
+        return fail(&mut conn, HerdError::new(code::UNAVAILABLE, "pane has exited"));
+    }
+    let writable = match params.get("mode").and_then(|v| v.as_str()).unwrap_or("write") {
+        "write" => true,
+        "observe" => false,
+        _ => return fail(&mut conn, HerdError::new(code::INVALID_REQUEST, "mode must be write or observe")),
+    };
+    let size = match attach_size(params) {
+        Ok(size) => size,
+        Err(err) => return fail(&mut conn, err),
+    };
+    let pending = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let (attach_id, cols, rows) = {
+        let mut vt = lock_vt(&pane.vt);
+        let mut attach = lock_attach(&pane.attach);
+        if writable && attach.has_writer() {
+            drop(attach);
+            drop(vt);
+            return fail(
+                &mut conn,
+                HerdError::new(code::ATTACH_BUSY, "pane already has a writable attach"),
+            );
+        }
+        if let Some((cols, rows)) = size {
+            if writable || !attach.has_writer() {
+                resize_locked(&pane, &mut vt, cols, rows);
+            }
+        }
+        let snapshot = vt.snapshot_ansi(SNAPSHOT_HISTORY);
+        pending.store(snapshot.len(), Ordering::SeqCst);
+        let _ = tx.send(snapshot);
+        attach.next_id += 1;
+        let attach_id = attach.next_id;
+        attach.list.push(Attacher {
+            id: attach_id,
+            writable,
+            tx,
+            pending: Arc::clone(&pending),
+            dropped: Arc::clone(&dropped),
+        });
+        (attach_id, vt.cols(), vt.rows())
+    };
+    let mode = if writable { "write" } else { "observe" };
+    let reply = ok_response(
+        id.clone(),
+        json!({"name": pane.name(), "mode": mode, "cols": cols, "rows": rows}),
+    );
+    let out = match conn.stream.try_clone() {
+        Ok(out) if conn.write_json(&reply).is_ok() => out,
+        _ => {
+            detach(&pane, attach_id);
+            return;
+        }
+    };
+    server
+        .log
+        .event("pane_attach", &[("name", &pane.name()), ("mode", mode)]);
+    let writer = thread::Builder::new()
+        .name("attach-out".into())
+        .spawn(move || attach_writer(out, rx, pending, dropped));
+    if writer.is_err() {
+        detach(&pane, attach_id);
+        return;
+    }
+    let _ = conn.stream.set_read_timeout(None);
+    attach_input(&pane, &mut conn, attach_id, writable);
+    detach(&pane, attach_id);
+    let _ = conn.stream.shutdown(std::net::Shutdown::Both);
+    server.log.event("pane_detach", &[("name", &pane.name())]);
+}
+
+fn detach(pane: &Pane, attach_id: u64) {
+    lock_attach(&pane.attach).list.retain(|a| a.id != attach_id);
+}
+
+/// Client frames: input bytes go to the PTY untouched; nothing is
+/// interpreted, so an Escape byte is only ever one the client sent.
+fn attach_input(pane: &Pane, conn: &mut Conn, attach_id: u64, writable: bool) {
+    let mut frames = FrameReader::default();
+    frames.push(&std::mem::take(&mut conn.buf));
+    let mut tmp = [0u8; 16 * 1024];
+    loop {
+        while let Some((kind, payload)) = frames.next_frame() {
+            match kind {
+                attach::FRAME_INPUT => {
+                    if writable && write_pane(pane, &payload).is_err() {
+                        return;
+                    }
+                }
+                attach::FRAME_RESIZE => {
+                    let Some((cols, rows)) = attach::parse_resize(&payload) else {
+                        return;
+                    };
+                    if cols == 0 || rows == 0 || cols as usize > vt::MAX_DIM || rows as usize > vt::MAX_DIM {
+                        continue;
+                    }
+                    let mut vt = lock_vt(&pane.vt);
+                    let allowed = {
+                        let attach = lock_attach(&pane.attach);
+                        if !attach.list.iter().any(|a| a.id == attach_id) {
+                            return;
+                        }
+                        writable || !attach.has_writer()
+                    };
+                    if allowed {
+                        resize_locked(pane, &mut vt, cols, rows);
+                    }
+                }
+                _ => return,
+            }
+        }
+        match conn.stream.read(&mut tmp) {
+            Ok(0) => return,
+            Ok(n) => frames.push(&tmp[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
+}
+
+fn attach_writer(
+    mut out: UnixStream,
+    rx: mpsc::Receiver<Vec<u8>>,
+    pending: Arc<AtomicUsize>,
+    dropped: Arc<AtomicBool>,
+) {
+    let mut checked = Instant::now();
+    loop {
+        if dropped.load(Ordering::SeqCst) {
+            break;
+        }
+        if checked.elapsed() >= ATTACH_ENABLED_CHECK {
+            checked = Instant::now();
+            if !crate::config::is_enabled() {
+                break;
+            }
+        }
+        match rx.recv_timeout(ATTACH_ENABLED_CHECK) {
+            Ok(chunk) => {
+                if out.write_all(&chunk).is_err() {
+                    break;
+                }
+                pending.fetch_sub(chunk.len(), Ordering::SeqCst);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    // Ends the client's stream and the input loop's read.
+    let _ = out.shutdown(std::net::Shutdown::Both);
 }
 
 fn list_panes(server: &Arc<Server>) -> Value {
@@ -1533,6 +1818,10 @@ fn lock_vt(vt: &Mutex<Vt>) -> std::sync::MutexGuard<'_, Vt> {
     vt.lock().unwrap_or_else(|err| err.into_inner())
 }
 
+fn lock_attach(attach: &Mutex<Attachers>) -> std::sync::MutexGuard<'_, Attachers> {
+    attach.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 fn lock_fd(fd: &Mutex<OwnedFd>) -> std::sync::MutexGuard<'_, OwnedFd> {
     fd.lock().unwrap_or_else(|err| err.into_inner())
 }
@@ -1620,6 +1909,7 @@ mod tests {
             vt: Mutex::new(Vt::new(10, 3)),
             meta: Mutex::new(meta),
             proc: Mutex::new(Proc::default()),
+            attach: Mutex::new(Attachers::default()),
         }
     }
 
