@@ -504,3 +504,37 @@ fn disable_ends_input_promptly_while_output_is_blocked() {
     assert_eq!(get_json(&guard, "agent")["lifecycle"], "running");
     must(guard.command().args(["stop", "agent"]).output().unwrap());
 }
+
+/// A client that keeps sending (resize frames here) while its output is
+/// blocked still loses the attach soon after a disable, not at the 10 s
+/// write timeout.
+#[test]
+fn disable_ends_attach_while_the_client_keeps_sending() {
+    let guard = Guard::new();
+    guard.start_pane("agent");
+    let mut stream = UnixStream::connect(guard.socket()).unwrap();
+    stream
+        .write_all(b"{\"id\":1,\"method\":\"pane.attach\",\"params\":{\"name\":\"agent\",\"cols\":80,\"rows\":24}}\n")
+        .unwrap();
+    stream.write_all(&[0u8, 0, 6]).unwrap();
+    stream.write_all(b"flood\r").unwrap();
+    wait_read(&guard, "agent", "FLOOD_DONE");
+    let mut resize = vec![1u8, 0, 4];
+    resize.extend_from_slice(&80u16.to_be_bytes());
+    resize.extend_from_slice(&24u16.to_be_bytes());
+    must(guard.command().args(["disable"]).output().unwrap());
+    let off = Instant::now();
+    // Never read; send a frame every 100 ms until the daemon closes the socket.
+    let mut closed = false;
+    while off.elapsed() < Duration::from_secs(8) {
+        if stream.write_all(&resize).is_err() {
+            closed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(closed, "attach stayed open while frames kept arriving");
+    assert!(off.elapsed() < Duration::from_secs(3), "closed only after {:?}", off.elapsed());
+    assert_eq!(get_json(&guard, "agent")["lifecycle"], "running");
+    must(guard.command().args(["stop", "agent"]).output().unwrap());
+}
