@@ -281,7 +281,15 @@ fn detach_keeps_the_process_and_a_second_attach_sees_the_screen() {
     first.out.wait("HERD_READY");
     first.send(b"before detach\r");
     first.out.wait("PONG before detach");
+    let out = first.out.clone();
     assert_eq!(first.detach(), 0);
+    // The local terminal is put back: main screen, cursor shown, mouse,
+    // paste, cursor-key and keypad modes off.
+    let tail = out.text();
+    assert!(
+        tail.ends_with("\x1b[0m\x1b[?1049l\x1b[?25h\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>"),
+        "{tail:?}"
+    );
     std::thread::sleep(Duration::from_millis(200));
     assert!(pid_alive(pid), "detach killed the pane");
     assert_eq!(get_json(&guard, "agent")["lifecycle"], "running");
@@ -453,8 +461,46 @@ fn stopping_the_pane_ends_the_attach_with_a_note() {
     attach.out.wait("HERD_READY");
     must(guard.command().args(["stop", "agent"]).output().unwrap());
     assert_eq!(attach.wait_exit(), 0);
-    assert!(attach.out.text().contains("[herd: agent exited"), "{:?}", attach.out.text());
+    let shown = attach.out.text();
+    assert!(shown.contains("[herd: agent exited"), "{shown:?}");
+    let reset = shown.find("\x1b[?1049l\x1b[?25h").expect("terminal reset");
+    assert!(reset < shown.find("[herd: agent exited").unwrap(), "{shown:?}");
     let out = guard.command().args(["attach", "agent", "--json"]).output().unwrap();
     assert!(!out.status.success());
     assert!(text(&out.stdout).contains("exited"), "{}", explain(&out));
+}
+
+/// A disable ends the attach within about a second, input side included,
+/// even while the daemon is blocked writing to a client that does not read.
+#[test]
+fn disable_ends_input_promptly_while_output_is_blocked() {
+    let guard = Guard::new();
+    guard.start_pane("agent");
+    let mut stream = UnixStream::connect(guard.socket()).unwrap();
+    stream
+        .write_all(b"{\"id\":1,\"method\":\"pane.attach\",\"params\":{\"name\":\"agent\"}}\n")
+        .unwrap();
+    let input = |stream: &mut UnixStream, text: &[u8]| {
+        let mut frame = vec![0u8];
+        frame.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        frame.extend_from_slice(text);
+        stream.write_all(&frame)
+    };
+    // Fill the socket: the client never reads, so the daemon's writer blocks.
+    input(&mut stream, b"flood\r").unwrap();
+    wait_read(&guard, "agent", "FLOOD_DONE");
+    must(guard.command().args(["disable"]).output().unwrap());
+    let off = Instant::now();
+    std::thread::sleep(Duration::from_millis(900));
+    let _ = input(&mut stream, b"late input\r");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!read_text(&guard, "agent").contains("PONG late input"), "input reached the pane after disable");
+    // The daemon closed the attach: reading drains to EOF promptly.
+    // macOS refuses socket options once the peer has shut the socket down.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let mut sink = Vec::new();
+    let ended = stream.read_to_end(&mut sink).is_ok();
+    assert!(ended && off.elapsed() < Duration::from_secs(5), "attach still open {:?}", off.elapsed());
+    assert_eq!(get_json(&guard, "agent")["lifecycle"], "running");
+    must(guard.command().args(["stop", "agent"]).output().unwrap());
 }

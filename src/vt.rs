@@ -15,6 +15,8 @@ pub const MAX_CSI_PARAMS: usize = 32;
 /// Private modes replayed to a new attach so its terminal sends the same
 /// keys and mouse reports the program asked for.
 const REPLAYED_MODES: &[u16] = &[1, 9, 1000, 1002, 1003, 1004, 1005, 1006, 1015, 2004];
+/// Most bytes of an unfinished sequence kept for an attach snapshot.
+const PENDING_CAP: usize = 4096;
 /// Columns or rows accepted by `resize`.
 pub const MAX_DIM: usize = 1000;
 
@@ -129,6 +131,11 @@ pub struct Vt {
     osc: Vec<u8>,
     osc_overflow: bool,
     utf8: Vec<u8>,
+    /// Raw bytes of a sequence or UTF-8 character not finished yet. An
+    /// attach snapshot ends with them, so the live bytes that finish it are
+    /// parsed the same way on the client.
+    pending: Vec<u8>,
+    pending_overflow: bool,
 }
 
 impl Vt {
@@ -163,6 +170,8 @@ impl Vt {
             osc: Vec::new(),
             osc_overflow: false,
             utf8: Vec::new(),
+            pending: Vec::new(),
+            pending_overflow: false,
         }
     }
 
@@ -272,7 +281,9 @@ impl Vt {
             out.push_str("\x1b=");
         }
         out.push_str(&sgr_text(&Cell::from_pen(' ', self.pen)));
-        out.into_bytes()
+        let mut bytes = out.into_bytes();
+        bytes.extend(self.pending_prefix());
+        bytes
     }
 
     fn active(&self) -> &Screen {
@@ -305,6 +316,44 @@ impl Vt {
     }
 
     fn byte(&mut self, b: u8) {
+        self.note_pending(b);
+        self.step(b);
+        if matches!(self.state, State::Ground) && self.utf8.is_empty() {
+            self.pending.clear();
+            self.pending_overflow = false;
+        }
+    }
+
+    fn note_pending(&mut self, b: u8) {
+        // A C0 control inside a CSI runs at once and is already in the
+        // grid; replaying it would run it twice.
+        if matches!(self.state, State::Csi) && b < 0x20 && b != 0x1b && b != 0x18 && b != 0x1a {
+            return;
+        }
+        if self.pending.len() < PENDING_CAP {
+            self.pending.push(b);
+        } else {
+            self.pending_overflow = true;
+        }
+    }
+
+    /// Bytes that put a fresh parser in the state this one is in.
+    fn pending_prefix(&self) -> Vec<u8> {
+        if !self.pending_overflow {
+            return self.pending.clone();
+        }
+        // Too long to replay: open the same kind of sequence instead.
+        match self.state {
+            State::Ground => self.utf8.clone(),
+            State::Esc => b"\x1b".to_vec(),
+            State::Csi => b"\x1b[".to_vec(),
+            State::Osc => b"\x1b]".to_vec(),
+            State::SkipString => b"\x1bP".to_vec(),
+            State::SkipStringEsc => b"\x1bP\x1b".to_vec(),
+        }
+    }
+
+    fn step(&mut self, b: u8) {
         match self.state {
             State::Ground => self.ground(b),
             State::Esc => self.esc(b),
@@ -1167,6 +1216,41 @@ mod tests {
         assert_eq!(vt.cell(5, 11).ch, 'Z');
         vt.resize(0, 100_000);
         assert_eq!((vt.cols(), vt.rows()), (1, MAX_DIM as u16));
+    }
+
+    #[test]
+    fn snapshot_carries_an_unfinished_sequence_to_the_live_bytes() {
+        // A sequence split at the attach point is finished on the client,
+        // not printed: CSI, UTF-8, and OSC.
+        let cases: [(&[u8], &[u8]); 3] = [
+            (b"ab\x1b[3", b"1mX"),
+            (b"ab\xc2", b"\xa9X"),
+            (b"ab\x1b]0;ti", b"tle\x07X"),
+        ];
+        for (before, after) in cases {
+            let mut vt = Vt::new(20, 3);
+            vt.feed(before);
+            let mut client = Vt::new(20, 3);
+            client.feed(&vt.snapshot_ansi(10));
+            client.feed(after);
+            vt.feed(after);
+            assert_eq!(visible(&client), visible(&vt), "{before:?} + {after:?}");
+            assert_eq!(client.cell(0, 2), vt.cell(0, 2));
+        }
+        let mut vt = Vt::new(20, 3);
+        vt.feed(b"ab\x1b[3");
+        let mut client = Vt::new(20, 3);
+        client.feed(&vt.snapshot_ansi(10));
+        client.feed(b"1mX");
+        assert_eq!(client.cell(0, 2).fg, Color::Indexed(1));
+        // A newline run inside the CSI is already in the grid: not replayed.
+        let mut vt = Vt::new(20, 3);
+        vt.feed(b"a\x1b[\n");
+        assert!(!vt.snapshot_ansi(0).ends_with(b"\n"));
+        assert!(vt.snapshot_ansi(0).ends_with(b"\x1b["));
+        // Finished sequences leave nothing pending.
+        vt.feed(b"m");
+        assert!(vt.pending.is_empty());
     }
 
     #[test]
