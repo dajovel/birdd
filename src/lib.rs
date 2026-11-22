@@ -11,6 +11,7 @@ fn _json_framework<T: serde::Serialize>(value: &T) -> Result<String, serde_json:
 
 pub mod cli;
 pub mod client;
+pub mod config;
 pub mod daemon;
 pub mod error;
 pub mod keys;

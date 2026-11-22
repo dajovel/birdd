@@ -73,6 +73,9 @@ struct Server {
 }
 
 pub fn run() -> Result<(), HerdError> {
+    if !crate::config::is_enabled() {
+        return Err(crate::config::disabled_error());
+    }
     let runtime_dir = runtime::runtime_dir()?;
     runtime::ensure_runtime_dir(&runtime_dir)?;
     let socket = runtime::socket_path(&runtime_dir);

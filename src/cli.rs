@@ -1,6 +1,7 @@
 //! `herd` command line. Flags are parsed here; the daemon receives argv lists.
 
 use crate::client::{self, call};
+use crate::config;
 use crate::error::{code, HerdError};
 use crate::name;
 use crate::runtime;
@@ -74,12 +75,12 @@ fn dispatch(args: &[String]) -> Result<Outcome, HerdError> {
         "keys" => cmd_keys(&left[1..], json),
         "wait" => cmd_wait(&left[1..], json),
         "stop" => cmd_stop(&left[1..], json),
+        "enable" => cmd_enable(&left[1..], json),
+        "disable" => cmd_disable(&left[1..], json),
+        "status" => cmd_feature_status(&left[1..], json),
         "daemon" => cmd_daemon(&left[1..], json),
         "socket-path" => cmd_socket_path(&left[1..]),
-        "help" => Ok(Outcome {
-            text: help_text(),
-            exit: 0,
-        }),
+        "help" => cmd_help(&left[1..]),
         _ => Err(usage("unknown command")),
     }
 }
@@ -131,7 +132,7 @@ fn cmd_list(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
     if !args.is_empty() {
         return Err(usage("usage: herd list"));
     }
-    let runtime_dir = prepared_runtime()?;
+    let runtime_dir = observe_runtime()?;
     let result = call(&runtime_dir, "pane.list", json!({}), Duration::from_secs(10))?;
     let panes = result
         .get("panes")
@@ -157,7 +158,7 @@ fn cmd_list(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
 
 fn cmd_get(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
     let name = one_name(args, "usage: herd get <name>")?;
-    let runtime_dir = prepared_runtime()?;
+    let runtime_dir = observe_runtime()?;
     let result = call(
         &runtime_dir,
         "pane.get",
@@ -192,7 +193,7 @@ fn cmd_read(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
     }
     let name = name.ok_or_else(|| usage("missing pane name"))?;
     validate_name(name)?;
-    let runtime_dir = prepared_runtime()?;
+    let runtime_dir = observe_runtime()?;
     let result = call(
         &runtime_dir,
         "pane.read",
@@ -358,7 +359,7 @@ fn cmd_wait(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
     }
     let name = name.ok_or_else(|| usage("missing pane name"))?;
     validate_name(name)?;
-    let runtime_dir = prepared_runtime()?;
+    let runtime_dir = observe_runtime()?;
     let result = call(
         &runtime_dir,
         "pane.wait",
@@ -377,7 +378,7 @@ fn cmd_wait(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
 
 fn cmd_stop(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
     let name = one_name(args, "usage: herd stop <name>")?;
-    let runtime_dir = prepared_runtime()?;
+    let runtime_dir = observe_runtime()?;
     let result = call(
         &runtime_dir,
         "pane.stop",
@@ -476,6 +477,105 @@ fn status_from_hello(runtime_dir: &Path, json_out: bool, allow_stopped: bool) ->
     }
 }
 
+fn cmd_enable(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+    if !args.is_empty() {
+        return Err(usage("usage: herd enable"));
+    }
+    config::set_enabled(true)?;
+    if json_out {
+        return Ok(ok(json!({"enabled": true}).to_string()));
+    }
+    Ok(ok("enabled: true".to_string()))
+}
+
+fn cmd_disable(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+    if !args.is_empty() {
+        return Err(usage("usage: herd disable"));
+    }
+    config::set_enabled(false)?;
+    let daemon = daemon_label();
+    let note = "Herd is disabled for new work. Neovim will use herdr again.";
+    if json_out {
+        return Ok(ok(json!({
+            "enabled": false,
+            "daemon": daemon,
+            "note": note,
+        })
+        .to_string()));
+    }
+    Ok(ok(format!(
+        "enabled: false\ndaemon: {daemon}\nnote: {note}"
+    )))
+}
+
+fn cmd_feature_status(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+    if !args.is_empty() {
+        return Err(usage("usage: herd status"));
+    }
+    let enabled = config::is_enabled();
+    let runtime_dir = runtime::runtime_dir()?;
+    let socket = runtime::socket_path(&runtime_dir);
+    let hello = client::try_hello(&runtime_dir);
+    let running = match &hello {
+        Ok(value) if client::protocol_ok(value) => true,
+        Ok(_) => {
+            return Err(HerdError::new(
+                code::UNAVAILABLE,
+                "herdd speaks an unexpected protocol",
+            ))
+        }
+        Err(_) => false,
+    };
+    if json_out {
+        let mut body = json!({
+            "enabled": enabled,
+            "daemon": if running { "running" } else { "stopped" },
+            "socket": socket,
+        });
+        if running {
+            let pid = hello
+                .ok()
+                .as_ref()
+                .and_then(client::daemon_pid_from_hello)
+                .unwrap_or(0);
+            body["pid"] = json!(pid);
+        }
+        return Ok(ok(body.to_string()));
+    }
+    let mut lines = vec![
+        format!("enabled: {}", if enabled { "true" } else { "false" }),
+        format!(
+            "daemon: {}",
+            if running { "running" } else { "stopped" }
+        ),
+    ];
+    if running {
+        let pid = hello
+            .ok()
+            .as_ref()
+            .and_then(client::daemon_pid_from_hello)
+            .unwrap_or(0);
+        lines.push(format!("pid: {pid}"));
+    }
+    lines.push(format!("socket: {}", socket.display()));
+    Ok(ok(lines.join("\n")))
+}
+
+fn daemon_label() -> &'static str {
+    match runtime::runtime_dir() {
+        Ok(dir) if client::try_hello(&dir).is_ok() => "running",
+        _ => "stopped",
+    }
+}
+
+fn cmd_help(args: &[&str]) -> Result<Outcome, HerdError> {
+    match args {
+        [] => Ok(ok(help_text())),
+        ["--agent"] => Ok(ok(include_str!("../AGENTS.md").to_string())),
+        _ => Err(usage("usage: herd help [--agent]")),
+    }
+}
+
 fn cmd_socket_path(args: &[&str]) -> Result<Outcome, HerdError> {
     if !args.is_empty() {
         return Err(usage("usage: herd socket-path"));
@@ -485,8 +585,22 @@ fn cmd_socket_path(args: &[&str]) -> Result<Outcome, HerdError> {
 }
 
 fn prepared_runtime() -> Result<std::path::PathBuf, HerdError> {
+    open_runtime(true)
+}
+
+fn observe_runtime() -> Result<std::path::PathBuf, HerdError> {
+    open_runtime(false)
+}
+
+fn open_runtime(new_work: bool) -> Result<std::path::PathBuf, HerdError> {
+    let enabled = config::is_enabled();
+    if new_work && !enabled {
+        return Err(config::disabled_error());
+    }
     let runtime_dir = runtime::runtime_dir()?;
-    client::ensure_daemon(&runtime_dir)?;
+    if enabled {
+        client::ensure_daemon(&runtime_dir)?;
+    }
     Ok(runtime_dir)
 }
 
@@ -589,6 +703,11 @@ fn help_text() -> String {
     "\
 herd — headless agent panes
 
+Herd is off until `herd enable`.
+
+  herd enable
+  herd disable
+  herd status
   herd run <name> [--cwd PATH] -- <cmd> [args...]
   herd list
   herd get <name>
@@ -600,6 +719,7 @@ herd — headless agent panes
   herd stop <name>
   herd daemon start|stop|status
   herd socket-path
+  herd help --agent
 
 Commands accept --json. Activity stays unknown in milestone 1.
 prompt --wait and wait understand exited, quiet, and running.

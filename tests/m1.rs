@@ -5,31 +5,47 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static GUARD_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct Guard {
     herd: PathBuf,
     dir: PathBuf,
+    config_home: PathBuf,
 }
 
 impl Guard {
     fn new() -> Self {
-        let n = SystemTime::now()
+        let guard = Self::bare();
+        must(guard.command().args(["enable"]).output().unwrap());
+        guard
+    }
+
+    fn bare() -> Self {
+        let n = GUARD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("herd-m1-{n}"));
-        fs::create_dir(&dir).unwrap();
+        let base = std::env::temp_dir().join(format!("herd-m1-{nanos}-{n}"));
+        let dir = base.join("rt");
+        let config_home = base.join("cfg");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&config_home).unwrap();
         Self {
             herd: PathBuf::from(env!("CARGO_BIN_EXE_herd")),
             dir,
+            config_home,
         }
     }
 
     fn command(&self) -> Command {
         let mut cmd = Command::new(&self.herd);
         cmd.env("HERD_RUNTIME_DIR", &self.dir);
+        cmd.env("XDG_CONFIG_HOME", &self.config_home);
         cmd
     }
 }
@@ -42,7 +58,9 @@ impl Drop for Guard {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        let _ = fs::remove_dir_all(&self.dir);
+        if let Some(base) = self.dir.parent() {
+            let _ = fs::remove_dir_all(base);
+        }
     }
 }
 
@@ -247,12 +265,27 @@ fn symlink_runtime_dir_is_rejected() {
     fs::create_dir(&real).unwrap();
     let link = base.join("link");
     std::os::unix::fs::symlink(&real, &link).unwrap();
+    let config = base.join("cfg");
+    fs::create_dir(&config).unwrap();
     let herd = PathBuf::from(env!("CARGO_BIN_EXE_herd"));
+    let enable = Command::new(&herd)
+        .env("XDG_CONFIG_HOME", &config)
+        .env("HERD_RUNTIME_DIR", &real)
+        .args(["enable"])
+        .output()
+        .unwrap();
+    assert!(success(&enable), "{}", explain(&enable));
     let output = Command::new(&herd)
+        .env("XDG_CONFIG_HOME", &config)
         .env("HERD_RUNTIME_DIR", &link)
         .args(["daemon", "start"])
         .output()
         .unwrap();
+    let _ = Command::new(&herd)
+        .env("XDG_CONFIG_HOME", &config)
+        .env("HERD_RUNTIME_DIR", &real)
+        .args(["daemon", "stop"])
+        .output();
     let _ = fs::remove_dir_all(&base);
     assert!(!success(&output), "{}", explain(&output));
     let combined = format!("{}{}", text(&output.stdout), text(&output.stderr));
@@ -355,6 +388,226 @@ fn prompt_keys_and_wait_cover_the_milestone_subset() {
         .unwrap();
     assert!(!success(&timed), "{}", explain(&timed));
     assert_eq!(json_stdout(&timed)["error"]["code"], "timeout");
+}
+
+fn assert_disabled(output: &Output) {
+    assert!(!success(output), "{}", explain(output));
+    assert_eq!(
+        json_stdout(output)["error"]["code"],
+        "disabled",
+        "{}",
+        explain(output)
+    );
+}
+
+#[test]
+fn fresh_install_stays_off_and_does_not_bind_a_socket() {
+    let guard = Guard::bare();
+    let socket = guard.dir.join("herd.sock");
+    let status = must(guard.command().args(["status"]).output().unwrap());
+    let status_text = text(&status.stdout);
+    assert!(status_text.contains("enabled: false"), "{status_text}");
+    assert!(status_text.contains("daemon: stopped"), "{status_text}");
+    assert!(status_text.contains("socket:"), "{status_text}");
+    assert!(!socket.exists());
+
+    assert_disabled(
+        &guard
+            .command()
+            .args(["daemon", "start", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_disabled(
+        &guard
+            .command()
+            .args(["run", "--json", "nope", "--", helper()])
+            .output()
+            .unwrap(),
+    );
+    assert_disabled(
+        &guard
+            .command()
+            .args(["send", "--json", "nope", "--", "x"])
+            .output()
+            .unwrap(),
+    );
+    assert_disabled(
+        &guard
+            .command()
+            .args(["prompt", "--json", "nope", "--", "x"])
+            .output()
+            .unwrap(),
+    );
+    assert_disabled(
+        &guard
+            .command()
+            .args(["keys", "--json", "nope", "Enter"])
+            .output()
+            .unwrap(),
+    );
+    assert!(!socket.exists(), "disabled start created a socket");
+
+    let herdd = PathBuf::from(env!("CARGO_BIN_EXE_herdd"));
+    let direct = Command::new(&herdd)
+        .env("HERD_RUNTIME_DIR", &guard.dir)
+        .env("XDG_CONFIG_HOME", &guard.config_home)
+        .output()
+        .unwrap();
+    assert!(!success(&direct), "{}", explain(&direct));
+    assert!(
+        text(&direct.stderr).contains("disabled"),
+        "{}",
+        explain(&direct)
+    );
+    assert!(!socket.exists());
+
+    let cfg = guard.config_home.join("herd");
+    fs::create_dir_all(&cfg).unwrap();
+    for body in [b"{}\n".as_slice(), b"{\"enabled\":false}\n".as_slice()] {
+        fs::write(cfg.join("config.json"), body).unwrap();
+        assert_disabled(
+            &guard
+                .command()
+                .args(["daemon", "start", "--json"])
+                .output()
+                .unwrap(),
+        );
+        assert!(!socket.exists());
+    }
+}
+
+#[test]
+fn enable_disable_round_trip_keeps_a_live_pane() {
+    let guard = Guard::bare();
+    let turned_on = must(guard.command().args(["enable"]).output().unwrap());
+    assert_eq!(text(&turned_on.stdout).trim(), "enabled: true");
+    let cfg_dir = guard.config_home.join("herd");
+    let cfg_file = cfg_dir.join("config.json");
+    assert_eq!(mode_of(&cfg_dir), 0o700);
+    assert_eq!(mode_of(&cfg_file), 0o600);
+    assert_eq!(fs::read(&cfg_file).unwrap(), b"{\"enabled\":true}\n");
+
+    must(
+        guard
+            .command()
+            .args(["run", "live", "--", helper()])
+            .output()
+            .unwrap(),
+    );
+    let listed = must(guard.command().args(["list", "--json"]).output().unwrap());
+    let pid = json_stdout(&listed)
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pane| pane["name"] == "live")
+        .unwrap()["pid"]
+        .as_u64()
+        .unwrap();
+    assert!(pid_alive(pid));
+
+    let off = must(guard.command().args(["disable"]).output().unwrap());
+    let off_text = text(&off.stdout);
+    assert!(off_text.contains("enabled: false"), "{off_text}");
+    assert!(off_text.contains("daemon: running"), "{off_text}");
+    assert!(
+        off_text.contains("Neovim will use herdr again"),
+        "{off_text}"
+    );
+    assert!(pid_alive(pid), "disable killed the live pane");
+
+    let still = must(guard.command().args(["list", "--json"]).output().unwrap());
+    let still_pid = json_stdout(&still)
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pane| pane["name"] == "live")
+        .unwrap()["pid"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(still_pid, pid);
+    let _ = wait_read(&guard, "live", "HERD_M1_READY");
+
+    assert_disabled(
+        &guard
+            .command()
+            .args(["run", "--json", "other", "--", helper()])
+            .output()
+            .unwrap(),
+    );
+    assert_disabled(
+        &guard
+            .command()
+            .args(["daemon", "start", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert!(pid_alive(pid));
+
+    must(guard.command().args(["stop", "live"]).output().unwrap());
+    assert!(!pid_alive(pid));
+
+    must(guard.command().args(["enable"]).output().unwrap());
+    must(
+        guard
+            .command()
+            .args(["run", "again", "--", helper()])
+            .output()
+            .unwrap(),
+    );
+    let restored = must(guard.command().args(["list", "--json"]).output().unwrap());
+    assert!(json_stdout(&restored)
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|pane| pane["name"] == "again" && pane["lifecycle"] == "running"));
+    must(guard.command().args(["stop", "again"]).output().unwrap());
+
+    let status = must(guard.command().args(["status", "--json"]).output().unwrap());
+    let body = json_stdout(&status);
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["daemon"], "running");
+    assert!(body["socket"].as_str().unwrap().ends_with("herd.sock"));
+    assert!(body["pid"].as_u64().unwrap() > 1);
+}
+
+#[test]
+fn help_agent_prints_the_guide() {
+    let guard = Guard::bare();
+    let output = must(guard.command().args(["help", "--agent"]).output().unwrap());
+    let printed = text(&output.stdout);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let guide = fs::read_to_string(root.join("AGENTS.md")).unwrap();
+    assert_eq!(printed, guide);
+    let pointer = fs::read_to_string(root.join("docs/agent-guide.md")).unwrap();
+    assert!(pointer.contains("AGENTS.md"), "{pointer}");
+    for phrase in [
+        "off by default",
+        "herd enable",
+        "herd status",
+        "herd socket-path",
+        "herd list --json",
+        "herd read",
+        "--history",
+        "--lines 200",
+        "herd send",
+        "herd prompt",
+        "--until quiet",
+        "herd keys",
+        "Enter",
+        "herd wait",
+        "--until exited",
+        "herd stop",
+        "herd run",
+        "sh -c",
+        "Escape",
+        "same user",
+        "Neovim",
+        "disabled",
+        "attach-free",
+    ] {
+        assert!(printed.contains(phrase), "guide missing {phrase}");
+    }
 }
 
 #[test]
