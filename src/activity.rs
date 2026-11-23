@@ -1,8 +1,11 @@
 //! Activity is separate from process lifecycle.
 //!
-//! Hooks are the only source of `blocked` and of high-confidence
-//! `working`, `idle`, and `done`. A hint may suggest working or idle.
-//! Silence, CPU, and process exit do not create `done`.
+//! Hooks are the high-confidence source of `working`, `idle`, `blocked`,
+//! and `done`. Without hook evidence the daemon reads the pane's screen
+//! (medium confidence): an agent's own "esc to interrupt" line or a moving
+//! screen is `working`, an approval or yes/no prompt is `blocked` (waiting
+//! for input), and a screen that stays still is `idle`. Silence, CPU,
+//! screens, and process exit never create `done`.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Activity {
@@ -40,6 +43,7 @@ impl Activity {
 pub enum Source {
     Unknown,
     Hint,
+    Screen,
     Hook,
 }
 
@@ -48,6 +52,7 @@ impl Source {
         match self {
             Self::Unknown => "unknown",
             Self::Hint => "hint",
+            Self::Screen => "screen",
             Self::Hook => "hook",
         }
     }
@@ -55,7 +60,7 @@ impl Source {
     pub fn confidence(self) -> &'static str {
         match self {
             Self::Unknown => "unknown",
-            Self::Hint => "medium",
+            Self::Hint | Self::Screen => "medium",
             Self::Hook => "high",
         }
     }
@@ -64,6 +69,7 @@ impl Source {
         match text {
             "hook" => Self::Hook,
             "hint" => Self::Hint,
+            "screen" => Self::Screen,
             _ => Self::Unknown,
         }
     }
@@ -189,6 +195,69 @@ pub fn note_hint(state: &mut Status, requested: Activity) -> bool {
     true
 }
 
+/// What the pane's screen says, as medium-confidence evidence. `Done` and
+/// `Unknown` are refused, and hook evidence is left alone. Returns true when
+/// the activity changed.
+pub fn note_screen(state: &mut Status, requested: Activity) -> bool {
+    if matches!(requested, Activity::Done | Activity::Unknown) || state.source == Source::Hook {
+        return false;
+    }
+    let changed = state.activity != requested;
+    state.activity = requested;
+    state.source = Source::Screen;
+    changed
+}
+
+/// Lines near the bottom of the screen that are checked for markers.
+const SCREEN_TAIL: usize = 12;
+
+/// Prompts that wait for the user: approvals, yes/no questions.
+const WAITING_MARKERS: &[&str] = &[
+    "do you want to proceed",
+    "do you want to make this edit",
+    "do you want to create",
+    "do you want to allow",
+    "do you want to run",
+    "would you like to run the following command",
+    "would you like to make the following edits",
+    "allow command?",
+    "approve this",
+    "waiting for your approval",
+    "requires approval",
+    "press enter to confirm",
+    "(y/n)",
+    "[y/n]",
+];
+
+/// Lines an agent shows only while it works on a turn.
+const WORKING_MARKERS: &[&str] = &[
+    "esc to interrupt",
+    "esc to cancel",
+    "ctrl+c to interrupt",
+    "ctrl-c to interrupt",
+];
+
+/// `Blocked` for an approval or yes/no prompt near the bottom of the
+/// screen, `Working` for an agent's "esc to interrupt" line, else `None`.
+/// Waiting is checked first: an approval dialog may also say "esc to cancel".
+pub fn classify_screen(lines: &[String]) -> Option<Activity> {
+    let tail: Vec<String> = lines
+        .iter()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(SCREEN_TAIL)
+        .map(|line| line.to_lowercase())
+        .collect();
+    let has = |markers: &[&str]| tail.iter().any(|line| markers.iter().any(|m| line.contains(m)));
+    if has(WAITING_MARKERS) {
+        Some(Activity::Blocked)
+    } else if has(WORKING_MARKERS) {
+        Some(Activity::Working)
+    } else {
+        None
+    }
+}
+
 /// Acknowledge one completion id. An older id does not clear a newer one.
 pub fn acknowledge(state: &mut Status, completion_id: u64) {
     if completion_id == 0 || completion_id > state.completion_id {
@@ -228,6 +297,52 @@ mod tests {
             apply_hook(&mut state, effect.clone());
         }
         state
+    }
+
+    fn lines(text: &[&str]) -> Vec<String> {
+        text.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn screen_markers_name_working_and_waiting() {
+        let working = lines(&["> fix the test", "", "✻ Thinking… (12s · esc to interrupt)", ""]);
+        assert_eq!(classify_screen(&working), Some(Activity::Working));
+        let codex = lines(&["• Working (3s • Esc to interrupt)", "", "▌ ask anything"]);
+        assert_eq!(classify_screen(&codex), Some(Activity::Working));
+        let approval = lines(&[
+            "Bash command",
+            "  cargo test",
+            "Do you want to proceed?",
+            "❯ 1. Yes",
+            "  2. No, and tell Claude what to do differently (esc)",
+            "Press enter to confirm or esc to cancel",
+        ]);
+        assert_eq!(classify_screen(&approval), Some(Activity::Blocked));
+        assert_eq!(classify_screen(&lines(&["Overwrite file? [y/N]"])), Some(Activity::Blocked));
+        assert_eq!(classify_screen(&lines(&["> ", "? for shortcuts"])), None);
+        assert_eq!(classify_screen(&[]), None);
+        // Only the bottom of the screen counts: an old prompt far above
+        // the current one is scrolled-past text, not a question.
+        let mut old = lines(&["Do you want to proceed?"]);
+        old.extend((0..20).map(|i| format!("output line {i}")));
+        assert_eq!(classify_screen(&old), None);
+    }
+
+    #[test]
+    fn screen_evidence_never_overrides_hooks_or_makes_done() {
+        let mut state = Status::new();
+        assert!(note_screen(&mut state, Activity::Working));
+        assert_eq!(state.source, Source::Screen);
+        assert!(!note_screen(&mut state, Activity::Working), "no change");
+        assert!(note_screen(&mut state, Activity::Blocked));
+        assert!(!note_screen(&mut state, Activity::Done));
+        assert!(!note_screen(&mut state, Activity::Unknown));
+        assert_eq!(state.activity, Activity::Blocked);
+        let mut hooked = run(&[Effect::PromptSubmitted]);
+        assert!(!note_screen(&mut hooked, Activity::Idle));
+        assert_eq!(hooked.activity, Activity::Working);
+        assert_eq!(Source::parse("screen"), Source::Screen);
+        assert_eq!(Source::Screen.confidence(), "medium");
     }
 
     fn prompt() -> Effect {
