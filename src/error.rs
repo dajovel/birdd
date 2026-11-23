@@ -36,4 +36,5 @@ pub mod code {
     pub const TOO_LARGE: &str = "too_large";
     pub const DISABLED: &str = "disabled";
     pub const ATTACH_BUSY: &str = "attach_busy";
+    pub const PANE_RUNNING: &str = "pane_running";
 }

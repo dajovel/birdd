@@ -24,6 +24,7 @@ herd seen --all
 herd hook <claude|codex>
 herd hooks print|install|uninstall <claude|codex> [--dir PATH]
 herd stop <name>
+herd remove <name> [--stop]
 herd daemon start|stop|status
 herd socket-path
 herd help --agent
@@ -43,7 +44,7 @@ When Herd is enabled, `herd` starts the `herdd` binary that sits next to it when
 
 `send` writes the argument as-is and does not append a newline. `prompt` writes the text and then one Enter (`CR`). `--wait` and `wait` understand `exited`, `quiet` (no new output for a short settle, or the process has exited), `running`, `working`, `idle`, `blocked`, and `done`. `quiet` is byte settle. It is not an activity state.
 
-Lifecycle (`starting`, `running`, `exited`) stays separate from activity (`unknown`, `working`, `idle`, `blocked`, `done`). Each report includes a source and a confidence: `hook` / high, `hint` / medium, or `unknown`. Hooks are the only source of `blocked` and of high-confidence `working`, `idle`, and `done`. A hint may come from a short CPU sample or from an OSC title that changes twice within two seconds. A hint never reports `blocked` or `done`. Silence, a CPU drop, and process exit do not create `done`. An agent first seen as idle is not `done`. `unknown` means there is no evidence.
+Lifecycle (`starting`, `running`, `exited`) stays separate from activity (`unknown`, `working`, `idle`, `blocked`, `done`). Each report includes a source and a confidence: `hook` / high, `screen` / medium, or `unknown`. Hooks are the high-confidence source and the only source of `done`. Without hook evidence the daemon reads each live pane's screen twice a second: an approval or yes/no prompt near the bottom is `blocked` (waiting for input), an agent's "esc to interrupt" line, a screen the agent keeps changing, or an OSC title that keeps flipping is `working`, and a screen that stays still for three seconds is `idle`. Screen changes right after input are typing echo and do not count. Screens are not judged in the first two seconds after spawn. Silence, the screen, and process exit do not create `done`. An agent first seen as idle is not `done`. `unknown` means there is no evidence.
 
 `done` is a hook transition from working or blocked to idle whose completion id has not been acknowledged. `herd list` does not acknowledge it. `herd seen <name>` acknowledges the completion id just observed. `herd seen --all` acknowledges each current completion. A new user prompt clears `done`. A later completion is not cleared by an older id.
 
@@ -62,6 +63,8 @@ The daemon, not the client, holds the PTYs and the screen. A new `herd list` or 
 A daemon exit does not hand the PTYs off. The kernel signals the pane sessions when the master side closes, and the in-memory screen is gone. `herd daemon status` says this when the daemon is stopped. Nothing here resurrects a process.
 
 A state file remembers pane names, completion marks, and the last hook session id and cwd. It does not store the screen or a live process. The path is `$XDG_DATA_HOME/herd/state.json`, or `~/.local/share/herd/state.json` when `XDG_DATA_HOME` is unset. The directory is mode `0700` and the file is mode `0600`. After a restart those names show as lifecycle `exited` with pid 0. A new process can reuse a remembered name only when its pid and start time match.
+
+`herd remove` drops an exited pane from the list (`--stop` stops a live one first). Exited panes also drop out on their own five minutes after they exit, and names remembered from an earlier daemon five minutes after it starts.
 
 `herd stop` signals only that pane's process group: `SIGHUP`, 250 ms, `SIGTERM`, 250 ms, `SIGKILL`, then reap.
 

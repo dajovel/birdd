@@ -177,6 +177,7 @@ pub fn static_code(code_name: &str) -> &'static str {
         "too_large" => code::TOO_LARGE,
         "disabled" => code::DISABLED,
         "attach_busy" => code::ATTACH_BUSY,
+        "pane_running" => code::PANE_RUNNING,
         _ => code::INVALID_REQUEST,
     }
 }

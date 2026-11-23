@@ -84,6 +84,7 @@ fn dispatch(args: &[String]) -> Result<Outcome, HerdError> {
         "config" => cmd_config(&left[1..], json),
         "hooks" => cmd_hooks(&left[1..]),
         "stop" => cmd_stop(&left[1..], json),
+        "remove" | "rm" => cmd_remove(&left[1..], json),
         "enable" => cmd_enable(&left[1..], json),
         "disable" => cmd_disable(&left[1..], json),
         "status" => cmd_feature_status(&left[1..], json),
@@ -650,6 +651,24 @@ fn cmd_stop(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
     Ok(ok(format!("name: {name}\npid: {pid}\nlifecycle: exited")))
 }
 
+fn cmd_remove(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+    const USAGE: &str = "usage: herd remove <name> [--stop]";
+    let stop = args.contains(&"--stop");
+    let rest: Vec<&str> = args.iter().copied().filter(|a| *a != "--stop").collect();
+    let name = one_name(&rest, USAGE)?;
+    let runtime_dir = observe_runtime()?;
+    let result = call(
+        &runtime_dir,
+        "pane.remove",
+        json!({"name": name, "stop": stop}),
+        Duration::from_secs(10),
+    )?;
+    if json_out {
+        return Ok(ok(result.to_string()));
+    }
+    Ok(ok(format!("name: {name}\nremoved: true")))
+}
+
 fn cmd_daemon(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
     let action = args.first().copied().unwrap_or("");
     if args.len() > 1 {
@@ -1029,13 +1048,16 @@ Herd is off until `herd enable`.
   herd hook <claude|codex>
   herd hooks print|install|uninstall <claude|codex> [--dir PATH]
   herd stop <name>
+  herd remove <name> [--stop]
   herd daemon start|stop|status
   herd socket-path
   herd help --agent
 
 Commands accept --json. Herd stays off until `herd enable`.
-Activity comes from hooks at high confidence. A hint is medium confidence
-and can only suggest working or idle. Hints never report blocked or done.
+Activity comes from hooks at high confidence. Without hooks it comes from
+the pane's screen at medium confidence: working (an \"esc to interrupt\" line
+or a moving screen), blocked (an approval or yes/no prompt: waiting for
+input), or idle (a still screen). The screen never reports done.
 wait and prompt --wait understand exited, quiet, running, working, idle,
 blocked, and done. `idle` also matches `done`. Pass the completion_id you
 observed to `herd seen <name> --id N` so a newer completion is not cleared. `herd hook` prints nothing, exits 0, and does not start herdd.
@@ -1048,6 +1070,8 @@ forwards your keys to it. One writable attach per pane; --observe watches
 without writing. Closing attach detaches; the pane keeps running.
 A stopped daemon does not keep the process or the screen. Remembered names
 come back as exited and do not revive a process.
+remove drops an exited pane from the list; --stop stops a live one first.
+Exited panes drop out of the list on their own 5 minutes after they exit.
 "
     .to_string()
 }

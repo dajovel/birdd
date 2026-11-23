@@ -17,7 +17,7 @@ herd list --json
 
 `herd status` prints `enabled: true` or `enabled: false`, whether `herdd` is running, and the socket path. It does not start the daemon.
 
-`herd list` and `herd get` show lifecycle, activity, source, and confidence. Lifecycle is `starting`, `running`, or `exited`, and follows the process only. A pane is `starting` until its first output or one second after spawn, then `running`. It is `exited` only after the process has been reaped. Activity is `unknown`, `working`, `idle`, `blocked`, or `done`. Source `hook` is high confidence. Source `hint` is medium confidence and only distinguishes working from idle. Source `unknown` means there is no evidence yet. `unknown` is a real activity. Listing a pane does not acknowledge a completion.
+`herd list` and `herd get` show lifecycle, activity, source, and confidence. Lifecycle is `starting`, `running`, or `exited`, and follows the process only. A pane is `starting` until its first output or one second after spawn, then `running`. It is `exited` only after the process has been reaped. Activity is `unknown`, `working`, `idle`, `blocked`, or `done`. Source `hook` is high confidence. Source `screen` is medium confidence: without hooks the daemon reads the pane's screen, and an approval or yes/no prompt is `blocked` (waiting for input), an "esc to interrupt" line or a moving screen is `working`, and a still screen is `idle`. The screen never reports `done`. Source `unknown` means there is no evidence yet. `unknown` is a real activity. Listing a pane does not acknowledge a completion.
 
 ## Read
 
@@ -65,6 +65,7 @@ herd seen NAME --id N
 herd seen NAME
 herd seen --all
 herd stop NAME
+herd remove NAME
 ```
 
 `--until` also accepts `quiet` and `running`. `quiet` means output has settled, or the process has exited. It does not mean the agent is idle. `--until idle` also matches `done`, because a finished turn is idle. Use `--until done` when you need an unacknowledged completion. `--timeout` is milliseconds, at most 120000. A miss fails with `timeout`.
@@ -73,7 +74,7 @@ herd stop NAME
 
 `herd seen NAME --id N` acknowledges completion `N`, the `completion_id` you read from `list`, `get`, `wait`, or `prompt --wait`. Prefer it: a newer completion that arrived after you looked stays `done`. `herd seen NAME` without `--id` acknowledges whatever completion is current. `herd seen --all` acknowledges each current completion. A new user prompt clears `done`. A late seen of an older completion does not clear a newer one.
 
-Run `herd stop` only when the user asked you to stop that pane. Stopping a pane that already exited sends no signal. Leave panes you were not asked to stop, including someone else's pane.
+`herd remove` drops an exited pane from `herd list`; it refuses a live pane unless `--stop` is given. Exited panes drop out on their own five minutes after they exit. Run `herd stop` only when the user asked you to stop that pane. Stopping a pane that already exited sends no signal. Leave panes you were not asked to stop, including someone else's pane.
 
 ## Hooks
 
@@ -130,7 +131,7 @@ The flags live in the same `config.json` as `enabled`, and `herd enable` and `he
 
 `sounds` and `notifications` default to false. Each per-event key defaults to true once its master flag is on; set one to `false` to silence that event. Do not turn alerts on unless the user asked for them.
 
-`herd run`, `herd send`, `herd prompt`, `herd keys`, `herd attach`, and `herd daemon start` fail with `disabled` while the flag is off. The daemon enforces this too, so a direct socket client cannot bypass it. `herd list`, `herd read`, `herd wait`, `herd seen`, and `herd stop` can still reach a daemon that is already running, so live panes can be inspected and wound down. `herd disable` does not kill those panes. While Herd is disabled, Neovim uses herdr again.
+`herd run`, `herd send`, `herd prompt`, `herd keys`, `herd attach`, and `herd daemon start` fail with `disabled` while the flag is off. The daemon enforces this too, so a direct socket client cannot bypass it. `herd list`, `herd read`, `herd wait`, `herd seen`, `herd stop`, and `herd remove` can still reach a daemon that is already running, so live panes can be inspected and wound down. `herd disable` does not kill those panes. While Herd is disabled, Neovim uses herdr again.
 
 ## After a restart
 

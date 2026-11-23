@@ -52,6 +52,20 @@ const ATTACH_QUEUE_CAP: usize = 8 * 1024 * 1024;
 /// output and the input side check, so a disable ends the attach within
 /// about this long even while a write to the client is blocked.
 const ATTACH_ENABLED_CHECK: Duration = Duration::from_millis(250);
+/// How often every live pane's screen is read to update its activity when
+/// there is no hook evidence.
+const SAMPLE_EVERY: Duration = Duration::from_millis(500);
+/// A screen the agent changed this recently (not typing echo) is working.
+const MOVING_FOR: Duration = Duration::from_millis(1_500);
+/// A screen that has not changed for this long is idle.
+const STILL_FOR: Duration = Duration::from_secs(3);
+/// Screen changes this soon after input are the echo of that input.
+const ECHO_FOR: Duration = Duration::from_millis(1_200);
+/// Screens are not judged this soon after spawn: the first draw is not work.
+const SAMPLE_GRACE: Duration = Duration::from_secs(2);
+/// Exited panes (and names remembered from an earlier daemon) stay listed
+/// this long, then drop out of `herd list`. `HERD_EXITED_KEEP_MS` overrides.
+const EXITED_KEEP: Duration = Duration::from_secs(300);
 
 /// Rate-limited `config::is_enabled()` for one attach.
 struct EnabledGate {
@@ -114,11 +128,18 @@ struct Meta {
     exit_code: Option<i32>,
     status: Status,
     start_sec: u64,
-    cpu_ns: u64,
-    cpu_ready: bool,
     title_seen: String,
     title_flips: u8,
     title_flip_at: Instant,
+    /// When the process was reaped. Exited panes are dropped after EXITED_KEEP.
+    exited_at: Option<Instant>,
+    /// Last input written to the pane (send, prompt, keys, attach typing).
+    last_input: Option<Instant>,
+    /// Screen sampler state: a hash of the screen text, when it last
+    /// changed, and when it last changed without input just before.
+    screen_hash: u64,
+    screen_changed: Instant,
+    agent_moved: Option<Instant>,
 }
 
 /// Reap state. Signalling and reaping both happen under this lock, so a
@@ -175,6 +196,7 @@ struct Server {
     memory: Mutex<BTreeMap<String, Record>>,
     shutdown: AtomicBool,
     clients: AtomicUsize,
+    started: Instant,
 }
 
 pub fn run() -> Result<(), HerdError> {
@@ -228,6 +250,7 @@ pub fn run() -> Result<(), HerdError> {
         memory: Mutex::new(memory),
         shutdown: AtomicBool::new(false),
         clients: AtomicUsize::new(0),
+        started: Instant::now(),
     });
     log.event("daemon_start", &[("pid", &server.pid.to_string())]);
     serve(listener, server);
@@ -313,9 +336,15 @@ fn socket_mode_is(path: &CString, mode: Option<u16>) -> bool {
 
 fn serve(listener: UnixListener, server: Arc<Server>) {
     let _ = listener.set_nonblocking(true);
+    let mut sampled = Instant::now();
     loop {
         if server.shutdown.load(Ordering::SeqCst) {
             break;
+        }
+        if sampled.elapsed() >= SAMPLE_EVERY {
+            sampled = Instant::now();
+            sample_screens(&server);
+            prune_exited(&server);
         }
         let mut poll_fd = libc::pollfd {
             fd: listener.as_raw_fd(),
@@ -498,6 +527,7 @@ fn dispatch(server: &Arc<Server>, line: &str, peer: Option<i32>) -> (Value, bool
         "pane.seen" => seen_pane(server, &params),
         "pane.seen_all" => Ok(seen_all(server)),
         "pane.rename" => rename_pane(server, &params),
+        "pane.remove" => remove_pane(server, &params),
         "hook.report" => hook_report(server, &params, peer),
         "daemon.stop" => {
             return (ok_response(id, json!({"stopping": true})), true);
@@ -656,11 +686,14 @@ fn new_meta(cwd: &str, argv: &[String], status: Status, start_sec: u64) -> Meta 
         exit_code: None,
         status,
         start_sec,
-        cpu_ns: 0,
-        cpu_ready: false,
         title_seen: String::new(),
         title_flips: 0,
         title_flip_at: Instant::now(),
+        exited_at: None,
+        last_input: None,
+        screen_hash: 0,
+        screen_changed: Instant::now(),
+        agent_moved: None,
     }
 }
 
@@ -1311,6 +1344,7 @@ fn mark_exited(pane: &Pane) -> Option<i32> {
     if meta.lifecycle != Lifecycle::Exited {
         meta.lifecycle = Lifecycle::Exited;
         meta.last_change_ms = unix_ms();
+        meta.exited_at = Some(Instant::now());
     }
     if meta.exit_code.is_none() {
         meta.exit_code = code;
@@ -1319,10 +1353,13 @@ fn mark_exited(pane: &Pane) -> Option<i32> {
 }
 
 fn write_pane(pane: &Pane, bytes: &[u8]) -> Result<usize, HerdError> {
-    let writer = lock_fd(&pane.writer);
-    pty::write_master(writer.as_raw_fd(), bytes).map_err(|_| {
-        HerdError::new(code::UNAVAILABLE, "pane is not accepting input")
-    })?;
+    {
+        let writer = lock_fd(&pane.writer);
+        pty::write_master(writer.as_raw_fd(), bytes).map_err(|_| {
+            HerdError::new(code::UNAVAILABLE, "pane is not accepting input")
+        })?;
+    }
+    lock_meta(&pane.meta).last_input = Some(Instant::now());
     Ok(bytes.len())
 }
 
@@ -1494,26 +1531,162 @@ fn note_output_hints(pane: &Pane, before: &str, after: &str) {
         meta.title_flips = meta.title_flips.saturating_add(1);
         meta.title_flip_at = Instant::now();
         meta.title_seen = after.to_string();
-        if meta.title_flips >= 2 {
-            let _ = activity::note_hint(&mut meta.status, Activity::Working);
-        }
     }
-    if let Some(now_ns) = ancestry::cpu_ns(pane.pid) {
-        if meta.cpu_ready {
-            if let Some(working) = activity::hint_from_cpu(meta.cpu_ns, now_ns, 1) {
-                if working || meta.status.source == Source::Hint {
-                    let requested = if working {
-                        Activity::Working
-                    } else {
-                        Activity::Idle
-                    };
-                    let _ = activity::note_hint(&mut meta.status, requested);
-                }
+}
+
+/// Activity from the screen, for every live pane without hook evidence.
+/// Called from the accept loop every SAMPLE_EVERY.
+fn sample_screens(server: &Arc<Server>) {
+    let panes: Vec<Arc<Pane>> = lock_map(&server.panes).values().cloned().collect();
+    for pane in panes {
+        if is_exited(&pane) {
+            continue;
+        }
+        let lines = lock_vt(&pane.vt).screen_lines();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&lines, &mut hasher);
+        let hash = std::hash::Hasher::finish(&hasher);
+        let mut meta = lock_meta(&pane.meta);
+        if let Some(next) = judge_screen(&mut meta, &lines, hash, Instant::now()) {
+            if activity::note_screen(&mut meta.status, next) {
+                meta.last_change_ms = unix_ms();
             }
         }
-        meta.cpu_ns = now_ns;
-        meta.cpu_ready = true;
     }
+}
+
+/// What a pane is doing, from its screen. Markers win (an approval prompt is
+/// waiting, an "esc to interrupt" line is working). Otherwise a screen the
+/// agent keeps changing, or a terminal title that keeps flipping (a spinner),
+/// is working, and one that stays still is idle. Changes right after input
+/// are typing echo and do not count. `None` keeps the current state.
+fn judge_screen(meta: &mut Meta, lines: &[String], hash: u64, now: Instant) -> Option<Activity> {
+    let typed = meta
+        .last_input
+        .is_some_and(|at| now.saturating_duration_since(at) < ECHO_FOR);
+    if hash != meta.screen_hash {
+        meta.screen_hash = hash;
+        meta.screen_changed = now;
+        if !typed {
+            meta.agent_moved = Some(now);
+        }
+    }
+    if now.saturating_duration_since(meta.started_at) < SAMPLE_GRACE {
+        return None;
+    }
+    if let Some(marked) = activity::classify_screen(lines) {
+        return Some(marked);
+    }
+    // Only changes after the grace: the first draw is not work.
+    let moving = meta.agent_moved.is_some_and(|at| {
+        at >= meta.started_at + SAMPLE_GRACE && now.saturating_duration_since(at) < MOVING_FOR
+    });
+    let spinning = meta.title_flips >= 2
+        && now.saturating_duration_since(meta.title_flip_at) < Duration::from_secs(2);
+    if moving || spinning {
+        Some(Activity::Working)
+    } else if now.saturating_duration_since(meta.screen_changed) >= STILL_FOR {
+        Some(Activity::Idle)
+    } else {
+        None
+    }
+}
+
+fn exited_keep() -> Duration {
+    std::env::var("HERD_EXITED_KEEP_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(EXITED_KEEP)
+}
+
+/// Drop exited panes EXITED_KEEP after they exited, and names remembered
+/// from an earlier daemon EXITED_KEEP after this one started.
+fn prune_exited(server: &Arc<Server>) {
+    let keep = exited_keep();
+    let old_ghosts = server.started.elapsed() >= keep;
+    let snapshot = {
+        let mut map = lock_map(&server.panes);
+        let mut memory = lock_memory(&server.memory);
+        let gone: Vec<String> = map
+            .iter()
+            .filter(|(_, pane)| {
+                lock_meta(&pane.meta)
+                    .exited_at
+                    .is_some_and(|at| at.elapsed() >= keep)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut changed = false;
+        for name in &gone {
+            map.remove(name);
+            changed |= memory.remove(name).is_some();
+        }
+        if old_ghosts {
+            let before = memory.len();
+            memory.retain(|name, _| map.contains_key(name));
+            changed |= memory.len() != before;
+        }
+        for name in &gone {
+            server.log.event("pane_pruned", &[("name", name)]);
+        }
+        if !changed {
+            return;
+        }
+        memory.clone()
+    };
+    if let Some(dir) = &server.data_dir {
+        let _ = persist::store(dir, &snapshot);
+    }
+}
+
+/// `pane.remove`: drop an exited pane (or a remembered name) from the list.
+/// A live pane is refused unless `stop` is true, which stops it first.
+fn remove_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+    let name = required_str(params, "name")?;
+    if !name::validate(name) {
+        return Err(HerdError::new(code::INVALID_NAME, "invalid pane name"));
+    }
+    let stop = params.get("stop").and_then(|v| v.as_bool()).unwrap_or(false);
+    let live = lock_map(&server.panes).get(name).cloned();
+    let mut stopped = false;
+    if let Some(pane) = &live {
+        if !is_exited(pane) {
+            if !stop {
+                return Err(HerdError::new(
+                    code::PANE_RUNNING,
+                    "pane is still running; stop it first",
+                ));
+            }
+            stop_pane(server, pane)?;
+            stopped = true;
+        }
+    }
+    let (found, snapshot) = {
+        let mut map = lock_map(&server.panes);
+        let mut memory = lock_memory(&server.memory);
+        // The same pane only: a new pane may have taken the name meanwhile.
+        let mut found = false;
+        if let Some(pane) = &live {
+            if map.get(name).is_some_and(|p| Arc::ptr_eq(p, pane)) {
+                map.remove(name);
+                lock_attach(&pane.attach).list.clear();
+                found = true;
+            }
+        }
+        if !map.contains_key(name) && memory.remove(name).is_some() {
+            found = true;
+        }
+        (found, memory.clone())
+    };
+    if !found {
+        return Err(HerdError::new(code::NOT_FOUND, "no such pane"));
+    }
+    if let Some(dir) = &server.data_dir {
+        let _ = persist::store(dir, &snapshot);
+    }
+    server.log.event("pane_remove", &[("name", name)]);
+    Ok(json!({"name": name, "removed": true, "stopped": stopped}))
 }
 
 fn remember_pane(server: &Arc<Server>, pane: &Pane) {
@@ -1956,6 +2129,40 @@ mod tests {
             proc: Mutex::new(Proc::default()),
             attach: Mutex::new(Attachers::default()),
         }
+    }
+
+    #[test]
+    fn screen_judge_tells_working_waiting_idle_and_ignores_typing() {
+        let t0 = Instant::now();
+        let mut meta = new_meta("/", &[], Status::new(), 0);
+        meta.started_at = t0;
+        let plain = vec!["> ".to_string()];
+        // The first draw, inside the grace, is not judged.
+        assert_eq!(judge_screen(&mut meta, &plain, 1, t0 + Duration::from_millis(100)), None);
+        // Still past the grace: idle.
+        let at = t0 + SAMPLE_GRACE + STILL_FOR;
+        assert_eq!(judge_screen(&mut meta, &plain, 1, at), Some(Activity::Idle));
+        // The agent changes the screen on its own: working.
+        let at = at + Duration::from_millis(500);
+        assert_eq!(judge_screen(&mut meta, &plain, 2, at), Some(Activity::Working));
+        let at = at + Duration::from_millis(500);
+        assert_eq!(judge_screen(&mut meta, &plain, 3, at), Some(Activity::Working));
+        // It stops: undecided for a moment, then idle.
+        let at = at + MOVING_FOR;
+        assert_eq!(judge_screen(&mut meta, &plain, 3, at), None);
+        let at = at + STILL_FOR;
+        assert_eq!(judge_screen(&mut meta, &plain, 3, at), Some(Activity::Idle));
+        // Typing echo right after input is not work.
+        meta.last_input = Some(at);
+        let at = at + Duration::from_millis(200);
+        assert_eq!(judge_screen(&mut meta, &plain, 4, at), None);
+        // An approval prompt is waiting, even on a still screen.
+        let ask = vec!["Do you want to proceed?".to_string(), "❯ 1. Yes".to_string()];
+        let at = at + STILL_FOR;
+        assert_eq!(judge_screen(&mut meta, &ask, 5, at), Some(Activity::Blocked));
+        let busy = vec!["✻ Working… (esc to interrupt)".to_string()];
+        let at = at + STILL_FOR;
+        assert_eq!(judge_screen(&mut meta, &busy, 5, at), Some(Activity::Working));
     }
 
     fn alive(child: &mut std::process::Child) -> bool {
