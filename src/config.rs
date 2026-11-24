@@ -1,6 +1,6 @@
 //! User on/off flag. Missing file, missing field, or false means disabled.
 //!
-//! The file is `$XDG_CONFIG_HOME/herd/config.json`, or `~/.config/herd/config.json`
+//! The file is `$XDG_CONFIG_HOME/bird/config.json`, or `~/.config/bird/config.json`
 //! when `XDG_CONFIG_HOME` is unset. Keys:
 //!
 //! - `enabled` (default false)
@@ -9,8 +9,12 @@
 //!   each event defaulting to true once its master flag is on.
 //!
 //! Writing one key keeps the others.
+//!
+//! Bird was called Herd. While `bird/config.json` does not exist, the old
+//! `herd/config.json` next to it is read (never written), and the first write
+//! starts from its keys.
 
-use crate::error::{code, HerdError};
+use crate::error::{code, BirdError};
 use crate::runtime;
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
@@ -23,29 +27,45 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const FILE_NAME: &str = "config.json";
 
-pub fn disabled_error() -> HerdError {
-    HerdError::new(
+pub fn disabled_error() -> BirdError {
+    BirdError::new(
         code::DISABLED,
-        "Herd is disabled. Run herd enable before starting new work.",
+        "Bird is disabled. Run bird enable before starting new work.",
     )
 }
 
 pub fn is_enabled() -> bool {
-    config_dir()
-        .ok()
-        .map(|dir| flag_is_true(&dir.join(FILE_NAME)))
-        .unwrap_or(false)
+    config_file().map(|path| flag_is_true(&path)).unwrap_or(false)
 }
 
-pub fn set_enabled(enabled: bool) -> Result<(), HerdError> {
+/// The file to read: Bird's own, else the one from before the rename.
+fn config_file() -> Option<PathBuf> {
+    let dir = config_dir().ok()?;
+    let own = dir.join(FILE_NAME);
+    if fs::symlink_metadata(&own).is_ok() {
+        return Some(own);
+    }
+    let legacy = legacy_dir(&dir).join(FILE_NAME);
+    if fs::symlink_metadata(&legacy).is_ok() {
+        return Some(legacy);
+    }
+    Some(own)
+}
+
+/// `herd` next to `bird`: where the config lived before the rename.
+fn legacy_dir(dir: &Path) -> PathBuf {
+    dir.parent().map(|p| p.join("herd")).unwrap_or_else(|| dir.join("herd"))
+}
+
+pub fn set_enabled(enabled: bool) -> Result<(), BirdError> {
     let dir = config_dir()?;
     write_flag(&dir, enabled)
 }
 
 /// Set `sounds` or `notifications`, keeping every other key.
-pub fn set_flag(key: &str, on: bool) -> Result<(), HerdError> {
+pub fn set_flag(key: &str, on: bool) -> Result<(), BirdError> {
     if key != "sounds" && key != "notifications" {
-        return Err(HerdError::new(code::INVALID_REQUEST, "unknown config key"));
+        return Err(BirdError::new(code::INVALID_REQUEST, "unknown config key"));
     }
     let dir = config_dir()?;
     write_key(&dir, key, Value::Bool(on))
@@ -63,9 +83,8 @@ pub struct Alerts {
 }
 
 pub fn alerts() -> Alerts {
-    config_dir()
-        .ok()
-        .and_then(|dir| read_object(&dir.join(FILE_NAME)))
+    config_file()
+        .and_then(|path| read_object(&path))
         .map(|value| alerts_from(&value))
         .unwrap_or_default()
 }
@@ -88,26 +107,26 @@ fn alerts_from(value: &Value) -> Alerts {
     }
 }
 
-fn config_dir() -> Result<PathBuf, HerdError> {
+fn config_dir() -> Result<PathBuf, BirdError> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         if !xdg.is_empty() {
             let base = runtime::absolute(Path::new(&xdg)).map_err(|_| {
-                HerdError::new(code::UNAVAILABLE, "config directory is not usable")
+                BirdError::new(code::UNAVAILABLE, "config directory is not usable")
             })?;
-            return Ok(base.join("herd"));
+            return Ok(base.join("bird"));
         }
     }
     let home = std::env::var_os("HOME").filter(|value| !value.is_empty());
     let Some(home) = home else {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "config directory is not available",
         ));
     };
     let home = runtime::absolute(&PathBuf::from(home)).map_err(|_| {
-        HerdError::new(code::UNAVAILABLE, "config directory is not usable")
+        BirdError::new(code::UNAVAILABLE, "config directory is not usable")
     })?;
-    Ok(home.join(".config").join("herd"))
+    Ok(home.join(".config").join("bird"))
 }
 
 fn flag_is_true(path: &Path) -> bool {
@@ -127,15 +146,21 @@ fn read_object(path: &Path) -> Option<Value> {
     value.is_object().then_some(value)
 }
 
-fn write_flag(dir: &Path, enabled: bool) -> Result<(), HerdError> {
+fn write_flag(dir: &Path, enabled: bool) -> Result<(), BirdError> {
     write_key(dir, "enabled", Value::Bool(enabled))
 }
 
 /// Rewrite the config with `key` set, keeping the other keys of a valid
 /// existing object. `enabled` is always written first.
-fn write_key(dir: &Path, key: &str, value: Value) -> Result<(), HerdError> {
+fn write_key(dir: &Path, key: &str, value: Value) -> Result<(), BirdError> {
     ensure_config_dir(dir)?;
-    let mut object = read_object(&dir.join(FILE_NAME))
+    let own = dir.join(FILE_NAME);
+    let start = if fs::symlink_metadata(&own).is_ok() {
+        own
+    } else {
+        legacy_dir(dir).join(FILE_NAME)
+    };
+    let mut object = read_object(&start)
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
     object.insert(key.to_string(), value);
@@ -150,15 +175,15 @@ fn write_key(dir: &Path, key: &str, value: Value) -> Result<(), HerdError> {
         }
     }
     let mut body = serde_json::to_vec(&Value::Object(ordered))
-        .map_err(|_| HerdError::new(code::UNAVAILABLE, "could not write the config"))?;
+        .map_err(|_| BirdError::new(code::UNAVAILABLE, "could not write the config"))?;
     body.push(b'\n');
     if body.len() > 4096 {
-        return Err(HerdError::new(code::UNAVAILABLE, "config is too large"));
+        return Err(BirdError::new(code::UNAVAILABLE, "config is too large"));
     }
     write_body(dir, &body)
 }
 
-fn write_body(dir: &Path, body: &[u8]) -> Result<(), HerdError> {
+fn write_body(dir: &Path, body: &[u8]) -> Result<(), BirdError> {
     let dest = dir.join(FILE_NAME);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -172,22 +197,22 @@ fn write_body(dir: &Path, body: &[u8]) -> Result<(), HerdError> {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&tmp)
-            .map_err(|_| HerdError::new(code::UNAVAILABLE, "could not write the config"))?;
+            .map_err(|_| BirdError::new(code::UNAVAILABLE, "could not write the config"))?;
         file.write_all(body)
-            .map_err(|_| HerdError::new(code::UNAVAILABLE, "could not write the config"))?;
+            .map_err(|_| BirdError::new(code::UNAVAILABLE, "could not write the config"))?;
         if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
-            return Err(HerdError::new(
+            return Err(BirdError::new(
                 code::UNAVAILABLE,
                 "could not write the config",
             ));
         }
         file.sync_all()
-            .map_err(|_| HerdError::new(code::UNAVAILABLE, "could not write the config"))?;
+            .map_err(|_| BirdError::new(code::UNAVAILABLE, "could not write the config"))?;
         drop(file);
         fs::rename(&tmp, &dest)
-            .map_err(|_| HerdError::new(code::UNAVAILABLE, "could not write the config"))?;
+            .map_err(|_| BirdError::new(code::UNAVAILABLE, "could not write the config"))?;
         if !regular_mode(&dest, 0o600) {
-            return Err(HerdError::new(
+            return Err(BirdError::new(
                 code::UNAVAILABLE,
                 "could not write the config",
             ));
@@ -211,13 +236,13 @@ fn regular_mode(path: &Path, mode: u16) -> bool {
     (st.st_mode & libc::S_IFMT) == libc::S_IFREG && (st.st_mode & 0o777) == mode
 }
 
-fn ensure_config_dir(path: &Path) -> Result<(), HerdError> {
+fn ensure_config_dir(path: &Path) -> Result<(), BirdError> {
     match lstat_kind(path) {
-        Ok(NodeKind::Symlink) => Err(HerdError::new(
+        Ok(NodeKind::Symlink) => Err(BirdError::new(
             code::UNAVAILABLE,
             "config directory rejected: symlink",
         )),
-        Ok(NodeKind::Other) => Err(HerdError::new(
+        Ok(NodeKind::Other) => Err(BirdError::new(
             code::UNAVAILABLE,
             "config directory rejected: not a directory",
         )),
@@ -226,18 +251,18 @@ fn ensure_config_dir(path: &Path) -> Result<(), HerdError> {
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() && !parent.exists() {
                     fs::create_dir_all(parent).map_err(|_| {
-                        HerdError::new(code::UNAVAILABLE, "could not create the config directory")
+                        BirdError::new(code::UNAVAILABLE, "could not create the config directory")
                     })?;
                 }
             }
             let c = c_path(path).map_err(|_| {
-                HerdError::new(code::UNAVAILABLE, "could not create the config directory")
+                BirdError::new(code::UNAVAILABLE, "could not create the config directory")
             })?;
             let rc = unsafe { libc::mkdir(c.as_ptr(), 0o700) };
             if rc != 0 {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() != Some(libc::EEXIST) {
-                    return Err(HerdError::new(
+                    return Err(BirdError::new(
                         code::UNAVAILABLE,
                         "could not create the config directory",
                     ));
@@ -245,17 +270,17 @@ fn ensure_config_dir(path: &Path) -> Result<(), HerdError> {
             }
             match lstat_kind(path) {
                 Ok(NodeKind::Dir) => tighten_dir(path),
-                Ok(NodeKind::Symlink) => Err(HerdError::new(
+                Ok(NodeKind::Symlink) => Err(BirdError::new(
                     code::UNAVAILABLE,
                     "config directory rejected: symlink",
                 )),
-                _ => Err(HerdError::new(
+                _ => Err(BirdError::new(
                     code::UNAVAILABLE,
                     "config directory rejected: not a directory",
                 )),
             }
         }
-        Err(_) => Err(HerdError::new(
+        Err(_) => Err(BirdError::new(
             code::UNAVAILABLE,
             "config directory rejected: rejected",
         )),
@@ -289,9 +314,9 @@ fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
         .map_err(|_| io::Error::other("path contains an interior nul"))
 }
 
-fn tighten_dir(path: &Path) -> Result<(), HerdError> {
+fn tighten_dir(path: &Path) -> Result<(), BirdError> {
     let c = c_path(path).map_err(|_| {
-        HerdError::new(code::UNAVAILABLE, "config directory rejected: rejected")
+        BirdError::new(code::UNAVAILABLE, "config directory rejected: rejected")
     })?;
     let fd = unsafe {
         libc::open(
@@ -300,7 +325,7 @@ fn tighten_dir(path: &Path) -> Result<(), HerdError> {
         )
     };
     if fd < 0 {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "config directory rejected: rejected",
         ));
@@ -308,33 +333,33 @@ fn tighten_dir(path: &Path) -> Result<(), HerdError> {
     let _owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut st) } != 0 {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "config directory rejected: rejected",
         ));
     }
     if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "config directory rejected: not a directory",
         ));
     }
     let uid = unsafe { libc::geteuid() };
     if st.st_uid != uid {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "config directory rejected: owner",
         ));
     }
     if (st.st_mode & 0o777) != 0o700 && unsafe { libc::fchmod(fd, 0o700) } != 0 {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "config directory rejected: mode",
         ));
     }
     let mut st2: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut st2) } != 0 || (st2.st_mode & 0o777) != 0o700 {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "config directory rejected: mode",
         ));
@@ -349,7 +374,7 @@ mod tests {
 
     fn scratch() -> PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "herd-cfg-{}-{}",
+            "bird-cfg-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -386,7 +411,7 @@ mod tests {
     fn rewrite_is_private_and_atomic() {
         let parent = scratch();
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
-        let dir = parent.join("herd");
+        let dir = parent.join("bird");
         fs::create_dir(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         write_flag(&dir, false).unwrap();
@@ -410,7 +435,7 @@ mod tests {
     #[test]
     fn alert_flags_default_off_and_survive_enable_and_disable() {
         let parent = scratch();
-        let dir = parent.join("herd");
+        let dir = parent.join("bird");
         let file = dir.join(FILE_NAME);
         assert_eq!(alerts_from(&serde_json::json!({})), Alerts::default());
         assert_eq!(

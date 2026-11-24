@@ -3,11 +3,11 @@
 //! Each record keeps the pane's stable id, its launch argv and cwd, the
 //! agent's session id, and its status marks. A daemon start loads them and
 //! shows those panes as exited, so they can be resumed, restarted, or
-//! removed. Panes marked `relaunch` (by `herd daemon restart`) are started
+//! removed. Panes marked `relaunch` (by `bird daemon restart`) are started
 //! again by the next daemon.
 
 use crate::activity::{Activity, Source, Status};
-use crate::error::{code, HerdError};
+use crate::error::{code, BirdError};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -27,7 +27,7 @@ pub struct Record {
     pub last_pid: u32,
     pub start_sec: u64,
     /// Stable pane id. It survives stop, restart, resume, rename, and a
-    /// daemon restart, and ends with `herd remove`.
+    /// daemon restart, and ends with `bird remove`.
     pub id: String,
     /// The argv and cwd the pane was launched with (not a resume argv).
     pub argv: Vec<String>,
@@ -51,30 +51,40 @@ impl Record {
     }
 }
 
-pub fn data_dir() -> Result<PathBuf, HerdError> {
+pub fn data_dir() -> Result<PathBuf, BirdError> {
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
         if !xdg.is_empty() {
             let base = crate::runtime::absolute(Path::new(&xdg)).map_err(|_| {
-                HerdError::new(code::UNAVAILABLE, "data directory is not usable")
+                BirdError::new(code::UNAVAILABLE, "data directory is not usable")
             })?;
-            return Ok(base.join("herd"));
+            return Ok(base.join("bird"));
         }
     }
     let home = std::env::var_os("HOME").filter(|value| !value.is_empty());
     let Some(home) = home else {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "data directory is not available",
         ));
     };
     let home = crate::runtime::absolute(&PathBuf::from(home)).map_err(|_| {
-        HerdError::new(code::UNAVAILABLE, "data directory is not usable")
+        BirdError::new(code::UNAVAILABLE, "data directory is not usable")
     })?;
-    Ok(home.join(".local").join("share").join("herd"))
+    Ok(home.join(".local").join("share").join("bird"))
 }
 
 pub fn load(dir: &Path) -> BTreeMap<String, Record> {
-    let path = dir.join(FILE_NAME);
+    let mut path = dir.join(FILE_NAME);
+    // Bird was called Herd: until Bird writes its own state, read the old
+    // one next to it (it is never written).
+    if fs::symlink_metadata(&path).is_err() {
+        if let Some(parent) = dir.parent() {
+            let legacy = parent.join("herd").join(FILE_NAME);
+            if fs::symlink_metadata(&legacy).is_ok() {
+                path = legacy;
+            }
+        }
+    }
     let Ok(text) = fs::read_to_string(&path) else {
         return BTreeMap::new();
     };
@@ -153,7 +163,7 @@ pub fn load(dir: &Path) -> BTreeMap<String, Record> {
     out
 }
 
-pub fn store(dir: &Path, records: &BTreeMap<String, Record>) -> Result<(), HerdError> {
+pub fn store(dir: &Path, records: &BTreeMap<String, Record>) -> Result<(), BirdError> {
     ensure_data_dir(dir)?;
     let dest = dir.join(FILE_NAME);
     let nonce = SystemTime::now()
@@ -169,17 +179,17 @@ pub fn store(dir: &Path, records: &BTreeMap<String, Record>) -> Result<(), HerdE
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&tmp)
-            .map_err(|_| HerdError::new(code::UNAVAILABLE, "could not write state"))?;
+            .map_err(|_| BirdError::new(code::UNAVAILABLE, "could not write state"))?;
         file.write_all(&body)
-            .map_err(|_| HerdError::new(code::UNAVAILABLE, "could not write state"))?;
+            .map_err(|_| BirdError::new(code::UNAVAILABLE, "could not write state"))?;
         if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
-            return Err(HerdError::new(code::UNAVAILABLE, "could not write state"));
+            return Err(BirdError::new(code::UNAVAILABLE, "could not write state"));
         }
         file.sync_all()
-            .map_err(|_| HerdError::new(code::UNAVAILABLE, "could not write state"))?;
+            .map_err(|_| BirdError::new(code::UNAVAILABLE, "could not write state"))?;
         drop(file);
         fs::rename(&tmp, &dest)
-            .map_err(|_| HerdError::new(code::UNAVAILABLE, "could not write state"))?;
+            .map_err(|_| BirdError::new(code::UNAVAILABLE, "could not write state"))?;
         Ok(())
     })();
     if result.is_err() {
@@ -216,13 +226,13 @@ fn encode(records: &BTreeMap<String, Record>) -> Vec<u8> {
     body
 }
 
-fn ensure_data_dir(path: &Path) -> Result<(), HerdError> {
+fn ensure_data_dir(path: &Path) -> Result<(), BirdError> {
     match lstat_kind(path) {
-        Ok(NodeKind::Symlink) => Err(HerdError::new(
+        Ok(NodeKind::Symlink) => Err(BirdError::new(
             code::UNAVAILABLE,
             "data directory rejected: symlink",
         )),
-        Ok(NodeKind::Other) => Err(HerdError::new(
+        Ok(NodeKind::Other) => Err(BirdError::new(
             code::UNAVAILABLE,
             "data directory rejected: not a directory",
         )),
@@ -231,23 +241,23 @@ fn ensure_data_dir(path: &Path) -> Result<(), HerdError> {
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() && !parent.exists() {
                     fs::create_dir_all(parent).map_err(|_| {
-                        HerdError::new(code::UNAVAILABLE, "could not create the data directory")
+                        BirdError::new(code::UNAVAILABLE, "could not create the data directory")
                     })?;
                 }
             }
             let c = c_path(path).map_err(|_| {
-                HerdError::new(code::UNAVAILABLE, "could not create the data directory")
+                BirdError::new(code::UNAVAILABLE, "could not create the data directory")
             })?;
             let rc = unsafe { libc::mkdir(c.as_ptr(), 0o700) };
             if rc != 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
-                return Err(HerdError::new(
+                return Err(BirdError::new(
                     code::UNAVAILABLE,
                     "could not create the data directory",
                 ));
             }
             tighten_dir(path)
         }
-        Err(_) => Err(HerdError::new(
+        Err(_) => Err(BirdError::new(
             code::UNAVAILABLE,
             "data directory rejected: rejected",
         )),
@@ -285,9 +295,9 @@ fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
         .map_err(|_| io::Error::other("path contains an interior nul"))
 }
 
-fn tighten_dir(path: &Path) -> Result<(), HerdError> {
+fn tighten_dir(path: &Path) -> Result<(), BirdError> {
     let c = c_path(path).map_err(|_| {
-        HerdError::new(code::UNAVAILABLE, "data directory rejected: rejected")
+        BirdError::new(code::UNAVAILABLE, "data directory rejected: rejected")
     })?;
     let fd = unsafe {
         libc::open(
@@ -296,7 +306,7 @@ fn tighten_dir(path: &Path) -> Result<(), HerdError> {
         )
     };
     if fd < 0 {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "data directory rejected: rejected",
         ));
@@ -304,19 +314,19 @@ fn tighten_dir(path: &Path) -> Result<(), HerdError> {
     let _owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut st) } != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "data directory rejected: not a directory",
         ));
     }
     if st.st_uid != unsafe { libc::geteuid() } {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "data directory rejected: owner",
         ));
     }
     if (st.st_mode & 0o777) != 0o700 && unsafe { libc::fchmod(fd, 0o700) } != 0 {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "data directory rejected: mode",
         ));
@@ -333,7 +343,7 @@ mod tests {
     #[test]
     fn round_trip_keeps_marks_and_drops_prompt_text() {
         let dir = std::env::temp_dir().join(format!(
-            "herd-state-{}-{}",
+            "bird-state-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)

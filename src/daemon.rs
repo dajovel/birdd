@@ -1,10 +1,10 @@
-//! `herdd`: one process per user, owner of the PTYs, no network and no UI.
+//! `birdd`: one process per user, owner of the PTYs, no network and no UI.
 
 use crate::activity::{self, Activity, Source, Status};
 use crate::alert;
 use crate::attach::{self, FrameReader};
 use crate::ancestry;
-use crate::error::{code, HerdError};
+use crate::error::{code, BirdError};
 use crate::hooks::{self, Report};
 use crate::keys::{key_bytes, prompt_body};
 use crate::logbuf::Logger;
@@ -49,7 +49,7 @@ const SNAPSHOT_HISTORY: usize = 1_000;
 /// Output queued for one attach. A client that falls this far behind is
 /// dropped; it can attach again and gets a fresh snapshot.
 const ATTACH_QUEUE_CAP: usize = 8 * 1024 * 1024;
-/// How often a live attach rechecks that Herd is still enabled. Both the
+/// How often a live attach rechecks that Bird is still enabled. Both the
 /// output and the input side check, so a disable ends the attach within
 /// about this long even while a write to the client is blocked.
 const ATTACH_ENABLED_CHECK: Duration = Duration::from_millis(250);
@@ -203,7 +203,7 @@ struct Server {
     relaunch: AtomicBool,
 }
 
-pub fn run() -> Result<(), HerdError> {
+pub fn run() -> Result<(), BirdError> {
     if !crate::config::is_enabled() {
         return Err(crate::config::disabled_error());
     }
@@ -211,7 +211,7 @@ pub fn run() -> Result<(), HerdError> {
     runtime::ensure_runtime_dir(&runtime_dir)?;
     let socket = runtime::socket_path(&runtime_dir);
     if socket.as_os_str().len() >= 100 {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "socket path is too long",
         ));
@@ -220,7 +220,7 @@ pub fn run() -> Result<(), HerdError> {
         Ok(Some(file)) => file,
         Ok(None) => std::process::exit(0),
         Err(_) => {
-            return Err(HerdError::new(
+            return Err(BirdError::new(
                 code::UNAVAILABLE,
                 "could not lock the runtime directory",
             ))
@@ -300,25 +300,25 @@ fn daemonize() {
     }
 }
 
-fn bind_socket(path: &Path) -> Result<UnixListener, HerdError> {
+fn bind_socket(path: &Path) -> Result<UnixListener, BirdError> {
     let _ = fs::remove_file(path);
     let listener = UnixListener::bind(path).map_err(|_| {
-        HerdError::new(code::UNAVAILABLE, "could not bind the socket")
+        BirdError::new(code::UNAVAILABLE, "could not bind the socket")
     })?;
     // `fchmod` on a socket descriptor is rejected here, so chmod the path.
     // `lstat` before and after keeps a symlink from being the chmod target.
     let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-        HerdError::new(code::UNAVAILABLE, "could not set the socket mode")
+        BirdError::new(code::UNAVAILABLE, "could not set the socket mode")
     })?;
     if !socket_mode_is(&c_path, None) {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "could not set the socket mode",
         ));
     }
     let rc = unsafe { libc::chmod(c_path.as_ptr(), 0o600) };
     if rc != 0 || !socket_mode_is(&c_path, Some(0o600)) {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "could not set the socket mode",
         ));
@@ -532,7 +532,7 @@ fn dispatch(server: &Arc<Server>, line: &str, peer: Option<i32>) -> (Value, bool
     }
     let method = parsed.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
-    // New work is refused while Herd is disabled, even for a client that
+    // New work is refused while Bird is disabled, even for a client that
     // talks to the socket directly. Inspect and wind-down methods still work.
     if is_new_work(method) && !crate::config::is_enabled() {
         let err = crate::config::disabled_error();
@@ -571,8 +571,8 @@ fn dispatch(server: &Arc<Server>, line: &str, peer: Option<i32>) -> (Value, bool
                 true,
             );
         }
-        "" => Err(HerdError::new(code::INVALID_REQUEST, "missing method")),
-        _ => Err(HerdError::new(code::INVALID_REQUEST, "unknown method")),
+        "" => Err(BirdError::new(code::INVALID_REQUEST, "missing method")),
+        _ => Err(BirdError::new(code::INVALID_REQUEST, "unknown method")),
     };
     (respond(id, result), false)
 }
@@ -591,7 +591,7 @@ fn is_new_work(method: &str) -> bool {
     )
 }
 
-fn respond(id: Value, result: Result<Value, HerdError>) -> Value {
+fn respond(id: Value, result: Result<Value, BirdError>) -> Value {
     match result {
         Ok(value) => ok_response(id, value),
         Err(err) => error_response(id, err.code, &err.message),
@@ -619,14 +619,14 @@ fn hello_result(server: &Arc<Server>) -> Value {
     })
 }
 
-fn spawn_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+fn spawn_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let name = required_str(params, "name")?;
     if !name::validate(name) {
-        return Err(HerdError::new(code::INVALID_NAME, "invalid pane name"));
+        return Err(BirdError::new(code::INVALID_NAME, "invalid pane name"));
     }
     let argv = required_strings(params, "argv")?;
     if argv.is_empty() {
-        return Err(HerdError::new(code::INVALID_REQUEST, "missing argv"));
+        return Err(BirdError::new(code::INVALID_REQUEST, "missing argv"));
     }
     let cwd = params
         .get("cwd")
@@ -634,7 +634,7 @@ fn spawn_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> 
         .unwrap_or("/")
         .to_string();
     if name_taken(server, name) {
-        return Err(HerdError::new(code::NAME_TAKEN, "pane name is taken"));
+        return Err(BirdError::new(code::NAME_TAKEN, "pane name is taken"));
     }
     // Optional: start the agent on this earlier session (`claude --resume`).
     let resume = params.get("resume_session").and_then(|v| v.as_str());
@@ -650,7 +650,7 @@ fn launch(
     argv: &[String],
     cwd: &str,
     resume_session: Option<&str>,
-) -> Result<(Arc<Pane>, bool), HerdError> {
+) -> Result<(Arc<Pane>, bool), BirdError> {
     let resumed_argv = resume_session.and_then(|sid| relaunch::resume_argv(argv, sid));
     let resumed = resumed_argv.is_some();
     let run_argv = resumed_argv.unwrap_or_else(|| argv.to_vec());
@@ -695,16 +695,16 @@ fn install_pane(
     run_argv: &[String],
     pty: Pty,
     session: Option<&str>,
-) -> Result<Arc<Pane>, HerdError> {
+) -> Result<Arc<Pane>, BirdError> {
     let writer = pty.master.try_clone().map_err(|_| {
         let _ = pty::kill_ladder(pty.pid);
-        HerdError::new(code::SPAWN_FAILED, "spawn failed")
+        BirdError::new(code::SPAWN_FAILED, "spawn failed")
     })?;
     let start_sec = ancestry::proc_info(pty.pid)
         .map(|info| info.start_sec)
         .unwrap_or(0);
     // The name keeps its id across stop, restart, resume, and daemon
-    // restarts, until `herd remove`.
+    // restarts, until `bird remove`.
     let (mut status, id) = {
         let memory = lock_memory(&server.memory);
         let rec = memory.get(name);
@@ -737,7 +737,7 @@ fn install_pane(
         if map.get(name).is_some_and(|existing| !is_exited(existing)) {
             drop(map);
             let _ = pty::kill_ladder(pty.pid);
-            return Err(HerdError::new(code::NAME_TAKEN, "pane name is taken"));
+            return Err(BirdError::new(code::NAME_TAKEN, "pane name is taken"));
         }
         map.insert(name.to_string(), Arc::clone(&pane));
     }
@@ -754,7 +754,7 @@ fn install_pane(
         .spawn(move || reader_loop(reader_server, reader_pane, reader_fd))
         .map_err(|_| {
             let _ = pty::kill_ladder(pane.pid);
-            HerdError::new(code::SPAWN_FAILED, "spawn failed")
+            BirdError::new(code::SPAWN_FAILED, "spawn failed")
         })?;
     Ok(pane)
 }
@@ -864,21 +864,21 @@ fn attach_request(line: &str) -> Option<(Value, Value)> {
     Some((id, params))
 }
 
-fn attach_size(params: &Value) -> Result<Option<(u16, u16)>, HerdError> {
-    let get = |key: &str| -> Result<Option<u16>, HerdError> {
+fn attach_size(params: &Value) -> Result<Option<(u16, u16)>, BirdError> {
+    let get = |key: &str| -> Result<Option<u16>, BirdError> {
         match params.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(v) => v
                 .as_u64()
                 .filter(|n| (1..=vt::MAX_DIM as u64).contains(n))
                 .map(|n| Some(n as u16))
-                .ok_or_else(|| HerdError::new(code::INVALID_REQUEST, "invalid size")),
+                .ok_or_else(|| BirdError::new(code::INVALID_REQUEST, "invalid size")),
         }
     };
     match (get("cols")?, get("rows")?) {
         (Some(cols), Some(rows)) => Ok(Some((cols, rows))),
         (None, None) => Ok(None),
-        _ => Err(HerdError::new(code::INVALID_REQUEST, "give both cols and rows")),
+        _ => Err(BirdError::new(code::INVALID_REQUEST, "give both cols and rows")),
     }
 }
 
@@ -901,14 +901,14 @@ fn resize_locked(pane: &Pane, vt: &mut Vt, cols: u16, rows: u16) {
 }
 
 /// Run one attach on `conn` until the client detaches, the pane exits, the
-/// client falls too far behind, or Herd is disabled.
+/// client falls too far behind, or Bird is disabled.
 ///
 /// Writer rule: one writable attach per pane. A second `write` attach is
 /// refused with `attach_busy`; `observe` attaches are unlimited, see the same
 /// stream, and have their input ignored. Resize is applied from the writer,
 /// or from an observer while no writer is attached.
 fn attach_session(server: &Arc<Server>, mut conn: Conn, id: Value, params: &Value) {
-    let fail = |conn: &mut Conn, err: HerdError| {
+    let fail = |conn: &mut Conn, err: BirdError| {
         let _ = conn.write_json(&error_response(id.clone(), err.code, &err.message));
     };
     if !crate::config::is_enabled() {
@@ -919,12 +919,12 @@ fn attach_session(server: &Arc<Server>, mut conn: Conn, id: Value, params: &Valu
         Err(err) => return fail(&mut conn, err),
     };
     if is_exited(&pane) {
-        return fail(&mut conn, HerdError::new(code::UNAVAILABLE, "pane has exited"));
+        return fail(&mut conn, BirdError::new(code::UNAVAILABLE, "pane has exited"));
     }
     let writable = match params.get("mode").and_then(|v| v.as_str()).unwrap_or("write") {
         "write" => true,
         "observe" => false,
-        _ => return fail(&mut conn, HerdError::new(code::INVALID_REQUEST, "mode must be write or observe")),
+        _ => return fail(&mut conn, BirdError::new(code::INVALID_REQUEST, "mode must be write or observe")),
     };
     let size = match attach_size(params) {
         Ok(size) => size,
@@ -941,7 +941,7 @@ fn attach_session(server: &Arc<Server>, mut conn: Conn, id: Value, params: &Valu
             drop(vt);
             return fail(
                 &mut conn,
-                HerdError::new(code::ATTACH_BUSY, "pane already has a writable attach"),
+                BirdError::new(code::ATTACH_BUSY, "pane already has a writable attach"),
             );
         }
         if let Some((cols, rows)) = size {
@@ -1136,7 +1136,7 @@ fn add_relaunch_fields(body: &mut Value, argv: &[String], session_id: &str) {
     body["restartable"] = json!(!argv.is_empty());
 }
 
-fn get_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+fn get_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let pane = match lookup(server, params) {
         Ok(pane) => pane,
         Err(err) if err.code == code::NOT_FOUND => return remembered_get(server, params),
@@ -1179,14 +1179,14 @@ fn get_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
     }))
 }
 
-fn read_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+fn read_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let pane = lookup(server, params)?;
     let history = params.get("history").and_then(|v| v.as_bool()).unwrap_or(false);
     let screen = params.get("screen").and_then(|v| v.as_bool()).unwrap_or(false);
     let lines_n = match params.get("lines") {
         None | Some(Value::Null) => None,
         Some(value) => Some(value.as_u64().ok_or_else(|| {
-            HerdError::new(code::INVALID_REQUEST, "lines must be a number")
+            BirdError::new(code::INVALID_REQUEST, "lines must be a number")
         })? as usize),
     };
     let vt = lock_vt(&pane.vt);
@@ -1233,7 +1233,7 @@ fn fit_lines(lines: Vec<String>, budget: usize) -> (Vec<String>, bool) {
     (lines.into_iter().skip(skip).collect(), true)
 }
 
-fn send_text(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+fn send_text(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let pane = lookup(server, params)?;
     let text = required_str(params, "text")?;
     let bytes = write_pane(&pane, text.as_bytes())?;
@@ -1247,7 +1247,7 @@ fn send_text(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
     Ok(json!({"bytes": bytes}))
 }
 
-fn prompt(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+fn prompt(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let pane = lookup(server, params)?;
     let text = required_str(params, "text")?;
     let paste = lock_vt(&pane.vt).bracketed_paste();
@@ -1271,13 +1271,13 @@ fn prompt(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
     Ok(json!({"bytes": bytes}))
 }
 
-fn send_keys(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+fn send_keys(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let pane = lookup(server, params)?;
     let keys = required_strings(params, "keys")?;
     let mut bytes = 0usize;
     for key in &keys {
         let seq = key_bytes(key)
-            .ok_or_else(|| HerdError::new(code::INVALID_REQUEST, "unknown key"))?;
+            .ok_or_else(|| BirdError::new(code::INVALID_REQUEST, "unknown key"))?;
         bytes += write_pane(&pane, seq)?;
     }
     server.log.event(
@@ -1291,7 +1291,7 @@ fn send_keys(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
     Ok(json!({"bytes": bytes}))
 }
 
-fn wait_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+fn wait_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let pane = lookup(server, params)?;
     wait_on(&pane, params, Some("exited"), None)
 }
@@ -1303,7 +1303,7 @@ fn wait_on(
     params: &Value,
     default_until: Option<&str>,
     after: Option<Instant>,
-) -> Result<Value, HerdError> {
+) -> Result<Value, BirdError> {
     let until = params
         .get("until")
         .and_then(|v| v.as_str())
@@ -1313,7 +1313,7 @@ fn wait_on(
         until,
         "exited" | "quiet" | "running" | "working" | "idle" | "blocked" | "done"
     ) {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::INVALID_REQUEST,
             "state is not available",
         ));
@@ -1322,10 +1322,10 @@ fn wait_on(
         None | Some(Value::Null) => 30_000u64,
         Some(value) => value
             .as_u64()
-            .ok_or_else(|| HerdError::new(code::INVALID_REQUEST, "timeout must be a number"))?,
+            .ok_or_else(|| BirdError::new(code::INVALID_REQUEST, "timeout must be a number"))?,
     };
     if timeout_ms > MAX_WAIT_MS {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::INVALID_REQUEST,
             "timeout is too large",
         ));
@@ -1355,7 +1355,7 @@ fn wait_on(
             return Ok(state_value(pane));
         }
         if start.elapsed() >= budget {
-            return Err(HerdError::new(code::TIMEOUT, "timed out"));
+            return Err(BirdError::new(code::TIMEOUT, "timed out"));
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -1366,7 +1366,7 @@ fn state_value(pane: &Pane) -> Value {
     status_fields(&pane.name(), &meta)
 }
 
-fn stop_method(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+fn stop_method(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let pane = lookup(server, params)?;
     let code = stop_pane(server, &pane)?;
     Ok(json!({
@@ -1377,7 +1377,7 @@ fn stop_method(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError>
     }))
 }
 
-fn stop_pane(server: &Arc<Server>, pane: &Pane) -> Result<Option<i32>, HerdError> {
+fn stop_pane(server: &Arc<Server>, pane: &Pane) -> Result<Option<i32>, BirdError> {
     let signalled = !is_exited(pane);
     let result = stop_process(pane);
     if signalled {
@@ -1393,7 +1393,7 @@ fn stop_pane(server: &Arc<Server>, pane: &Pane) -> Result<Option<i32>, HerdError
 /// Stop the pane's process group. A pane that has already exited (and was
 /// reaped) is never signalled, and neither is a pid whose start time no
 /// longer matches the process this pane started.
-fn stop_process(pane: &Pane) -> Result<Option<i32>, HerdError> {
+fn stop_process(pane: &Pane) -> Result<Option<i32>, BirdError> {
     if is_exited(pane) || lock_proc(&pane.proc).reaped {
         return Ok(mark_exited(pane));
     }
@@ -1402,12 +1402,12 @@ fn stop_process(pane: &Pane) -> Result<Option<i32>, HerdError> {
         return Ok(mark_exited(pane));
     }
     if !process_matches(pane) {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "pane process identity changed; not signalled",
         ));
     }
-    Err(HerdError::new(code::UNAVAILABLE, "pane did not exit"))
+    Err(BirdError::new(code::UNAVAILABLE, "pane did not exit"))
 }
 
 /// Send `sig` to the pane's group only while the process is unreaped and
@@ -1458,34 +1458,34 @@ fn mark_exited(pane: &Pane) -> Option<i32> {
     meta.exit_code
 }
 
-fn write_pane(pane: &Pane, bytes: &[u8]) -> Result<usize, HerdError> {
+fn write_pane(pane: &Pane, bytes: &[u8]) -> Result<usize, BirdError> {
     {
         let writer = lock_fd(&pane.writer);
         pty::write_master(writer.as_raw_fd(), bytes).map_err(|_| {
-            HerdError::new(code::UNAVAILABLE, "pane is not accepting input")
+            BirdError::new(code::UNAVAILABLE, "pane is not accepting input")
         })?;
     }
     lock_meta(&pane.meta).last_input = Some(Instant::now());
     Ok(bytes.len())
 }
 
-fn lookup(server: &Arc<Server>, params: &Value) -> Result<Arc<Pane>, HerdError> {
+fn lookup(server: &Arc<Server>, params: &Value) -> Result<Arc<Pane>, BirdError> {
     let name = resolve(server, params)?;
     let map = lock_map(&server.panes);
     map.get(&name)
         .cloned()
-        .ok_or_else(|| HerdError::new(code::NOT_FOUND, "no such pane"))
+        .ok_or_else(|| BirdError::new(code::NOT_FOUND, "no such pane"))
 }
 
 /// The pane name for `params.id` or `params.name`. `name` may also hold a
 /// pane id: a name wins over an id when both match.
-fn resolve(server: &Arc<Server>, params: &Value) -> Result<String, HerdError> {
+fn resolve(server: &Arc<Server>, params: &Value) -> Result<String, BirdError> {
     let key = match params.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
         Some(id) => id,
         None => required_str(params, "name")?,
     };
     if !name::validate(key) {
-        return Err(HerdError::new(code::INVALID_NAME, "invalid pane name"));
+        return Err(BirdError::new(code::INVALID_NAME, "invalid pane name"));
     }
     let map = lock_map(&server.panes);
     let memory = lock_memory(&server.memory);
@@ -1498,7 +1498,7 @@ fn resolve(server: &Arc<Server>, params: &Value) -> Result<String, HerdError> {
     if let Some(rec) = memory.values().find(|rec| rec.id == key && !map.contains_key(&rec.name)) {
         return Ok(rec.name.clone());
     }
-    Err(HerdError::new(code::NOT_FOUND, "no such pane"))
+    Err(BirdError::new(code::NOT_FOUND, "no such pane"))
 }
 
 /// A new stable pane id: 12 hex characters (also a valid pane name).
@@ -1525,27 +1525,27 @@ fn exit_status(status: i32) -> i32 {
     }
 }
 
-fn required_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, HerdError> {
+fn required_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, BirdError> {
     params
         .get(key)
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| HerdError::new(code::INVALID_REQUEST, "invalid request"))
+        .ok_or_else(|| BirdError::new(code::INVALID_REQUEST, "invalid request"))
 }
 
-fn required_strings(params: &Value, key: &str) -> Result<Vec<String>, HerdError> {
+fn required_strings(params: &Value, key: &str) -> Result<Vec<String>, BirdError> {
     let Some(value) = params.get(key) else {
-        return Err(HerdError::new(code::INVALID_REQUEST, "invalid request"));
+        return Err(BirdError::new(code::INVALID_REQUEST, "invalid request"));
     };
     let Some(items) = value.as_array() else {
-        return Err(HerdError::new(code::INVALID_REQUEST, "invalid request"));
+        return Err(BirdError::new(code::INVALID_REQUEST, "invalid request"));
     };
     items
         .iter()
         .map(|item| {
             item.as_str()
                 .map(str::to_string)
-                .ok_or_else(|| HerdError::new(code::INVALID_REQUEST, "invalid request"))
+                .ok_or_else(|| BirdError::new(code::INVALID_REQUEST, "invalid request"))
         })
         .collect()
 }
@@ -1622,12 +1622,12 @@ fn remembered_summary(rec: &Record) -> Value {
     body
 }
 
-fn remembered_get(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+fn remembered_get(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let name = resolve(server, params)?;
     let memory = lock_memory(&server.memory);
     let rec = memory
         .get(&name)
-        .ok_or_else(|| HerdError::new(code::NOT_FOUND, "no such pane"))?;
+        .ok_or_else(|| BirdError::new(code::NOT_FOUND, "no such pane"))?;
     Ok(remembered_summary(rec))
 }
 
@@ -1736,7 +1736,7 @@ fn judge_screen(meta: &mut Meta, lines: &[String], hash: u64, now: Instant) -> O
 
 /// `pane.remove`: drop an exited pane (or a remembered name) from the list.
 /// A live pane is refused unless `stop` is true, which stops it first.
-fn remove_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+fn remove_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let name = resolve(server, params)?;
     let name = name.as_str();
     let stop = params.get("stop").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1745,7 +1745,7 @@ fn remove_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError>
     if let Some(pane) = &live {
         if !is_exited(pane) {
             if !stop {
-                return Err(HerdError::new(
+                return Err(BirdError::new(
                     code::PANE_RUNNING,
                     "pane is still running; stop it first",
                 ));
@@ -1772,7 +1772,7 @@ fn remove_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError>
         (found, memory.clone())
     };
     if !found {
-        return Err(HerdError::new(code::NOT_FOUND, "no such pane"));
+        return Err(BirdError::new(code::NOT_FOUND, "no such pane"));
     }
     if let Some(dir) = &server.data_dir {
         let _ = persist::store(dir, &snapshot);
@@ -1785,7 +1785,7 @@ fn remove_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError>
 /// the named pane again with its launch argv and cwd, keeping its name and
 /// id. Resume uses the agent's stored session id and falls back to a clean
 /// restart when there is none. A live pane is refused unless `stop` is true.
-fn restart_method(server: &Arc<Server>, params: &Value, resume: bool) -> Result<Value, HerdError> {
+fn restart_method(server: &Arc<Server>, params: &Value, resume: bool) -> Result<Value, BirdError> {
     let name = resolve(server, params)?;
     let stop = params.get("stop").and_then(|v| v.as_bool()).unwrap_or(false);
     let (pane, resumed) = relaunch_pane(server, &name, resume, stop)?;
@@ -1801,7 +1801,7 @@ fn relaunch_pane(
     name: &str,
     resume: bool,
     stop: bool,
-) -> Result<(Arc<Pane>, bool), HerdError> {
+) -> Result<(Arc<Pane>, bool), BirdError> {
     let live = lock_map(&server.panes).get(name).cloned();
     let (argv, cwd, session) = match &live {
         Some(pane) => {
@@ -1812,7 +1812,7 @@ fn relaunch_pane(
             let memory = lock_memory(&server.memory);
             let rec = memory
                 .get(name)
-                .ok_or_else(|| HerdError::new(code::NOT_FOUND, "no such pane"))?;
+                .ok_or_else(|| BirdError::new(code::NOT_FOUND, "no such pane"))?;
             let cwd = if rec.launch_cwd.is_empty() {
                 rec.status.cwd.clone()
             } else {
@@ -1822,16 +1822,16 @@ fn relaunch_pane(
         }
     };
     if argv.is_empty() {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::INVALID_REQUEST,
-            "no launch command is stored for this pane; start it with herd run",
+            "no launch command is stored for this pane; start it with bird run",
         ));
     }
     let cwd = if cwd.is_empty() { "/".to_string() } else { cwd };
     if let Some(pane) = &live {
         if !is_exited(pane) {
             if !stop {
-                return Err(HerdError::new(
+                return Err(BirdError::new(
                     code::PANE_RUNNING,
                     "pane is still running; stop it first",
                 ));
@@ -1843,7 +1843,7 @@ fn relaunch_pane(
     launch(server, name, &argv, &cwd, session)
 }
 
-/// Start the panes `herd daemon restart` marked, resuming where possible.
+/// Start the panes `bird daemon restart` marked, resuming where possible.
 fn relaunch_marked(server: &Arc<Server>) {
     let (marked, snapshot) = {
         let mut memory = lock_memory(&server.memory);
@@ -1911,23 +1911,23 @@ fn remember_pane(server: &Arc<Server>, pane: &Pane) {
     }
 }
 
-fn rename_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+fn rename_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let old = required_str(params, "name")?;
     let new = required_str(params, "new_name")?;
     if !name::validate(old) || !name::validate(new) {
-        return Err(HerdError::new(code::INVALID_NAME, "invalid pane name"));
+        return Err(BirdError::new(code::INVALID_NAME, "invalid pane name"));
     }
     if old == new {
-        return Err(HerdError::new(code::NAME_TAKEN, "pane name is taken"));
+        return Err(BirdError::new(code::NAME_TAKEN, "pane name is taken"));
     }
     let (live, snapshot) = {
         let mut map = lock_map(&server.panes);
         let mut memory = lock_memory(&server.memory);
         if map.contains_key(new) || memory.contains_key(new) {
-            return Err(HerdError::new(code::NAME_TAKEN, "pane name is taken"));
+            return Err(BirdError::new(code::NAME_TAKEN, "pane name is taken"));
         }
         if !map.contains_key(old) && !memory.contains_key(old) {
-            return Err(HerdError::new(code::NOT_FOUND, "no such pane"));
+            return Err(BirdError::new(code::NOT_FOUND, "no such pane"));
         }
         let live = map.remove(old);
         if let Some(pane) = &live {
@@ -1959,7 +1959,7 @@ fn rename_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError>
             let memory = lock_memory(&server.memory);
             let rec = memory
                 .get(new)
-                .ok_or_else(|| HerdError::new(code::NOT_FOUND, "no such pane"))?;
+                .ok_or_else(|| BirdError::new(code::NOT_FOUND, "no such pane"))?;
             let mut body = remembered_summary(rec);
             body["old_name"] = json!(old);
             Ok(body)
@@ -1967,10 +1967,10 @@ fn rename_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError>
     }
 }
 
-fn seen_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+fn seen_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let name = required_str(params, "name")?;
     if !name::validate(name) {
-        return Err(HerdError::new(code::INVALID_NAME, "invalid pane name"));
+        return Err(BirdError::new(code::INVALID_NAME, "invalid pane name"));
     }
     let id = params.get("completion_id").and_then(|v| v.as_u64());
     // Bind first: the map guard must not live through the block, since
@@ -1993,7 +1993,7 @@ fn seen_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
     }
     let mut memory = lock_memory(&server.memory);
     let Some(rec) = memory.get_mut(name) else {
-        return Err(HerdError::new(code::NOT_FOUND, "no such pane"));
+        return Err(BirdError::new(code::NOT_FOUND, "no such pane"));
     };
     let id = id.unwrap_or(rec.status.completion_id);
     activity::acknowledge(&mut rec.status, id);
@@ -2041,7 +2041,7 @@ fn seen_all(server: &Arc<Server>) -> Value {
     json!({"seen": names.len()})
 }
 
-fn hook_report(server: &Arc<Server>, params: &Value, peer: Option<i32>) -> Result<Value, HerdError> {
+fn hook_report(server: &Arc<Server>, params: &Value, peer: Option<i32>) -> Result<Value, BirdError> {
     let Some(report) = report_from_params(params) else {
         return Ok(json!({"applied": false}));
     };
@@ -2056,7 +2056,7 @@ fn apply_report(
     report: &Report,
     effect: activity::Effect,
     ancestors: Vec<i32>,
-) -> Result<Value, HerdError> {
+) -> Result<Value, BirdError> {
     if let Some(pane) = find_live(server, &ancestors, &report.session_id) {
         apply_live(server, &pane, report, effect);
         return Ok(json!({"applied": true, "name": pane.name()}));
@@ -2252,7 +2252,7 @@ struct Conn {
 }
 
 impl Conn {
-    fn read_line(&mut self, max: usize) -> Result<Option<Vec<u8>>, HerdError> {
+    fn read_line(&mut self, max: usize) -> Result<Option<Vec<u8>>, BirdError> {
         loop {
             if let Some(index) = self.buf.iter().position(|b| *b == b'\n') {
                 let mut line: Vec<u8> = self.buf.drain(..=index).collect();
@@ -2265,7 +2265,7 @@ impl Conn {
                 return Ok(Some(line));
             }
             if self.buf.len() > max {
-                return Err(HerdError::new(
+                return Err(BirdError::new(
                     code::TOO_LARGE,
                     "request exceeds 65536 bytes",
                 ));
@@ -2276,7 +2276,7 @@ impl Conn {
                     if self.buf.is_empty() {
                         return Ok(None);
                     }
-                    return Err(HerdError::new(
+                    return Err(BirdError::new(
                         code::INVALID_REQUEST,
                         "truncated request",
                     ));
@@ -2287,10 +2287,10 @@ impl Conn {
                     if err.kind() == std::io::ErrorKind::WouldBlock
                         || err.kind() == std::io::ErrorKind::TimedOut =>
                 {
-                    return Err(HerdError::new(code::TIMEOUT, "connection idle"))
+                    return Err(BirdError::new(code::TIMEOUT, "connection idle"))
                 }
                 Err(_) => {
-                    return Err(HerdError::new(code::INVALID_REQUEST, "read failed"))
+                    return Err(BirdError::new(code::INVALID_REQUEST, "read failed"))
                 }
             }
         }

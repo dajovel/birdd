@@ -2,12 +2,12 @@ use std::fmt;
 
 /// CLI and socket error. `code` is one of the stable protocol codes.
 #[derive(Debug)]
-pub struct HerdError {
+pub struct BirdError {
     pub code: &'static str,
     pub message: String,
 }
 
-impl HerdError {
+impl BirdError {
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -16,13 +16,13 @@ impl HerdError {
     }
 }
 
-impl fmt::Display for HerdError {
+impl fmt::Display for BirdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.message)
     }
 }
 
-impl std::error::Error for HerdError {}
+impl std::error::Error for BirdError {}
 
 pub mod code {
     pub const INVALID_NAME: &str = "invalid_name";

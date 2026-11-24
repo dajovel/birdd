@@ -31,7 +31,7 @@ fn main() {
         libc::sigemptyset(&mut action.sa_mask);
         libc::sigaction(libc::SIGWINCH, &action, std::ptr::null_mut());
     }
-    out("\x1b[1;31mHERD_RED\x1b[0m \x1b[32mHERD_READY\x1b[0m\r\n");
+    out("\x1b[1;31mBIRD_RED\x1b[0m \x1b[32mBIRD_READY\x1b[0m\r\n");
     let mut line = Vec::new();
     let mut buf = [0u8; 1024];
     loop {

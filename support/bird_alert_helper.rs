@@ -1,11 +1,11 @@
 //! Stand-in for `afplay` and `osascript` in tests. Appends its arguments
-//! (without argv[0]) as one JSON line to `$HERD_ALERT_LOG`, then exits.
+//! (without argv[0]) as one JSON line to `$BIRD_ALERT_LOG`, then exits.
 
 use std::fs::OpenOptions;
 use std::io::Write;
 
 fn main() {
-    let Some(path) = std::env::var_os("HERD_ALERT_LOG") else {
+    let Some(path) = std::env::var_os("BIRD_ALERT_LOG") else {
         return;
     };
     let args: Vec<String> = std::env::args().skip(1).collect();

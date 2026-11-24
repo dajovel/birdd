@@ -1,4 +1,4 @@
-//! `herd attach`: snapshot, live stream, input, resize, detach, writer rule.
+//! `bird attach`: snapshot, live stream, input, resize, detach, writer rule.
 //!
 //! Every command uses an isolated runtime, config, and data directory. No
 //! test sends Escape to a pane.
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 static GUARD_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct Guard {
-    herd: PathBuf,
+    bird: PathBuf,
     dir: PathBuf,
     config_home: PathBuf,
     data_home: PathBuf,
@@ -34,7 +34,7 @@ impl Guard {
     fn bare() -> Self {
         let n = GUARD_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let base = std::env::temp_dir().join(format!("herd-at-{nanos}-{n}"));
+        let base = std::env::temp_dir().join(format!("bird-at-{nanos}-{n}"));
         let dir = base.join("rt");
         let config_home = base.join("cfg");
         let data_home = base.join("data");
@@ -42,7 +42,7 @@ impl Guard {
         fs::create_dir_all(&config_home).unwrap();
         fs::create_dir_all(&data_home).unwrap();
         Self {
-            herd: PathBuf::from(env!("CARGO_BIN_EXE_herd")),
+            bird: PathBuf::from(env!("CARGO_BIN_EXE_bird")),
             dir,
             config_home,
             data_home,
@@ -50,20 +50,20 @@ impl Guard {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(&self.herd);
-        cmd.env("HERD_RUNTIME_DIR", &self.dir);
+        let mut cmd = Command::new(&self.bird);
+        cmd.env("BIRD_RUNTIME_DIR", &self.dir);
         cmd.env("XDG_CONFIG_HOME", &self.config_home);
         cmd.env("XDG_DATA_HOME", &self.data_home);
         cmd
     }
 
     fn socket(&self) -> PathBuf {
-        self.dir.join("herd.sock")
+        self.dir.join("bird.sock")
     }
 
     fn start_pane(&self, name: &str) {
         must(self.command().args(["run", name, "--", helper()]).output().unwrap());
-        wait_read(self, name, "HERD_READY");
+        wait_read(self, name, "BIRD_READY");
     }
 }
 
@@ -82,7 +82,7 @@ impl Drop for Guard {
 }
 
 fn helper() -> &'static str {
-    env!("CARGO_BIN_EXE_herd_attach_helper")
+    env!("CARGO_BIN_EXE_bird_attach_helper")
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -209,7 +209,7 @@ impl Attach {
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = self.child.kill();
-        panic!("herd attach did not exit\nstdout: {:?}\nstderr: {}", self.out.text(), self.err.text());
+        panic!("bird attach did not exit\nstdout: {:?}\nstderr: {}", self.out.text(), self.err.text());
     }
 }
 
@@ -241,9 +241,9 @@ fn attach_is_refused_while_disabled() {
     let guard = Guard::new();
     guard.start_pane("agent");
     let mut live = Attach::start(&guard, &["agent"]);
-    live.out.wait("HERD_RED");
+    live.out.wait("BIRD_RED");
     must(guard.command().args(["disable"]).output().unwrap());
-    // A live attach ends once Herd is off; the pane keeps running.
+    // A live attach ends once Bird is off; the pane keeps running.
     assert_eq!(live.wait_exit(), 0);
     let reply = raw_call(&guard, r#"{"id":1,"method":"pane.attach","params":{"name":"agent"}}"#);
     assert_eq!(reply["error"]["code"], "disabled", "{reply}");
@@ -260,9 +260,9 @@ fn attach_shows_colored_snapshot_then_live_output_and_forwards_input() {
     guard.start_pane("agent");
     let mut attach = Attach::start(&guard, &["agent"]);
     // The snapshot is rebuilt from the grid with SGR, not plain text.
-    let snap = attach.out.wait("HERD_RED");
-    assert!(snap.contains("\x1b[0;1;31mHERD_RED"), "{snap:?}");
-    assert!(snap.contains("\x1b[0;32mHERD_READY"), "{snap:?}");
+    let snap = attach.out.wait("BIRD_RED");
+    assert!(snap.contains("\x1b[0;1;31mBIRD_RED"), "{snap:?}");
+    assert!(snap.contains("\x1b[0;32mBIRD_READY"), "{snap:?}");
     attach.send(b"hello attach\r");
     // Live output is the pane's own bytes.
     let live = attach.out.wait("\x1b[33mPONG hello attach\x1b[0m");
@@ -278,7 +278,7 @@ fn detach_keeps_the_process_and_a_second_attach_sees_the_screen() {
     guard.start_pane("agent");
     let pid = get_json(&guard, "agent")["pid"].as_u64().unwrap();
     let mut first = Attach::start(&guard, &["agent"]);
-    first.out.wait("HERD_READY");
+    first.out.wait("BIRD_READY");
     first.send(b"before detach\r");
     first.out.wait("PONG before detach");
     let out = first.out.clone();
@@ -296,7 +296,7 @@ fn detach_keeps_the_process_and_a_second_attach_sees_the_screen() {
     // The writer slot is free again and the snapshot carries earlier output.
     let mut second = Attach::start(&guard, &["agent"]);
     let snap = second.out.wait("PONG before detach");
-    assert!(snap.contains("HERD_RED"), "{snap:?}");
+    assert!(snap.contains("BIRD_RED"), "{snap:?}");
     second.send(b"after\r");
     second.out.wait("PONG after");
     assert_eq!(second.detach(), 0);
@@ -309,7 +309,7 @@ fn one_writer_at_a_time_and_observers_cannot_type() {
     let guard = Guard::new();
     guard.start_pane("agent");
     let mut writer = Attach::start(&guard, &["agent"]);
-    writer.out.wait("HERD_READY");
+    writer.out.wait("BIRD_READY");
 
     let second = guard.command().args(["attach", "agent"]).stdin(Stdio::null()).output().unwrap();
     assert!(!second.status.success(), "{}", explain(&second));
@@ -318,7 +318,7 @@ fn one_writer_at_a_time_and_observers_cannot_type() {
     assert_eq!(reply["error"]["code"], "attach_busy", "{reply}");
 
     let mut observer = Attach::start(&guard, &["agent", "--observe"]);
-    observer.out.wait("HERD_READY");
+    observer.out.wait("BIRD_READY");
     writer.send(b"from writer\r");
     observer.out.wait("PONG from writer");
     observer.send(b"from observer\r");
@@ -364,7 +364,7 @@ fn attach_size_and_resize_frames_reach_the_pane() {
     must(guard.command().args(["stop", "agent"]).output().unwrap());
 }
 
-/// Run `herd attach` on a real terminal: raw mode, SIGWINCH, hang-up.
+/// Run `bird attach` on a real terminal: raw mode, SIGWINCH, hang-up.
 #[test]
 fn attach_on_a_terminal_forwards_keys_and_follows_window_changes() {
     let guard = Guard::new();
@@ -458,13 +458,13 @@ fn stopping_the_pane_ends_the_attach_with_a_note() {
     let guard = Guard::new();
     guard.start_pane("agent");
     let mut attach = Attach::start(&guard, &["agent"]);
-    attach.out.wait("HERD_READY");
+    attach.out.wait("BIRD_READY");
     must(guard.command().args(["stop", "agent"]).output().unwrap());
     assert_eq!(attach.wait_exit(), 0);
     let shown = attach.out.text();
-    assert!(shown.contains("[herd: agent exited"), "{shown:?}");
+    assert!(shown.contains("[bird: agent exited"), "{shown:?}");
     let reset = shown.find("\x1b[?1049l\x1b[?25h").expect("terminal reset");
-    assert!(reset < shown.find("[herd: agent exited").unwrap(), "{shown:?}");
+    assert!(reset < shown.find("[bird: agent exited").unwrap(), "{shown:?}");
     let out = guard.command().args(["attach", "agent", "--json"]).output().unwrap();
     assert!(!out.status.success());
     assert!(text(&out.stdout).contains("exited"), "{}", explain(&out));

@@ -1,5 +1,5 @@
 //! Sounds and notifications. `afplay` and `osascript` are replaced by a
-//! recorder through `HERD_AFPLAY` / `HERD_OSASCRIPT`; every command uses an
+//! recorder through `BIRD_AFPLAY` / `BIRD_OSASCRIPT`; every command uses an
 //! isolated runtime, config, and data directory.
 
 use serde_json::Value;
@@ -15,7 +15,7 @@ const GLASS: &str = "/System/Library/Sounds/Glass.aiff";
 const SOSUMI: &str = "/System/Library/Sounds/Sosumi.aiff";
 
 struct Guard {
-    herd: PathBuf,
+    bird: PathBuf,
     dir: PathBuf,
     config_home: PathBuf,
     data_home: PathBuf,
@@ -30,7 +30,7 @@ impl Guard {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base = std::env::temp_dir().join(format!("herd-alerts-{nanos}-{n}"));
+        let base = std::env::temp_dir().join(format!("bird-alerts-{nanos}-{n}"));
         let dir = base.join("rt");
         let config_home = base.join("cfg");
         let data_home = base.join("data");
@@ -38,7 +38,7 @@ impl Guard {
         fs::create_dir_all(&config_home).unwrap();
         fs::create_dir_all(&data_home).unwrap();
         let guard = Self {
-            herd: PathBuf::from(env!("CARGO_BIN_EXE_herd")),
+            bird: PathBuf::from(env!("CARGO_BIN_EXE_bird")),
             dir,
             config_home,
             data_home,
@@ -50,26 +50,26 @@ impl Guard {
     }
 
     fn command(&self) -> Command {
-        let recorder = env!("CARGO_BIN_EXE_herd_alert_helper");
-        let mut cmd = Command::new(&self.herd);
-        cmd.env("HERD_RUNTIME_DIR", &self.dir);
+        let recorder = env!("CARGO_BIN_EXE_bird_alert_helper");
+        let mut cmd = Command::new(&self.bird);
+        cmd.env("BIRD_RUNTIME_DIR", &self.dir);
         cmd.env("XDG_CONFIG_HOME", &self.config_home);
         cmd.env("XDG_DATA_HOME", &self.data_home);
-        cmd.env("HERD_AFPLAY", recorder);
-        cmd.env("HERD_OSASCRIPT", recorder);
-        cmd.env("HERD_ALERT_LOG", &self.alert_log);
+        cmd.env("BIRD_AFPLAY", recorder);
+        cmd.env("BIRD_OSASCRIPT", recorder);
+        cmd.env("BIRD_ALERT_LOG", &self.alert_log);
         cmd
     }
 
     fn start_agent(&mut self) {
-        let herd = self.herd.to_string_lossy().into_owned();
+        let bird = self.bird.to_string_lossy().into_owned();
         must(
             self.command()
-                .args(["run", "agent", "--", env!("CARGO_BIN_EXE_herd_m2_helper"), &herd, "claude"])
+                .args(["run", "agent", "--", env!("CARGO_BIN_EXE_bird_m2_helper"), &bird, "claude"])
                 .output()
                 .unwrap(),
         );
-        wait_history(self, "HERD_M2_READY", 1);
+        wait_history(self, "BIRD_M2_READY", 1);
     }
 
     /// Send one hook payload through the pane so ancestry attributes it.
@@ -84,7 +84,7 @@ impl Guard {
                 .unwrap(),
         );
         self.hooked += 1;
-        wait_history(self, "HERD_M2_HOOKED", self.hooked);
+        wait_history(self, "BIRD_M2_HOOKED", self.hooked);
     }
 
     fn config(&self, args: &[&str]) -> Output {
@@ -198,7 +198,7 @@ fn alerts_are_off_by_default_and_never_fire_for_working_or_idle() {
     assert_eq!(guard.activity(), "idle");
     settle();
     assert!(guard.records().is_empty(), "{:?}", guard.records());
-    let log = fs::read_to_string(guard.dir.join("herdd.log")).unwrap_or_default();
+    let log = fs::read_to_string(guard.dir.join("birdd.log")).unwrap_or_default();
     assert!(!log.contains(CANARY), "{log}");
 }
 
@@ -216,7 +216,7 @@ fn sounds_play_the_system_sound_for_done_and_blocked() {
     let both = guard.wait_records(2);
     assert_eq!(both, vec![vec![GLASS.to_string()], vec![SOSUMI.to_string()]]);
     assert!(!both.iter().flatten().any(|a| a == "-e" || a == "-c"));
-    let log = fs::read_to_string(guard.dir.join("herdd.log")).unwrap_or_default();
+    let log = fs::read_to_string(guard.dir.join("birdd.log")).unwrap_or_default();
     assert!(log.contains("event=alert name=agent state=done"), "{log}");
     assert!(!log.contains(CANARY), "{log}");
 }
@@ -234,19 +234,19 @@ fn notifications_show_only_the_name_and_state() {
     let expect = |state: &str| {
         vec![
             "-e".to_string(),
-            format!("display notification \"agent: {state}\" with title \"Herd\""),
+            format!("display notification \"agent: {state}\" with title \"Bird\""),
         ]
     };
     assert_eq!(got, vec![expect("blocked"), expect("done")]);
     assert!(!got.iter().flatten().any(|a| a.contains(CANARY) || a.contains("sess")));
-    let log = fs::read_to_string(guard.dir.join("herdd.log")).unwrap_or_default();
+    let log = fs::read_to_string(guard.dir.join("birdd.log")).unwrap_or_default();
     assert!(!log.contains("display notification"), "{log}");
 }
 
 #[test]
 fn a_per_event_false_suppresses_only_that_event() {
     let mut guard = Guard::new();
-    let file = guard.config_home.join("herd").join("config.json");
+    let file = guard.config_home.join("bird").join("config.json");
     fs::write(
         &file,
         r#"{"enabled":true,"sounds":true,"sound_events":{"done":false},"notifications":true,"notification_events":{"blocked":false}}"#,
@@ -263,7 +263,7 @@ fn a_per_event_false_suppresses_only_that_event() {
         vec![
             vec![
                 "-e".to_string(),
-                "display notification \"agent: done\" with title \"Herd\"".to_string()
+                "display notification \"agent: done\" with title \"Bird\"".to_string()
             ],
             vec![SOSUMI.to_string()],
         ]

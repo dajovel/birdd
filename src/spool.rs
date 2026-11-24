@@ -1,4 +1,4 @@
-//! Hook spool used when `herdd` is not listening.
+//! Hook spool used when `birdd` is not listening.
 //!
 //! Lines are allowlisted JSON only. The file is mode 0600 and capped.
 //! Each ancestor pid is stored with its start time. On drain, a pid whose
@@ -164,7 +164,7 @@ mod tests {
     #[test]
     fn spool_drops_prompt_text_and_round_trips() {
         let dir = std::env::temp_dir().join(format!(
-            "herd-spool-{}-{}",
+            "bird-spool-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -191,7 +191,7 @@ mod tests {
     #[test]
     fn stale_or_unstamped_ancestors_are_dropped_on_drain() {
         let dir = std::env::temp_dir().join(format!(
-            "herd-spool-stale-{}-{}",
+            "bird-spool-stale-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
