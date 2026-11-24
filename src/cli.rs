@@ -94,6 +94,12 @@ fn dispatch(args: &[String]) -> Result<Outcome, BirdError> {
         "daemon" => cmd_daemon(&left[1..], json),
         "socket-path" => cmd_socket_path(&left[1..]),
         "help" => cmd_help(&left[1..]),
+        "agents" => cmd_agents(&left[1..], json),
+        "state" => cmd_state(&left[1..], json),
+        "reply" => cmd_reply(&left[1..], json),
+        "pending" => cmd_pending(&left[1..], json),
+        "answer" => cmd_answer(&left[1..], json),
+        "events" => cmd_events(&left[1..], json),
         _ => Err(usage("unknown command")),
     }
 }
@@ -213,9 +219,15 @@ fn cmd_read(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     let mut history = false;
     let mut screen = false;
     let mut lines = None;
+    let mut since = None;
     let mut index = 0;
     while index < args.len() {
         match args[index] {
+            "--since" => {
+                let value = args.get(index + 1).ok_or_else(|| usage("missing --since line"))?;
+                since = Some(parse_u64(value, "since")?);
+                index += 1;
+            }
             "--history" => history = true,
             "--screen" => screen = true,
             "--lines" => {
@@ -224,13 +236,27 @@ fn cmd_read(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
                 index += 1;
             }
             other if name.is_none() && !other.starts_with('-') => name = Some(other),
-            _ => return Err(usage("usage: bird read <name> [--lines N] [--history] [--screen]")),
+            _ => return Err(usage("usage: bird read <name> [--lines N] [--history] [--screen] [--since LINE]")),
         }
         index += 1;
     }
     let name = name.ok_or_else(|| usage("missing pane name"))?;
     validate_name(name)?;
     let runtime_dir = observe_runtime()?;
+    if let Some(since) = since {
+        let result = call(
+            &runtime_dir,
+            "pane.lines",
+            json!({"name": name, "since": since}),
+            Duration::from_secs(10),
+        )?;
+        if json_out {
+            return Ok(ok(result.to_string()));
+        }
+        let mut text = string_lines(&result["lines"]);
+        text.push_str(&format!("\n[cursor {}]", result["cursor"]));
+        return Ok(ok(text.trim_start_matches('\n').to_string()));
+    }
     let result = call(
         &runtime_dir,
         "pane.read",
@@ -370,6 +396,19 @@ fn cmd_prompt(
         return Err(usage("missing text"));
     }
     let runtime_dir = prepared_runtime()?;
+    // Agents get a prompt only between turns (the daemon checks). The bot
+    // states (idle, waiting, settled) are awaited here, one poll at a time.
+    if wait && bot_until(until.as_deref().unwrap_or("idle")) {
+        let sent_ms = now_ms();
+        call(
+            &runtime_dir,
+            "pane.prompt",
+            json!({"name": name, "text": text, "if_ready": true}),
+            Duration::from_secs(10),
+        )?;
+        let until = until.unwrap_or_else(|| "idle".to_string());
+        return bot_wait(&runtime_dir, name, &until, timeout_ms, sent_ms, true, json_out);
+    }
     let result = call(
         &runtime_dir,
         "pane.prompt",
@@ -379,6 +418,7 @@ fn cmd_prompt(
             "wait": wait,
             "until": until,
             "timeout_ms": timeout_ms,
+            "if_ready": true,
         }),
         Duration::from_millis(timeout_ms.unwrap_or(30_000) + 5_000),
     )?;
@@ -440,6 +480,9 @@ fn cmd_wait(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     let name = name.ok_or_else(|| usage("missing pane name"))?;
     validate_name(name)?;
     let runtime_dir = observe_runtime()?;
+    if let Some(u) = until.as_deref().filter(|u| bot_until(u)) {
+        return bot_wait(&runtime_dir, name, u, timeout_ms, 0, false, json_out);
+    }
     let result = call(
         &runtime_dir,
         "pane.wait",
@@ -454,6 +497,326 @@ fn cmd_wait(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
         return Ok(ok(result.to_string()));
     }
     Ok(ok(format_state_or_bytes(&result)))
+}
+
+// Bot commands: one-shot, compact JSON, safe to poll. See AGENTS.md. --------
+
+/// `--until` values awaited by polling `pane.state`: `idle` (also returns
+/// when the agent asks a question or exits), `waiting`, and `settled`
+/// (same as idle).
+fn bot_until(until: &str) -> bool {
+    matches!(until, "idle" | "waiting" | "settled")
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Default wait: under a bot's ~30 s per-call budget.
+const BOT_WAIT_MS: u64 = 25_000;
+
+/// Poll `pane.state` until `until` holds or `timeout_ms` passes, then
+/// answer with the state, the question when waiting, and (`with_reply`) the
+/// reply so far. A timeout is not an error: `timed_out` is set and the bot
+/// checks again later. `sent_ms`: a prompt or answer just went out, so for
+/// the first 2 s a stale `idle` or `waiting` does not count.
+fn bot_wait(
+    runtime_dir: &std::path::Path,
+    name: &str,
+    until: &str,
+    timeout_ms: Option<u64>,
+    sent_ms: u64,
+    with_reply: bool,
+    json_out: bool,
+) -> Result<Outcome, BirdError> {
+    let limit = Duration::from_millis(timeout_ms.unwrap_or(BOT_WAIT_MS));
+    let start = std::time::Instant::now();
+    let mut state;
+    loop {
+        state = call(runtime_dir, "pane.state", json!({"name": name}), Duration::from_secs(10))?;
+        let word = state["state"].as_str().unwrap_or("unknown");
+        let settled = match until {
+            "waiting" => matches!(word, "waiting" | "exited"),
+            _ => matches!(word, "idle" | "waiting" | "exited"),
+        };
+        // Right after input the screen may still show the old idle box or
+        // the question just answered: give the agent 2 s to move on.
+        let grace = sent_ms != 0
+            && matches!(word, "idle" | "waiting")
+            && start.elapsed() < Duration::from_secs(2);
+        if settled && !grace {
+            break;
+        }
+        if start.elapsed() >= limit {
+            state["timed_out"] = json!(true);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    if with_reply {
+        if let Ok(reply) = call(runtime_dir, "pane.reply", json!({"name": name}), Duration::from_secs(10)) {
+            let mut text = reply["reply"].as_str().unwrap_or("").to_string();
+            if let Some(q) = state.get("question").and_then(|q| q["text"].as_str()) {
+                text = crate::agentapi::before_question(&text, q);
+            }
+            state["reply"] = json!(text);
+        }
+    }
+    // Hook-era fields (activity, completion_id) for older callers.
+    if let Ok(full) = call(runtime_dir, "pane.get", json!({"name": name}), Duration::from_secs(10)) {
+        for key in ["activity", "lifecycle", "completion_id", "acked_id", "source"] {
+            if let Some(v) = full.get(key) {
+                state[key] = v.clone();
+            }
+        }
+    }
+    if json_out {
+        return Ok(ok(state.to_string()));
+    }
+    Ok(ok(format_bot_state(&state)))
+}
+
+fn string_lines(value: &Value) -> String {
+    value
+        .as_array()
+        .map(|items| items.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("\n"))
+        .unwrap_or_default()
+}
+
+fn format_bot_state(state: &Value) -> String {
+    let mut out = format!(
+        "{}: {}",
+        state["name"].as_str().unwrap_or(""),
+        state["state"].as_str().unwrap_or("unknown")
+    );
+    if state.get("timed_out").is_some() {
+        out.push_str(" (timed out)");
+    }
+    if let Some(q) = state.get("question").filter(|q| !q.is_null()) {
+        out.push_str(&format!("\n{}", q["text"].as_str().unwrap_or("")));
+        for opt in q["options"].as_array().into_iter().flatten() {
+            out.push_str(&format!("\n  {}. {}", opt[0], opt[1].as_str().unwrap_or("")));
+        }
+    }
+    if let Some(reply) = state.get("reply").and_then(|r| r.as_str()).filter(|r| !r.is_empty()) {
+        out.push_str(&format!("\n{reply}"));
+    }
+    out
+}
+
+/// `$HOME/x` as `~/x`: shorter, and no home path in bot output.
+fn short_path(path: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() && (path == home || path.starts_with(&format!("{home}/"))) => {
+            format!("~{}", &path[home.len()..])
+        }
+        _ => path.to_string(),
+    }
+}
+
+/// `bird agents`: every pane as `{name, agent, state, cwd}`.
+fn cmd_agents(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
+    if !args.is_empty() {
+        return Err(usage("usage: bird agents [--json]"));
+    }
+    let runtime_dir = observe_runtime()?;
+    let result = call(&runtime_dir, "pane.list", json!({}), Duration::from_secs(10))?;
+    let agents: Vec<Value> = result["panes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            json!({
+                "name": p["name"],
+                "agent": p["agent"],
+                "state": crate::agentapi::state_word(
+                    p["lifecycle"].as_str().unwrap_or(""),
+                    p["activity"].as_str().unwrap_or(""),
+                ),
+                "cwd": short_path(p["cwd"].as_str().unwrap_or("")),
+            })
+        })
+        .collect();
+    if json_out {
+        return Ok(ok(Value::Array(agents).to_string()));
+    }
+    Ok(ok(agents
+        .iter()
+        .map(|a| {
+            format!(
+                "{}\t{}\t{}\t{}",
+                a["name"].as_str().unwrap_or(""),
+                a["state"].as_str().unwrap_or(""),
+                a["agent"].as_str().unwrap_or("-"),
+                a["cwd"].as_str().unwrap_or("")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")))
+}
+
+/// `bird state NAME`: `{name, agent, state, cursor}` plus `question` while waiting.
+fn cmd_state(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
+    let name = one_name(args, "usage: bird state <name> [--json]")?;
+    let runtime_dir = observe_runtime()?;
+    let result = call(&runtime_dir, "pane.state", json!({"name": name}), Duration::from_secs(10))?;
+    if json_out {
+        return Ok(ok(result.to_string()));
+    }
+    Ok(ok(format_bot_state(&result)))
+}
+
+/// `bird reply NAME`: the answer to the last prompt sent through Bird.
+fn cmd_reply(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
+    let name = one_name(args, "usage: bird reply <name> [--json]")?;
+    let runtime_dir = observe_runtime()?;
+    let result = call(&runtime_dir, "pane.reply", json!({"name": name}), Duration::from_secs(10))?;
+    if json_out {
+        return Ok(ok(result.to_string()));
+    }
+    Ok(ok(format_bot_state(&result)))
+}
+
+/// `bird pending`: agents waiting for an answer, with their questions.
+fn cmd_pending(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
+    if !args.is_empty() {
+        return Err(usage("usage: bird pending [--json]"));
+    }
+    let runtime_dir = observe_runtime()?;
+    let result = call(&runtime_dir, "pane.pending", json!({}), Duration::from_secs(10))?;
+    let pending = result["pending"].clone();
+    if json_out {
+        return Ok(ok(pending.to_string()));
+    }
+    Ok(ok(pending
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            let mut item = p.clone();
+            item["state"] = json!("waiting");
+            format_bot_state(&item)
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")))
+}
+
+/// `bird answer NAME CHOICE [--wait [--until idle|waiting]] [--timeout MS]`:
+/// pick an option by number or label on the question the agent waits on.
+fn cmd_answer(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
+    let answer_usage = "usage: bird answer <name> <number|label> [--wait] [--until idle|waiting] [--timeout MS] [--json]";
+    let mut words = Vec::new();
+    let mut wait = false;
+    let mut until = None;
+    let mut timeout_ms = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index] {
+            "--wait" => wait = true,
+            "--until" => {
+                until = Some(args.get(index + 1).ok_or_else(|| usage(answer_usage))?.to_string());
+                index += 1;
+            }
+            "--timeout" => {
+                let value = args.get(index + 1).ok_or_else(|| usage("missing --timeout ms"))?;
+                timeout_ms = Some(parse_u64(value, "timeout")?);
+                index += 1;
+            }
+            other if !other.starts_with("--") => words.push(other),
+            _ => return Err(usage(answer_usage)),
+        }
+        index += 1;
+    }
+    let [name, choice] = words[..] else {
+        return Err(usage(answer_usage));
+    };
+    validate_name(name)?;
+    let runtime_dir = prepared_runtime()?;
+    let sent_ms = now_ms();
+    let answered = call(
+        &runtime_dir,
+        "pane.answer",
+        json!({"name": name, "choice": choice}),
+        Duration::from_secs(10),
+    )?;
+    if !wait {
+        if json_out {
+            return Ok(ok(answered.to_string()));
+        }
+        return Ok(ok(format!(
+            "{name}: chose {} {}",
+            answered["chose"],
+            answered["label"].as_str().unwrap_or("")
+        )));
+    }
+    let until = until.unwrap_or_else(|| "idle".to_string());
+    if !bot_until(&until) {
+        return Err(usage(answer_usage));
+    }
+    let mut out = bot_wait(&runtime_dir, name, &until, timeout_ms, sent_ms, true, true)?;
+    let mut state: Value = serde_json::from_str(&out.text).unwrap_or(Value::Null);
+    state["chose"] = answered["chose"].clone();
+    state["label"] = answered["label"].clone();
+    out.text = if json_out { state.to_string() } else { format_bot_state(&state) };
+    Ok(out)
+}
+
+/// `bird events [--since CURSOR] [--wait MS]`: state changes since a cursor
+/// from an earlier call, and the next cursor. `--wait` polls until one
+/// arrives (or MS pass).
+fn cmd_events(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
+    let events_usage = "usage: bird events [--since CURSOR] [--wait MS] [--json]";
+    let mut since = None;
+    let mut wait_ms = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index] {
+            "--since" => {
+                since = Some(args.get(index + 1).ok_or_else(|| usage(events_usage))?.to_string());
+                index += 1;
+            }
+            "--wait" => {
+                let value = args.get(index + 1).ok_or_else(|| usage(events_usage))?;
+                wait_ms = Some(parse_u64(value, "wait")?);
+                index += 1;
+            }
+            _ => return Err(usage(events_usage)),
+        }
+        index += 1;
+    }
+    let runtime_dir = observe_runtime()?;
+    let start = std::time::Instant::now();
+    let result = loop {
+        let result = call(&runtime_dir, "events.list", json!({"since": since}), Duration::from_secs(10))?;
+        let empty = result["events"].as_array().is_none_or(|e| e.is_empty());
+        let waited = start.elapsed() >= Duration::from_millis(wait_ms.unwrap_or(0));
+        if !empty || waited || since.is_none() {
+            break result;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    if json_out {
+        return Ok(ok(result.to_string()));
+    }
+    let mut out: Vec<String> = result["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| {
+            format!(
+                "{} {} {} -> {}",
+                e["seq"],
+                e["name"].as_str().unwrap_or(""),
+                e["from"].as_str().unwrap_or("-"),
+                e["to"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
+    out.push(format!("[cursor {}]", result["cursor"].as_str().unwrap_or("")));
+    Ok(ok(out.join("\n")))
 }
 
 fn cmd_seen(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
@@ -1343,6 +1706,16 @@ Bird is off until `bird enable`.
   bird daemon start|stop|restart|status
   bird socket-path
   bird help --agent
+
+For bots (one-shot calls, compact JSON; see AGENTS.md \"For bots\"):
+  bird agents --json
+  bird state <name> --json
+  bird prompt <name> <text> --wait --until idle|waiting [--timeout MS] --json
+  bird reply <name> --json
+  bird read <name> --since LINE --json
+  bird pending --json
+  bird answer <name> <number|label> [--wait --until idle] --json
+  bird events [--since CURSOR] [--wait MS] --json
 
 Commands accept --json. Bird stays off until `bird enable`.
 Activity comes from hooks at high confidence. Without hooks it comes from

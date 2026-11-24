@@ -178,6 +178,9 @@ pub fn static_code(code_name: &str) -> &'static str {
         "disabled" => code::DISABLED,
         "attach_busy" => code::ATTACH_BUSY,
         "pane_running" => code::PANE_RUNNING,
+        "busy" => code::BUSY,
+        "waiting" => code::WAITING,
+        "not_waiting" => code::NOT_WAITING,
         _ => code::INVALID_REQUEST,
     }
 }

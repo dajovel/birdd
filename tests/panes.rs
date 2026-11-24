@@ -713,3 +713,201 @@ fn show_last_screen_is_a_setting_for_the_cli_and_the_socket() {
     assert!(bad.get("error").is_some(), "{bad}");
     must(guard.run(&["daemon", "stop"]));
 }
+
+// Bots reach this machine through one-shot, non-interactive shell calls:
+// `zsh -c '...'`, no TTY, no stdin. These tests run the bot commands exactly
+// that way.
+
+impl Guard {
+    /// Run `bird ARGS` as a bot does: through zsh, stdin closed, no TTY.
+    fn zsh(&self, args: &str) -> Output {
+        let mut cmd = Command::new("/bin/zsh");
+        cmd.arg("-c")
+            .arg(format!("'{}' {args}", self.bird.display()))
+            .stdin(Stdio::null())
+            .env("BIRD_RUNTIME_DIR", self.base.join("rt"))
+            .env("XDG_CONFIG_HOME", self.base.join("cfg"))
+            .env("XDG_DATA_HOME", self.base.join("data"))
+            .env("CLAUDE_CONFIG_DIR", self.base.join("claude-home"))
+            .env("GROK_HOME", self.base.join("grok-home"))
+            .env_remove("BIRD_EXITED_KEEP_MS")
+            .env_remove("HERD_RUNTIME_DIR");
+        cmd.output().unwrap()
+    }
+
+    fn zsh_json(&self, args: &str) -> Value {
+        let out = self.zsh(args);
+        serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {args}: {}", explain(&out)))
+    }
+}
+
+/// A stand-in `claude` that draws whatever the test writes to `ctl` and
+/// logs every line it receives to `inbox`.
+fn scripted_claude(guard: &Guard, name: &str) -> (PathBuf, PathBuf) {
+    let dir = guard.base.join("bin");
+    fs::create_dir_all(&dir).unwrap();
+    let ctl = guard.base.join(format!("{name}.ctl"));
+    let inbox = guard.base.join(format!("{name}.inbox"));
+    fs::write(&ctl, CLAUDE_IDLE).unwrap();
+    fs::write(&inbox, "").unwrap();
+    let path = dir.join("claude");
+    let script = format!(
+        "#!/bin/sh\nstty -echo\n( last=; while :; do s=$(cat '{ctl}'); if [ \"$s\" != \"$last\" ]; then printf '\\033[2J\\033[H%s' \"$s\"; last=$s; fi; sleep 0.1; done ) &\nwhile IFS= read -r line; do printf '%s\\n' \"$line\" >> '{inbox}'; done\n",
+        ctl = ctl.display(),
+        inbox = inbox.display()
+    );
+    fs::write(&path, script).unwrap();
+    let _ = Command::new("/bin/chmod").args(["755"]).arg(&path).status();
+    must(guard.run(&["run", name, "--", path.to_str().unwrap()]));
+    (ctl, inbox)
+}
+
+const CLAUDE_IDLE: &str = " ▐▛███▜▌   Claude Code v2.1.331\n\n────────────────────────────────────────\n❯ \n────────────────────────────────────────\n  ? for shortcuts";
+
+fn wait_inbox(inbox: &PathBuf, want: &str) {
+    wait_for(&format!("agent got {want:?}"), Duration::from_secs(10), || {
+        let got = fs::read_to_string(inbox).unwrap_or_default();
+        (!got.lines().any(|l| l == want)).then_some(got)
+    });
+}
+
+#[test]
+fn a_bot_drives_claude_from_working_to_waiting_to_answered_to_idle() {
+    let guard = Guard::new(None);
+    let (ctl, inbox) = scripted_claude(&guard, "cl");
+    wait_for("idle", Duration::from_secs(10), || {
+        let s = guard.zsh_json("state cl --json");
+        (s["state"] != "idle").then(|| s.to_string())
+    });
+    let agents = guard.zsh_json("agents --json");
+    assert_eq!(agents[0]["name"], "cl", "{agents}");
+    assert_eq!(agents[0]["agent"], "claude", "{agents}");
+    assert_eq!(agents[0]["state"], "idle", "{agents}");
+    let events0 = guard.zsh_json("events --json");
+    let cursor0 = events0["cursor"].as_str().unwrap().to_string();
+
+    // The prompt: working, then a permission question. `--until idle` comes
+    // back early when the agent asks.
+    let bot = {
+        let bird = guard.bird.clone();
+        let base = guard.base.clone();
+        std::thread::spawn(move || {
+            let g = Guard { bird, base, keep_ms: None };
+            let out = g.zsh("prompt cl 'count to 3' --wait --until idle --timeout 20000 --json");
+            std::mem::forget(g);
+            out
+        })
+    };
+    wait_inbox(&inbox, "count to 3");
+    // Mid-turn: a second prompt is refused, never typed into the agent.
+    let busy = guard.zsh("prompt cl 'and again' --json");
+    assert!(!busy.status.success());
+    let err: Value = serde_json::from_slice(&busy.stdout).unwrap();
+    assert_eq!(err["error"]["code"], "busy", "{err}");
+    for glyph in ["✶", "✻", "✽", "✶"] {
+        fs::write(&ctl, format!("❯ count to 3\n\n{glyph} Pondering…\n\n────────\n❯ \n────────")).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    fs::write(
+        &ctl,
+        "❯ count to 3\n\n⏺ Bash(seq 1 3)\n╭────────────────────────────────────╮\n│ Bash command                       │\n│   seq 1 3                          │\n│ Do you want to proceed?            │\n│ ❯ 1. Yes                           │\n│   2. No, and tell Claude what to do │\n╰────────────────────────────────────╯\n  Enter to select · ↑/↓ to navigate · Esc to cancel",
+    )
+    .unwrap();
+    let out = bot.join().unwrap();
+    let waited: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", explain(&out)));
+    assert_eq!(waited["state"], "waiting", "{waited}");
+    assert!(waited.get("timed_out").is_none(), "{waited}");
+    assert_eq!(waited["question"]["options"][0], json_pair(1, "Yes"), "{waited}");
+    assert_eq!(waited["question"]["text"], "Bash command\nseq 1 3\nDo you want to proceed?", "{waited}");
+    assert!(!inbox_has(&inbox, "and again"), "the refused prompt never reached the agent");
+
+    // While waiting: a prompt is refused, pending lists the question.
+    let refused = guard.zsh("prompt cl 'hello' --json");
+    let err: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(err["error"]["code"], "waiting", "{err}");
+    let pending = guard.zsh_json("pending --json");
+    assert_eq!(pending[0]["name"], "cl", "{pending}");
+    assert_eq!(pending[0]["question"]["options"][1], json_pair(2, "No, and tell Claude what to do"), "{pending}");
+    let bad = guard.zsh("answer cl maybe --json");
+    assert!(!bad.status.success(), "no option is guessed");
+
+    // The answer: the menu wants Enter after the number, so Enter follows.
+    let bot = {
+        let bird = guard.bird.clone();
+        let base = guard.base.clone();
+        std::thread::spawn(move || {
+            let g = Guard { bird, base, keep_ms: None };
+            let out = g.zsh("answer cl yes --wait --until idle --timeout 20000 --json");
+            std::mem::forget(g);
+            out
+        })
+    };
+    let start = Instant::now();
+    while !inbox_has(&inbox, "1") {
+        if start.elapsed() > Duration::from_secs(10) || bot.is_finished() {
+            let out = bot.join().unwrap();
+            panic!("the answer never reached the agent: {}", explain(&out));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    fs::write(
+        &ctl,
+        "❯ count to 3\n\n⏺ Bash(seq 1 3)\n  ⎿  1\n     2\n     3\n\n⏺ 1, 2, 3\n\n✻ Brewed for 2s · done 8:33 AM\n\n────────────────────────────────────────\n❯ \n────────────────────────────────────────\n  ? for shortcuts",
+    )
+    .unwrap();
+    let out = bot.join().unwrap();
+    let done: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", explain(&out)));
+    assert_eq!(done["state"], "idle", "{done}");
+    assert_eq!(done["chose"], 1, "{done}");
+    assert_eq!(done["reply"], "Bash(seq 1 3)\n  ⎿  1\n     2\n     3\n\n1, 2, 3", "{done}");
+    let reply = guard.zsh_json("reply cl --json");
+    assert_eq!(reply["reply"], done["reply"], "{reply}");
+    let not_waiting = guard.zsh("answer cl 1 --json");
+    let err: Value = serde_json::from_slice(&not_waiting.stdout).unwrap();
+    assert_eq!(err["error"]["code"], "not_waiting", "{err}");
+
+    // Events since the first cursor: idle -> working -> waiting -> working -> idle.
+    let events = guard.zsh_json(&format!("events --since {cursor0} --json"));
+    let seen: Vec<&str> = events["events"].as_array().unwrap().iter().map(|e| e["to"].as_str().unwrap()).collect();
+    assert_eq!(seen, ["working", "waiting", "working", "idle"], "{events}");
+    let none = guard.zsh_json(&format!("events --since {} --json", events["cursor"].as_str().unwrap()));
+    assert_eq!(none["events"], json_empty(), "{none}");
+    let other = guard.zsh_json("events --since 0.0 --json");
+    assert_eq!(other["reset"], true, "a cursor from another daemon run starts over: {other}");
+
+    // Cursors: a read gives what is new since the cursor and a cursor that
+    // stops where the bottom chrome (input box, footer) starts.
+    let state = guard.zsh_json("state cl --json");
+    let cursor = state["cursor"].as_u64().unwrap();
+    let all = guard.zsh_json("read cl --since 0 --json");
+    assert_eq!(all["cursor"].as_u64().unwrap(), cursor, "{all}");
+    assert!(all["lines"].as_array().unwrap().iter().any(|l| l == "⏺ 1, 2, 3"), "{all}");
+    let again = guard.zsh_json(&format!("read cl --since {cursor} --json"));
+    assert_eq!(again["cursor"].as_u64().unwrap(), cursor, "nothing new: the cursor stays: {again}");
+    assert!(!again["lines"].as_array().unwrap().iter().any(|l| l == "⏺ 1, 2, 3"), "old lines are not sent again: {again}");
+    fs::write(
+        &ctl,
+        "❯ count to 3\n\n⏺ Bash(seq 1 3)\n  ⎿  1\n     2\n     3\n\n⏺ 1, 2, 3\n\n⏺ A late note.\n\n────────────────────────────────────────\n❯ \n────────────────────────────────────────\n  ? for shortcuts",
+    )
+    .unwrap();
+    wait_for("the late note", Duration::from_secs(5), || {
+        let next = guard.zsh_json(&format!("read cl --since {cursor} --json"));
+        let lines = next["lines"].as_array().unwrap();
+        let fresh = lines.iter().any(|l| l == "⏺ A late note.") && !lines.iter().any(|l| l == "⏺ 1, 2, 3");
+        (!fresh).then(|| next.to_string())
+    });
+    must(guard.run(&["stop", "cl"]));
+}
+
+fn json_pair(n: u64, label: &str) -> Value {
+    serde_json::json!([n, label])
+}
+
+fn json_empty() -> Value {
+    serde_json::json!([])
+}
+
+fn inbox_has(inbox: &PathBuf, want: &str) -> bool {
+    fs::read_to_string(inbox).unwrap_or_default().lines().any(|l| l == want)
+}

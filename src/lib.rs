@@ -10,6 +10,7 @@ fn _json_framework<T: serde::Serialize>(value: &T) -> Result<String, serde_json:
 }
 
 pub mod activity;
+pub mod agentapi;
 pub mod alert;
 pub mod attach;
 pub mod ancestry;
