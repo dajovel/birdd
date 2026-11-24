@@ -346,7 +346,7 @@ fn counting_in_front_is_working_and_in_the_background_is_idle() {
     for i in 1..=12 {
         output.push_str(&format!("     {i}\n"));
         let screen = format!(
-            "> count to 20 with sleep 0.5\n\n\u{23fa} Bash(for i in $(seq 1 20); do echo $i; sleep 0.5; done)\n  \u{23bf}\n{output}\n\u{273b} Running\u{2026} ({}s \u{b7} esc to interrupt)\n",
+            "> count to 20 with sleep 0.5\n\n\u{23fa} Bash(for i in $(seq 1 20); do echo $i; sleep 0.5; done)\n  \u{23bf}\n{output}\n\u{273b} Running\u{2026} ({}s)\n",
             i / 2
         );
         fs::write(&ctl, screen).unwrap();
@@ -392,6 +392,68 @@ fn counting_in_front_is_working_and_in_the_background_is_idle() {
         let p = guard.pane("agent");
         (p["background"] != false).then(|| p.to_string())
     });
+    must(guard.run(&["stop", "agent"]));
+}
+
+/// Auto-mode Claude Code shows no "esc to interrupt": the spinner line
+/// `* Shenaniganing…` is working, the finished `* Brewed for 8s · done
+/// 8:33 AM` is not. A still spinner frame is still working.
+#[test]
+fn a_spinner_line_without_esc_to_interrupt_is_working() {
+    let guard = Guard::new(None);
+    let ctl = screen_pane(&guard);
+    wait_activity(&guard, "idle", Duration::from_secs(10));
+    let screen = |glyph: &str| {
+        format!("> count to 20\n\n{glyph} Shenaniganing\u{2026}\n  Tip: Use /voice for push-to-talk dictation\n\n\u{256d}\u{2500}\u{2500}\u{256e}\n\u{2502} > \u{2502}\n\u{2570}\u{2500}\u{2500}\u{256f}\n")
+    };
+    for glyph in ["*", "\u{2736}", "\u{273b}", "\u{273d}"] {
+        fs::write(&ctl, screen(glyph)).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let now = wait_activity(&guard, "working", Duration::from_secs(5));
+    assert_eq!(now["source"], "screen", "{now}");
+    // The frame stops moving: still working, never idle.
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(500));
+        let p = guard.pane("agent");
+        assert_eq!(p["activity"], "working", "a still spinner read as {p}");
+    }
+    fs::write(&ctl, "> count to 20\n\n* Brewed for 8s \u{b7} done 8:33 AM\n\n\u{2502} > \u{2502}\n").unwrap();
+    wait_activity(&guard, "idle", Duration::from_secs(8));
+    must(guard.run(&["stop", "agent"]));
+}
+
+/// David's acceptance flow: "i need you to wait 10 seconds then ask me for
+/// permissions for something". Working while the background sleep runs
+/// (spinner, "1 shell" footer), waiting at the permission question, idle
+/// (with the background note) once Claude is done but a shell still runs.
+#[test]
+fn wait_then_ask_for_permission_flow() {
+    let guard = Guard::new(None);
+    let ctl = screen_pane(&guard);
+    wait_activity(&guard, "idle", Duration::from_secs(10));
+    let head = "> i need you to wait 10 seconds then ask me for permissions for something\n\n\u{23fa} Bash(sleep 10)\n  \u{23bf}  Running in the background (\u{2193} to manage)\n  \u{23bf}  Allowed by auto mode\n\n";
+    for (i, glyph) in ["*", "\u{2736}", "\u{273b}", "\u{273d}", "*", "\u{2736}"].iter().enumerate() {
+        fs::write(&ctl, format!("{head}{glyph} Pondering\u{2026}\n\n\u{2502} > \u{2502}\n  1 shell\n")).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        if i >= 3 {
+            let p = guard.pane("agent");
+            assert_eq!(p["activity"], "working", "during the sleep: {p}");
+        }
+    }
+    fs::write(
+        &ctl,
+        format!("{head}\u{23fa} Background command \"Wait 10 seconds\" completed (exit code 0)\n\u{2500}\u{2500}\u{2500}\n \u{2610} Permission\n\n\u{2502} The 10-second wait is over. Can I create an empty file in the scratchpad?\n\n\u{276f} 1. Allow\n     Go ahead.\n  2. Deny\n     Don't do anything.\n  3. Type something.\n\u{2500}\u{2500}\u{2500}\n  4. Chat about this\n\nEnter to select \u{b7} \u{2191}/\u{2193} to navigate \u{b7} Esc to cancel\n"),
+    )
+    .unwrap();
+    wait_activity(&guard, "blocked", Duration::from_secs(5));
+    fs::write(
+        &ctl,
+        format!("{head}\u{23fa} Created the file.\n\n* Churned for 7s \u{b7} done 8:35 AM \u{b7} 1 shell still running\n\n\u{2502} > \u{2502}\n"),
+    )
+    .unwrap();
+    let idle = wait_activity(&guard, "idle", Duration::from_secs(8));
+    assert_eq!(idle["background"], true, "{idle}");
     must(guard.run(&["stop", "agent"]));
 }
 
