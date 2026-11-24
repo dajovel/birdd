@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 static GUARD_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct Guard {
-    herd: PathBuf,
+    bird: PathBuf,
     base: PathBuf,
     keep_ms: Option<u64>,
 }
@@ -22,12 +22,12 @@ impl Guard {
     fn new(keep_ms: Option<u64>) -> Self {
         let n = GUARD_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let base = std::env::temp_dir().join(format!("herd-pn-{nanos}-{n}"));
+        let base = std::env::temp_dir().join(format!("bird-pn-{nanos}-{n}"));
         for sub in ["rt", "cfg", "data"] {
             fs::create_dir_all(base.join(sub)).unwrap();
         }
         let guard = Self {
-            herd: PathBuf::from(env!("CARGO_BIN_EXE_herd")),
+            bird: PathBuf::from(env!("CARGO_BIN_EXE_bird")),
             base,
             keep_ms,
         };
@@ -36,13 +36,14 @@ impl Guard {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(&self.herd);
-        cmd.env("HERD_RUNTIME_DIR", self.base.join("rt"));
+        let mut cmd = Command::new(&self.bird);
+        cmd.env("BIRD_RUNTIME_DIR", self.base.join("rt"));
         cmd.env("XDG_CONFIG_HOME", self.base.join("cfg"));
         cmd.env("XDG_DATA_HOME", self.base.join("data"));
-        cmd.env_remove("HERD_EXITED_KEEP_MS");
+        cmd.env_remove("BIRD_EXITED_KEEP_MS");
+        cmd.env_remove("HERD_RUNTIME_DIR");
         if let Some(ms) = self.keep_ms {
-            cmd.env("HERD_EXITED_KEEP_MS", ms.to_string());
+            cmd.env("BIRD_EXITED_KEEP_MS", ms.to_string());
         }
         cmd
     }
@@ -179,7 +180,7 @@ fn stopped_panes_stay_with_their_id_and_last_screen() {
     let frozen = must(guard.run(&["reattach", &id]));
     let text = String::from_utf8_lossy(&frozen.stdout);
     assert!(text.contains("FROZEN-MARK"), "{text}");
-    assert!(text.contains("herd resume keep"), "{text}");
+    assert!(text.contains("bird resume keep"), "{text}");
     let json = must(guard.run(&["reattach", "keep", "--json"]));
     let body: Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(body["live"], false, "{body}");
@@ -197,7 +198,7 @@ fn fake_claude(guard: &Guard) -> PathBuf {
     let path = dir.join("claude");
     let script = format!(
         "#!/bin/sh\nprintf 'ARGS[%s]\\n' \"$*\"\nprintf '%s' '{{\"hook_event_name\":\"SessionStart\",\"session_id\":\"sess-42\",\"cwd\":\"/tmp\"}}' | '{}' hook claude\nexec sleep 60\n",
-        guard.herd.display()
+        guard.bird.display()
     );
     fs::write(&path, script).unwrap();
     let _ = Command::new("/bin/chmod").args(["755"]).arg(&path).status();
@@ -449,4 +450,48 @@ fn the_screen_tells_working_waiting_and_idle() {
         assert_ne!(now["activity"], "working", "typing echo counted as work: {now}");
     }
     must(guard.run(&["stop", "agent"]));
+}
+
+/// Bird was called Herd: the old on/off flag is read (never written) until
+/// Bird has its own, and a pre-rename daemon's agents move to birdd.
+#[test]
+fn the_old_herd_config_is_read_and_its_agents_move_over() {
+    let guard = Guard::new(None);
+    // The flag: drop Bird's own config, leave only an old Herd one.
+    let cfg = guard.base.join("cfg");
+    fs::remove_dir_all(cfg.join("bird")).unwrap();
+    fs::create_dir_all(cfg.join("herd")).unwrap();
+    fs::write(cfg.join("herd/config.json"), "{\"enabled\":true}\n").unwrap();
+    let status: Value = serde_json::from_slice(&must(guard.run(&["status", "--json"])).stdout).unwrap();
+    assert_eq!(status["enabled"], true, "{status}");
+    must(guard.run(&["config", "sounds", "off"]));
+    assert!(cfg.join("bird/config.json").exists(), "the first write goes to bird/");
+    let own = fs::read_to_string(cfg.join("bird/config.json")).unwrap();
+    assert!(own.contains("\"enabled\":true"), "it starts from the old keys: {own}");
+    assert_eq!(fs::read_to_string(cfg.join("herd/config.json")).unwrap(), "{\"enabled\":true}\n");
+
+    // A daemon that answers on an old `herd.sock`.
+    let old_rt = guard.base.join("old-rt");
+    fs::create_dir_all(&old_rt).unwrap();
+    let old = |args: &[&str]| {
+        let mut cmd = guard.command();
+        cmd.env("BIRD_RUNTIME_DIR", &old_rt);
+        must(cmd.args(args).output().unwrap())
+    };
+    old(&["run", "mig", "--", "/bin/sh", "-c", "echo MIG-UP; exec sleep 60"]);
+    let old_pid: Value = serde_json::from_slice(&old(&["status", "--json"]).stdout).unwrap();
+    let old_pid = old_pid["pid"].as_u64().unwrap();
+    std::os::unix::fs::symlink(old_rt.join("bird.sock"), old_rt.join("herd.sock")).unwrap();
+    let mut cmd = guard.command();
+    cmd.env("HERD_RUNTIME_DIR", &old_rt);
+    let status = must(cmd.args(["status"]).output().unwrap());
+    assert!(String::from_utf8_lossy(&status.stdout).contains("before the rename"), "{}", explain(&status));
+    let mut cmd = guard.command();
+    cmd.env("HERD_RUNTIME_DIR", &old_rt);
+    let out = must(cmd.args(["daemon", "restart", "--json"]).output().unwrap());
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!pid_alive(old_pid), "the old daemon stopped");
+    assert!(body["panes"].to_string().contains("\"mig\""), "{body}");
+    wait_screen(&guard, "mig", "MIG-UP");
+    must(guard.run(&["stop", "mig"]));
 }

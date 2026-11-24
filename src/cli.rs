@@ -1,8 +1,8 @@
-//! `herd` command line. Flags are parsed here; the daemon receives argv lists.
+//! `bird` command line. Flags are parsed here; the daemon receives argv lists.
 
 use crate::client::{self, call};
 use crate::config;
-use crate::error::{code, HerdError};
+use crate::error::{code, BirdError};
 use crate::name;
 use crate::runtime;
 use serde_json::{json, Value};
@@ -36,7 +36,7 @@ pub fn entry() -> i32 {
                 });
                 emit(&body.to_string());
             } else {
-                let _ = writeln!(io::stderr(), "herd: {}", err.message);
+                let _ = writeln!(io::stderr(), "bird: {}", err.message);
             }
             1
         }
@@ -54,7 +54,7 @@ fn emit(text: &str) {
     }
 }
 
-fn dispatch(args: &[String]) -> Result<Outcome, HerdError> {
+fn dispatch(args: &[String]) -> Result<Outcome, BirdError> {
     if args.is_empty() || is_help(args) {
         return Ok(Outcome {
             text: help_text(),
@@ -98,8 +98,8 @@ fn dispatch(args: &[String]) -> Result<Outcome, HerdError> {
     }
 }
 
-fn cmd_run(args: &[&str], cmd: &[String], has_dd: bool, json: bool) -> Result<Outcome, HerdError> {
-    let run_usage = "usage: herd run <name> [--cwd PATH] -- <cmd> [args...]\n       herd run --name <name> [--cwd PATH] -- <cmd> [args...]";
+fn cmd_run(args: &[&str], cmd: &[String], has_dd: bool, json: bool) -> Result<Outcome, BirdError> {
+    let run_usage = "usage: bird run <name> [--cwd PATH] -- <cmd> [args...]\n       bird run --name <name> [--cwd PATH] -- <cmd> [args...]";
     if !has_dd || cmd.is_empty() {
         return Err(usage(run_usage));
     }
@@ -137,10 +137,10 @@ fn cmd_run(args: &[&str], cmd: &[String], has_dd: bool, json: bool) -> Result<Ou
     validate_name(name)?;
     let cwd = match cwd_arg {
         Some(path) => runtime::absolute(Path::new(path)).map_err(|_| {
-            HerdError::new(code::INVALID_REQUEST, "cwd is not usable")
+            BirdError::new(code::INVALID_REQUEST, "cwd is not usable")
         })?,
         None => env::current_dir().map_err(|_| {
-            HerdError::new(code::INVALID_REQUEST, "cwd is not usable")
+            BirdError::new(code::INVALID_REQUEST, "cwd is not usable")
         })?,
     };
     let runtime_dir = prepared_runtime()?;
@@ -161,9 +161,9 @@ fn cmd_run(args: &[&str], cmd: &[String], has_dd: bool, json: bool) -> Result<Ou
     Ok(ok(format!("name: {name}\npid: {pid}")))
 }
 
-fn cmd_list(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+fn cmd_list(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     if !args.is_empty() {
-        return Err(usage("usage: herd list"));
+        return Err(usage("usage: bird list"));
     }
     let runtime_dir = observe_runtime()?;
     let result = call(&runtime_dir, "pane.list", json!({}), Duration::from_secs(10))?;
@@ -193,8 +193,8 @@ fn cmd_list(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
     Ok(ok(lines.join("\n")))
 }
 
-fn cmd_get(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
-    let name = one_name(args, "usage: herd get <name>")?;
+fn cmd_get(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
+    let name = one_name(args, "usage: bird get <name>")?;
     let runtime_dir = observe_runtime()?;
     let result = call(
         &runtime_dir,
@@ -208,7 +208,7 @@ fn cmd_get(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
     Ok(ok(format_get(&result)))
 }
 
-fn cmd_read(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+fn cmd_read(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     let mut name = None;
     let mut history = false;
     let mut screen = false;
@@ -224,7 +224,7 @@ fn cmd_read(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
                 index += 1;
             }
             other if name.is_none() && !other.starts_with('-') => name = Some(other),
-            _ => return Err(usage("usage: herd read <name> [--lines N] [--history] [--screen]")),
+            _ => return Err(usage("usage: bird read <name> [--lines N] [--history] [--screen]")),
         }
         index += 1;
     }
@@ -259,8 +259,8 @@ fn cmd_read(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
     Ok(ok(lines))
 }
 
-fn cmd_attach(args: &[&str]) -> Result<Outcome, HerdError> {
-    let attach_usage = "usage: herd attach <name> [--observe] [--cols N --rows N]";
+fn cmd_attach(args: &[&str]) -> Result<Outcome, BirdError> {
+    let attach_usage = "usage: bird attach <name> [--observe] [--cols N --rows N]";
     let mut name = None;
     let mut observe = false;
     let mut cols = None;
@@ -302,11 +302,11 @@ fn cmd_attach(args: &[&str]) -> Result<Outcome, HerdError> {
     Ok(Outcome { text: String::new(), exit })
 }
 
-fn cmd_send(args: &[&str], text_parts: &[String], has_dd: bool, json_out: bool) -> Result<Outcome, HerdError> {
+fn cmd_send(args: &[&str], text_parts: &[String], has_dd: bool, json_out: bool) -> Result<Outcome, BirdError> {
     if !has_dd {
-        return Err(usage("usage: herd send <name> -- <text>"));
+        return Err(usage("usage: bird send <name> -- <text>"));
     }
-    let name = one_name(args, "usage: herd send <name> -- <text>")?;
+    let name = one_name(args, "usage: bird send <name> -- <text>")?;
     if text_parts.is_empty() {
         return Err(usage("missing text"));
     }
@@ -330,7 +330,7 @@ fn cmd_prompt(
     right: &[String],
     has_dd: bool,
     json_out: bool,
-) -> Result<Outcome, HerdError> {
+) -> Result<Outcome, BirdError> {
     let mut name = None;
     let mut wait = false;
     let mut until = None;
@@ -355,7 +355,7 @@ fn cmd_prompt(
             }
             other if name.is_none() && !other.starts_with('-') => name = Some(other),
             other if !other.starts_with('-') => words.push(other.to_string()),
-            _ => return Err(usage("usage: herd prompt <name> [--wait] [--until STATE] [--timeout MS] <text>")),
+            _ => return Err(usage("usage: bird prompt <name> [--wait] [--until STATE] [--timeout MS] <text>")),
         }
         index += 1;
     }
@@ -388,9 +388,9 @@ fn cmd_prompt(
     Ok(ok(format_state_or_bytes(&result)))
 }
 
-fn cmd_keys(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+fn cmd_keys(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     if args.is_empty() {
-        return Err(usage("usage: herd keys <name> <KEY>..."));
+        return Err(usage("usage: bird keys <name> <KEY>..."));
     }
     let name = args[0];
     validate_name(name)?;
@@ -412,7 +412,7 @@ fn cmd_keys(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
     Ok(ok(format!("bytes: {bytes}")))
 }
 
-fn cmd_wait(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+fn cmd_wait(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     let mut name = None;
     let mut until = None;
     let mut timeout_ms = None;
@@ -433,7 +433,7 @@ fn cmd_wait(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
                 index += 1;
             }
             other if name.is_none() && !other.starts_with('-') => name = Some(other),
-            _ => return Err(usage("usage: herd wait <name> [--until STATE] [--timeout MS]")),
+            _ => return Err(usage("usage: bird wait <name> [--until STATE] [--timeout MS]")),
         }
         index += 1;
     }
@@ -456,7 +456,7 @@ fn cmd_wait(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
     Ok(ok(format_state_or_bytes(&result)))
 }
 
-fn cmd_seen(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+fn cmd_seen(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     if args == ["--all"] {
         let runtime_dir = observe_runtime()?;
         let result = call(
@@ -471,7 +471,7 @@ fn cmd_seen(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
         let count = result.get("seen").and_then(|v| v.as_u64()).unwrap_or(0);
         return Ok(ok(format!("seen: {count}")));
     }
-    let usage_text = "usage: herd seen <name> [--id N] | herd seen --all";
+    let usage_text = "usage: bird seen <name> [--id N] | bird seen --all";
     let mut name = None;
     let mut given_id = None;
     let mut index = 0;
@@ -520,9 +520,9 @@ fn cmd_seen(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
     Ok(ok(format_state_or_bytes(&result)))
 }
 
-fn cmd_rename(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+fn cmd_rename(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     let [old, new] = args else {
-        return Err(usage("usage: herd rename <old> <new>"));
+        return Err(usage("usage: bird rename <old> <new>"));
     };
     validate_name(old)?;
     validate_name(new)?;
@@ -539,23 +539,23 @@ fn cmd_rename(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
     Ok(ok(format!("renamed: {old} -> {new}\n{}", format_state_or_bytes(&result))))
 }
 
-fn cmd_config(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+fn cmd_config(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     match args {
         [] => {}
         [key, value] => {
             let on = match *value {
                 "on" | "true" => true,
                 "off" | "false" => false,
-                _ => return Err(usage("usage: herd config [sounds|notifications on|off]")),
+                _ => return Err(usage("usage: bird config [sounds|notifications on|off]")),
             };
             let key = match *key {
                 "sounds" => "sounds",
                 "notifications" => "notifications",
-                _ => return Err(usage("usage: herd config [sounds|notifications on|off]")),
+                _ => return Err(usage("usage: bird config [sounds|notifications on|off]")),
             };
             config::set_flag(key, on)?;
         }
-        _ => return Err(usage("usage: herd config [sounds|notifications on|off]")),
+        _ => return Err(usage("usage: bird config [sounds|notifications on|off]")),
     }
     let alerts = config::alerts();
     let enabled = config::is_enabled();
@@ -581,7 +581,7 @@ fn cmd_config(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
     )))
 }
 
-fn cmd_hooks(args: &[&str]) -> Result<Outcome, HerdError> {
+fn cmd_hooks(args: &[&str]) -> Result<Outcome, BirdError> {
     let mut action = None;
     let mut kind = None;
     let mut dir = None;
@@ -606,23 +606,23 @@ fn cmd_hooks(args: &[&str]) -> Result<Outcome, HerdError> {
             }
             _ => {
                 return Err(usage(
-                    "usage: herd hooks print|install|uninstall <claude|codex> [--dir PATH]",
+                    "usage: bird hooks print|install|uninstall <claude|codex> [--dir PATH]",
                 ))
             }
         }
     }
     let action = action.ok_or_else(|| {
-        usage("usage: herd hooks print|install|uninstall <claude|codex> [--dir PATH]")
+        usage("usage: bird hooks print|install|uninstall <claude|codex> [--dir PATH]")
     })?;
     let kind = kind.ok_or_else(|| usage("hook kind must be claude or codex"))?;
     let exe = env::current_exe().map_err(|_| {
-        HerdError::new(code::UNAVAILABLE, "could not find the herd binary")
+        BirdError::new(code::UNAVAILABLE, "could not find the bird binary")
     })?;
     match action {
         "print" => Ok(ok(crate::hookcfg::snippet(&exe, kind)?)),
         "install" | "uninstall" => {
             let dir = dir.ok_or_else(|| {
-                usage("usage: herd hooks install|uninstall <claude|codex> --dir PATH")
+                usage("usage: bird hooks install|uninstall <claude|codex> --dir PATH")
             })?;
             let path = Path::new(dir);
             let text = if action == "install" {
@@ -633,13 +633,13 @@ fn cmd_hooks(args: &[&str]) -> Result<Outcome, HerdError> {
             Ok(ok(text))
         }
         _ => Err(usage(
-            "usage: herd hooks print|install|uninstall <claude|codex> [--dir PATH]",
+            "usage: bird hooks print|install|uninstall <claude|codex> [--dir PATH]",
         )),
     }
 }
 
-fn cmd_stop(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
-    let name = one_name(args, "usage: herd stop <name>")?;
+fn cmd_stop(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
+    let name = one_name(args, "usage: bird stop <name>")?;
     let runtime_dir = observe_runtime()?;
     let result = call(
         &runtime_dir,
@@ -651,14 +651,14 @@ fn cmd_stop(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
         return Ok(ok(result.to_string()));
     }
     let pid = result.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
-    Ok(ok(format!("name: {name}\npid: {pid}\nlifecycle: exited\nnote: the pane and its last screen are kept; herd resume, herd restart, or herd remove")))
+    Ok(ok(format!("name: {name}\npid: {pid}\nlifecycle: exited\nnote: the pane and its last screen are kept; bird resume, bird restart, or bird remove")))
 }
 
-/// `herd reattach <id|name>`: attach to a live pane. An exited pane prints
+/// `bird reattach <id|name>`: attach to a live pane. An exited pane prints
 /// its frozen last screen and how to start it again. `--json` never
 /// attaches: it prints the pane and its screen.
-fn cmd_reattach(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
-    const USAGE: &str = "usage: herd reattach <id|name> [--observe]";
+fn cmd_reattach(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
+    const USAGE: &str = "usage: bird reattach <id|name> [--observe]";
     let observe = args.contains(&"--observe");
     let rest: Vec<&str> = args.iter().copied().filter(|a| *a != "--observe").collect();
     let key = one_name(&rest, USAGE)?;
@@ -711,17 +711,17 @@ fn cmd_reattach(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
     };
     lines.push(String::new());
     lines.push(format!(
-        "[herd: {name} exited{code}. herd resume {name} · herd restart {name} · herd remove {name}]"
+        "[bird: {name} exited{code}. bird resume {name} · bird restart {name} · bird remove {name}]"
     ));
     Ok(ok(lines.join("\n")))
 }
 
-/// `herd resume` and `herd restart`.
-fn cmd_relaunch(args: &[&str], json_out: bool, resume: bool) -> Result<Outcome, HerdError> {
+/// `bird resume` and `bird restart`.
+fn cmd_relaunch(args: &[&str], json_out: bool, resume: bool) -> Result<Outcome, BirdError> {
     let usage_text = if resume {
-        "usage: herd resume <id|name> [--stop]"
+        "usage: bird resume <id|name> [--stop]"
     } else {
-        "usage: herd restart <id|name> [--stop]"
+        "usage: bird restart <id|name> [--stop]"
     };
     let stop = args.contains(&"--stop");
     let rest: Vec<&str> = args.iter().copied().filter(|a| *a != "--stop").collect();
@@ -756,8 +756,8 @@ fn format_launch(result: &Value) -> String {
     )
 }
 
-fn cmd_remove(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
-    const USAGE: &str = "usage: herd remove <name> [--stop]";
+fn cmd_remove(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
+    const USAGE: &str = "usage: bird remove <name> [--stop]";
     let stop = args.contains(&"--stop");
     let rest: Vec<&str> = args.iter().copied().filter(|a| *a != "--stop").collect();
     let name = one_name(&rest, USAGE)?;
@@ -774,27 +774,27 @@ fn cmd_remove(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
     Ok(ok(format!("name: {name}\nremoved: true")))
 }
 
-fn cmd_daemon(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+fn cmd_daemon(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     let action = args.first().copied().unwrap_or("");
     if args.len() > 1 {
-        return Err(usage("usage: herd daemon start|stop|restart|status"));
+        return Err(usage("usage: bird daemon start|stop|restart|status"));
     }
     match action {
         "start" => daemon_start(json_out),
         "stop" => daemon_stop(json_out),
         "restart" => daemon_restart(json_out),
         "status" => daemon_status(json_out),
-        _ => Err(usage("usage: herd daemon start|stop|restart|status")),
+        _ => Err(usage("usage: bird daemon start|stop|restart|status")),
     }
 }
 
-fn daemon_start(json_out: bool) -> Result<Outcome, HerdError> {
+fn daemon_start(json_out: bool) -> Result<Outcome, BirdError> {
     let runtime_dir = prepared_runtime()?;
     client::ensure_daemon(&runtime_dir)?;
     status_from_hello(&runtime_dir, json_out, false)
 }
 
-fn daemon_stop(json_out: bool) -> Result<Outcome, HerdError> {
+fn daemon_stop(json_out: bool) -> Result<Outcome, BirdError> {
     let runtime_dir = runtime::runtime_dir()?;
     match call(&runtime_dir, "daemon.stop", json!({}), Duration::from_secs(10)) {
         Ok(_) => {
@@ -813,7 +813,7 @@ fn daemon_stop(json_out: bool) -> Result<Outcome, HerdError> {
     Ok(ok(format!("status: stopped\nsocket: {}", socket.display())))
 }
 
-/// One pane to start again after a restart of an older herdd that does not
+/// One pane to start again after a restart of an older birdd that does not
 /// know `daemon.restart`.
 struct Relaunch {
     name: String,
@@ -822,10 +822,10 @@ struct Relaunch {
     session: String,
 }
 
-/// `herd daemon restart`: stop herdd (its panes stop too), start the
-/// on-disk herdd, and bring back every pane that was live, resuming the
+/// `bird daemon restart`: stop birdd (its panes stop too), start the
+/// on-disk birdd, and bring back every pane that was live, resuming the
 /// agent's conversation where a session id is known. Never run on its own.
-fn daemon_restart(json_out: bool) -> Result<Outcome, HerdError> {
+fn daemon_restart(json_out: bool) -> Result<Outcome, BirdError> {
     if !config::is_enabled() {
         return Err(config::disabled_error());
     }
@@ -837,12 +837,17 @@ fn daemon_restart(json_out: bool) -> Result<Outcome, HerdError> {
         match call(&runtime_dir, "daemon.restart", json!({}), Duration::from_secs(10)) {
             Ok(_) => {}
             Err(err) if err.message == "unknown method" => {
-                legacy = legacy_plan(&runtime_dir)?;
+                legacy = legacy_plan(&runtime::socket_path(&runtime_dir))?;
                 call(&runtime_dir, "daemon.stop", json!({}), Duration::from_secs(10))?;
             }
             Err(err) => return Err(err),
         }
-        wait_daemon_gone(&runtime_dir, old_pid)?;
+        wait_daemon_gone(&runtime::socket_path(&runtime_dir), old_pid)?;
+    } else if let Some((sock, old_pid)) = legacy_daemon() {
+        // A herdd from before the rename: move its live agents over.
+        legacy = legacy_plan(&sock)?;
+        client::call_socket(&sock, "daemon.stop", json!({}), Duration::from_secs(10))?;
+        wait_daemon_gone(&sock, old_pid)?;
     }
     client::ensure_daemon(&runtime_dir)?;
     let mut failed = Vec::new();
@@ -896,9 +901,9 @@ fn daemon_restart(json_out: bool) -> Result<Outcome, HerdError> {
     Ok(ok(lines.join("\n")))
 }
 
-/// What an older herdd can tell us about its live panes before it stops.
-fn legacy_plan(runtime_dir: &Path) -> Result<Vec<Relaunch>, HerdError> {
-    let list = call(runtime_dir, "pane.list", json!({}), Duration::from_secs(10))?;
+/// What an older birdd can tell us about its live panes before it stops.
+fn legacy_plan(sock: &Path) -> Result<Vec<Relaunch>, BirdError> {
+    let list = client::call_socket(sock, "pane.list", json!({}), Duration::from_secs(10))?;
     let mut out = Vec::new();
     for pane in list.get("panes").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
         if pane.get("lifecycle").and_then(|v| v.as_str()) == Some("exited") {
@@ -907,7 +912,7 @@ fn legacy_plan(runtime_dir: &Path) -> Result<Vec<Relaunch>, HerdError> {
         let Some(name) = pane.get("name").and_then(|v| v.as_str()) else {
             continue;
         };
-        let Ok(info) = call(runtime_dir, "pane.get", json!({"name": name}), Duration::from_secs(10))
+        let Ok(info) = client::call_socket(sock, "pane.get", json!({"name": name}), Duration::from_secs(10))
         else {
             continue;
         };
@@ -932,20 +937,30 @@ fn legacy_plan(runtime_dir: &Path) -> Result<Vec<Relaunch>, HerdError> {
 
 /// Wait until the old daemon no longer answers and its process is gone, so
 /// the new one can take the runtime lock.
-fn wait_daemon_gone(runtime_dir: &Path, pid: u32) -> Result<(), HerdError> {
+fn wait_daemon_gone(sock: &Path, pid: u32) -> Result<(), BirdError> {
     let start = std::time::Instant::now();
     while start.elapsed() < Duration::from_secs(60) {
-        let answering = client::try_hello(runtime_dir).is_ok();
+        let answering =
+            client::call_socket(sock, "hello", json!({}), Duration::from_millis(300)).is_ok();
         let alive = pid > 0 && unsafe { libc::kill(pid as i32, 0) } == 0;
         if !answering && !alive {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(50));
     }
-    Err(HerdError::new(code::TIMEOUT, "the old herdd did not stop"))
+    Err(BirdError::new(code::TIMEOUT, "the old birdd did not stop"))
 }
 
-/// True when the herdd binary on disk is newer than the running daemon.
+/// A herdd from before the rename that still answers: its socket and pid.
+fn legacy_daemon() -> Option<(std::path::PathBuf, u32)> {
+    let sock = runtime::legacy_socket()?;
+    let hello = client::call_socket(&sock, "hello", json!({}), Duration::from_millis(300)).ok()?;
+    Some((sock, client::daemon_pid_from_hello(&hello).unwrap_or(0)))
+}
+
+const LEGACY_NOTE: &str = "a herdd from before the rename to Bird is still running; `bird daemon restart` moves its agents to birdd";
+
+/// True when the birdd binary on disk is newer than the running daemon.
 pub fn binary_newer(binary_mtime_sec: u64, daemon_start_sec: u64) -> bool {
     daemon_start_sec != 0 && binary_mtime_sec > daemon_start_sec
 }
@@ -954,7 +969,7 @@ fn daemon_outdated(pid: u32) -> bool {
     let Some(info) = crate::ancestry::proc_info(pid as i32) else {
         return false;
     };
-    let Ok(path) = runtime::sibling_herdd() else {
+    let Ok(path) = runtime::sibling_birdd() else {
         return false;
     };
     let mtime = std::fs::metadata(path)
@@ -966,14 +981,14 @@ fn daemon_outdated(pid: u32) -> bool {
     binary_newer(mtime, info.start_sec)
 }
 
-const OUTDATED_NOTE: &str = "herdd on disk is newer than the running daemon; run `herd daemon restart` to load it (agents restart and resume where possible)";
+const OUTDATED_NOTE: &str = "birdd on disk is newer than the running daemon; run `bird daemon restart` to load it (agents restart and resume where possible)";
 
-fn daemon_status(json_out: bool) -> Result<Outcome, HerdError> {
+fn daemon_status(json_out: bool) -> Result<Outcome, BirdError> {
     let runtime_dir = runtime::runtime_dir()?;
     status_from_hello(&runtime_dir, json_out, true)
 }
 
-fn status_from_hello(runtime_dir: &Path, json_out: bool, allow_stopped: bool) -> Result<Outcome, HerdError> {
+fn status_from_hello(runtime_dir: &Path, json_out: bool, allow_stopped: bool) -> Result<Outcome, BirdError> {
     let socket = runtime::socket_path(runtime_dir);
     match client::try_hello(runtime_dir) {
         Ok(hello) if client::protocol_ok(&hello) => {
@@ -998,9 +1013,9 @@ fn status_from_hello(runtime_dir: &Path, json_out: bool, allow_stopped: bool) ->
             }
             Ok(ok(text))
         }
-        Ok(_) => Err(HerdError::new(
+        Ok(_) => Err(BirdError::new(
             code::UNAVAILABLE,
-            "herdd speaks an unexpected protocol",
+            "birdd speaks an unexpected protocol",
         )),
         Err(_) if allow_stopped => {
             if json_out {
@@ -1021,9 +1036,9 @@ fn status_from_hello(runtime_dir: &Path, json_out: bool, allow_stopped: bool) ->
     }
 }
 
-fn cmd_enable(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+fn cmd_enable(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     if !args.is_empty() {
-        return Err(usage("usage: herd enable"));
+        return Err(usage("usage: bird enable"));
     }
     config::set_enabled(true)?;
     if json_out {
@@ -1032,13 +1047,13 @@ fn cmd_enable(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
     Ok(ok("enabled: true".to_string()))
 }
 
-fn cmd_disable(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+fn cmd_disable(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     if !args.is_empty() {
-        return Err(usage("usage: herd disable"));
+        return Err(usage("usage: bird disable"));
     }
     config::set_enabled(false)?;
     let daemon = daemon_label();
-    let note = "Herd is disabled for new work. Neovim will use herdr again.";
+    let note = "Bird is disabled for new work. Neovim will use herdr again.";
     if json_out {
         return Ok(ok(json!({
             "enabled": false,
@@ -1052,9 +1067,9 @@ fn cmd_disable(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
     )))
 }
 
-fn cmd_feature_status(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+fn cmd_feature_status(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     if !args.is_empty() {
-        return Err(usage("usage: herd status"));
+        return Err(usage("usage: bird status"));
     }
     let enabled = config::is_enabled();
     let runtime_dir = runtime::runtime_dir()?;
@@ -1063,9 +1078,9 @@ fn cmd_feature_status(args: &[&str], json_out: bool) -> Result<Outcome, HerdErro
     let running = match &hello {
         Ok(value) if client::protocol_ok(value) => true,
         Ok(_) => {
-            return Err(HerdError::new(
+            return Err(BirdError::new(
                 code::UNAVAILABLE,
-                "herdd speaks an unexpected protocol",
+                "birdd speaks an unexpected protocol",
             ))
         }
         Err(_) => false,
@@ -1084,6 +1099,9 @@ fn cmd_feature_status(args: &[&str], json_out: bool) -> Result<Outcome, HerdErro
                 .unwrap_or(0);
             body["pid"] = json!(pid);
             body["daemon_outdated"] = json!(daemon_outdated(pid));
+        }
+        if let Some((_, legacy_pid)) = legacy_daemon() {
+            body["legacy_daemon_pid"] = json!(legacy_pid);
         }
         return Ok(ok(body.to_string()));
     }
@@ -1105,6 +1123,9 @@ fn cmd_feature_status(args: &[&str], json_out: bool) -> Result<Outcome, HerdErro
             lines.push(format!("update: {OUTDATED_NOTE}"));
         }
     }
+    if legacy_daemon().is_some() {
+        lines.push(format!("legacy: {LEGACY_NOTE}"));
+    }
     lines.push(format!("socket: {}", socket.display()));
     Ok(ok(lines.join("\n")))
 }
@@ -1116,31 +1137,31 @@ fn daemon_label() -> &'static str {
     }
 }
 
-fn cmd_help(args: &[&str]) -> Result<Outcome, HerdError> {
+fn cmd_help(args: &[&str]) -> Result<Outcome, BirdError> {
     match args {
         [] => Ok(ok(help_text())),
         ["--agent"] => Ok(ok(include_str!("../AGENTS.md").to_string())),
-        _ => Err(usage("usage: herd help [--agent]")),
+        _ => Err(usage("usage: bird help [--agent]")),
     }
 }
 
-fn cmd_socket_path(args: &[&str]) -> Result<Outcome, HerdError> {
+fn cmd_socket_path(args: &[&str]) -> Result<Outcome, BirdError> {
     if !args.is_empty() {
-        return Err(usage("usage: herd socket-path"));
+        return Err(usage("usage: bird socket-path"));
     }
     let runtime_dir = runtime::runtime_dir()?;
     Ok(ok(runtime::socket_path(&runtime_dir).display().to_string()))
 }
 
-fn prepared_runtime() -> Result<std::path::PathBuf, HerdError> {
+fn prepared_runtime() -> Result<std::path::PathBuf, BirdError> {
     open_runtime(true)
 }
 
-fn observe_runtime() -> Result<std::path::PathBuf, HerdError> {
+fn observe_runtime() -> Result<std::path::PathBuf, BirdError> {
     open_runtime(false)
 }
 
-fn open_runtime(new_work: bool) -> Result<std::path::PathBuf, HerdError> {
+fn open_runtime(new_work: bool) -> Result<std::path::PathBuf, BirdError> {
     let enabled = config::is_enabled();
     if new_work && !enabled {
         return Err(config::disabled_error());
@@ -1152,7 +1173,7 @@ fn open_runtime(new_work: bool) -> Result<std::path::PathBuf, HerdError> {
     Ok(runtime_dir)
 }
 
-fn one_name<'a>(args: &[&'a str], usage_text: &str) -> Result<&'a str, HerdError> {
+fn one_name<'a>(args: &[&'a str], usage_text: &str) -> Result<&'a str, BirdError> {
     if args.len() != 1 {
         return Err(usage(usage_text));
     }
@@ -1160,17 +1181,17 @@ fn one_name<'a>(args: &[&'a str], usage_text: &str) -> Result<&'a str, HerdError
     Ok(args[0])
 }
 
-fn validate_name(name: &str) -> Result<(), HerdError> {
+fn validate_name(name: &str) -> Result<(), BirdError> {
     if name::validate(name) {
         Ok(())
     } else {
-        Err(HerdError::new(code::INVALID_NAME, "invalid pane name"))
+        Err(BirdError::new(code::INVALID_NAME, "invalid pane name"))
     }
 }
 
-fn parse_u64(text: &str, label: &str) -> Result<u64, HerdError> {
+fn parse_u64(text: &str, label: &str) -> Result<u64, BirdError> {
     text.parse::<u64>().map_err(|_| {
-        HerdError::new(code::INVALID_REQUEST, format!("{label} must be a number"))
+        BirdError::new(code::INVALID_REQUEST, format!("{label} must be a number"))
     })
 }
 
@@ -1242,8 +1263,8 @@ fn ok(text: String) -> Outcome {
     Outcome { text, exit: 0 }
 }
 
-fn usage(message: &str) -> HerdError {
-    HerdError::new(code::INVALID_REQUEST, message)
+fn usage(message: &str) -> BirdError {
+    BirdError::new(code::INVALID_REQUEST, message)
 }
 
 fn json_flag(args: &[String]) -> bool {
@@ -1293,51 +1314,51 @@ fn split_double_dash(args: &[String]) -> (Vec<String>, &[String], bool) {
 
 fn help_text() -> String {
     "\
-herd — headless agent panes
+bird — headless agent panes
 
-Herd is off until `herd enable`.
+Bird is off until `bird enable`.
 
-  herd enable
-  herd disable
-  herd status
-  herd run <name> [--cwd PATH] -- <cmd> [args...]
-  herd run --name <name> [--cwd PATH] -- <cmd> [args...]
-  herd rename <old> <new>
-  herd list
-  herd get <name>
-  herd read <name> [--lines N] [--history] [--screen]
-  herd attach <name> [--observe] [--cols N --rows N]
-  herd send <name> -- <text>
-  herd prompt <name> [--wait] [--until STATE] [--timeout MS] <text>
-  herd keys <name> <KEY>...
-  herd wait <name> [--until STATE] [--timeout MS]
-  herd seen <name> [--id N]
-  herd seen --all
-  herd config
-  herd config sounds on|off
-  herd config notifications on|off
-  herd hook <claude|codex>
-  herd hooks print|install|uninstall <claude|codex> [--dir PATH]
-  herd stop <id|name>                 (alias: exit)
-  herd reattach <id|name> [--observe]
-  herd resume <id|name> [--stop]
-  herd restart <id|name> [--stop]
-  herd remove <id|name> [--stop]
-  herd daemon start|stop|restart|status
-  herd socket-path
-  herd help --agent
+  bird enable
+  bird disable
+  bird status
+  bird run <name> [--cwd PATH] -- <cmd> [args...]
+  bird run --name <name> [--cwd PATH] -- <cmd> [args...]
+  bird rename <old> <new>
+  bird list
+  bird get <name>
+  bird read <name> [--lines N] [--history] [--screen]
+  bird attach <name> [--observe] [--cols N --rows N]
+  bird send <name> -- <text>
+  bird prompt <name> [--wait] [--until STATE] [--timeout MS] <text>
+  bird keys <name> <KEY>...
+  bird wait <name> [--until STATE] [--timeout MS]
+  bird seen <name> [--id N]
+  bird seen --all
+  bird config
+  bird config sounds on|off
+  bird config notifications on|off
+  bird hook <claude|codex>
+  bird hooks print|install|uninstall <claude|codex> [--dir PATH]
+  bird stop <id|name>                 (alias: exit)
+  bird reattach <id|name> [--observe]
+  bird resume <id|name> [--stop]
+  bird restart <id|name> [--stop]
+  bird remove <id|name> [--stop]
+  bird daemon start|stop|restart|status
+  bird socket-path
+  bird help --agent
 
-Commands accept --json. Herd stays off until `herd enable`.
+Commands accept --json. Bird stays off until `bird enable`.
 Activity comes from hooks at high confidence. Without hooks it comes from
 the pane's screen at medium confidence: working (an \"esc to interrupt\" line
 or a moving screen), blocked (an approval or yes/no prompt: waiting for
 input), or idle (a still screen). The screen never reports done.
 wait and prompt --wait understand exited, quiet, running, working, idle,
 blocked, and done. `idle` also matches `done`. Pass the completion_id you
-observed to `herd seen <name> --id N` so a newer completion is not cleared. `herd hook` prints nothing, exits 0, and does not start herdd.
+observed to `bird seen <name> --id N` so a newer completion is not cleared. `bird hook` prints nothing, exits 0, and does not start birdd.
 install and uninstall require --dir.
-Sounds and notifications are off until `herd config sounds on` or
-`herd config notifications on`, even after `herd enable`. They fire when a
+Sounds and notifications are off until `bird config sounds on` or
+`bird config notifications on`, even after `bird enable`. They fire when a
 live pane becomes done or blocked, and show only the pane name and state.
 attach streams the pane's live screen, with color, on this terminal and
 forwards your keys to it. One writable attach per pane; --observe watches
@@ -1354,9 +1375,9 @@ unless --stop. remove drops a pane from the list; --stop stops a live one
 first.
 A stopped daemon does not keep the process or the screen. Panes from an
 earlier daemon come back as exited, with their launch command, so they can
-be resumed or restarted. daemon restart stops herdd and its panes, starts
-the herdd on disk, and resumes every pane that was live. status says when
-the herdd on disk is newer than the running one; Herd never restarts itself.
+be resumed or restarted. daemon restart stops birdd and its panes, starts
+the birdd on disk, and resumes every pane that was live. status says when
+the birdd on disk is newer than the running one; Bird never restarts itself.
 "
     .to_string()
 }

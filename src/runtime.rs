@@ -1,9 +1,9 @@
 //! Runtime directory and Unix-socket paths.
 //!
 //! The directory must be a real directory (not a symlink) owned by this user
-//! and mode `0700`. The socket is `herd.sock`.
+//! and mode `0700`. The socket is `bird.sock`.
 
-use crate::error::{code, HerdError};
+use crate::error::{code, BirdError};
 use std::env;
 use std::fs;
 use std::io;
@@ -13,10 +13,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const SOCKET_NAME: &str = "herd.sock";
-pub const LOCK_NAME: &str = "herdd.lock";
-pub const LOG_NAME: &str = "herdd.log";
-pub const ERR_NAME: &str = "herdd.err";
+pub const SOCKET_NAME: &str = "bird.sock";
+pub const LOCK_NAME: &str = "birdd.lock";
+pub const LOG_NAME: &str = "birdd.log";
+pub const ERR_NAME: &str = "birdd.err";
 
 pub fn absolute(path: &Path) -> io::Result<PathBuf> {
     if path.is_absolute() {
@@ -27,25 +27,38 @@ pub fn absolute(path: &Path) -> io::Result<PathBuf> {
 }
 
 /// Resolve the runtime directory. Does not create it.
-pub fn runtime_dir() -> Result<PathBuf, HerdError> {
-    if let Some(value) = env::var_os("HERD_RUNTIME_DIR") {
+pub fn runtime_dir() -> Result<PathBuf, BirdError> {
+    if let Some(value) = env::var_os("BIRD_RUNTIME_DIR") {
         if value.is_empty() {
-            return Err(HerdError::new(
+            return Err(BirdError::new(
                 code::UNAVAILABLE,
-                "HERD_RUNTIME_DIR is empty",
+                "BIRD_RUNTIME_DIR is empty",
             ));
         }
         return absolute(&PathBuf::from(value)).map_err(|_| {
-            HerdError::new(code::UNAVAILABLE, "runtime directory is not usable")
+            BirdError::new(code::UNAVAILABLE, "runtime directory is not usable")
         });
     }
     let base = darwin_user_temp().map_err(|_| {
-        HerdError::new(
+        BirdError::new(
             code::UNAVAILABLE,
             "user temp directory is not available",
         )
     })?;
-    Ok(base.join("herd"))
+    Ok(base.join("bird"))
+}
+
+/// The socket of a herdd from before the rename to Bird, so its agents can
+/// be moved over. Only with the default runtime directory (or an explicit
+/// `HERD_RUNTIME_DIR`): a `BIRD_RUNTIME_DIR` override never reaches it.
+pub fn legacy_socket() -> Option<PathBuf> {
+    if let Some(value) = env::var_os("HERD_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        return absolute(&PathBuf::from(value)).ok().map(|dir| dir.join("herd.sock"));
+    }
+    if env::var_os("BIRD_RUNTIME_DIR").is_some() {
+        return None;
+    }
+    darwin_user_temp().ok().map(|base| base.join("herd").join("herd.sock"))
 }
 
 pub fn socket_path(runtime: &Path) -> PathBuf {
@@ -94,13 +107,13 @@ fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
 }
 
 /// Create or tighten the runtime directory. Rejects symlinks and other owners.
-pub fn ensure_runtime_dir(path: &Path) -> Result<(), HerdError> {
+pub fn ensure_runtime_dir(path: &Path) -> Result<(), BirdError> {
     match lstat_kind(path) {
-        Ok(NodeKind::Symlink) => Err(HerdError::new(
+        Ok(NodeKind::Symlink) => Err(BirdError::new(
             code::UNAVAILABLE,
             "runtime directory rejected: symlink",
         )),
-        Ok(NodeKind::Other) => Err(HerdError::new(
+        Ok(NodeKind::Other) => Err(BirdError::new(
             code::UNAVAILABLE,
             "runtime directory rejected: not a directory",
         )),
@@ -143,14 +156,14 @@ fn lstat_kind(path: &Path) -> io::Result<NodeKind> {
     }
 }
 
-fn runtime_io(err: io::Error) -> HerdError {
+fn runtime_io(err: io::Error) -> BirdError {
     let reason = match err.raw_os_error() {
         Some(libc::ELOOP) => "symlink",
         Some(libc::ENOTDIR) => "not a directory",
         Some(libc::EPERM) | Some(libc::EACCES) => "permission denied",
         _ => "rejected",
     };
-    HerdError::new(
+    BirdError::new(
         code::UNAVAILABLE,
         format!("runtime directory rejected: {reason}"),
     )
@@ -168,7 +181,7 @@ fn open_dir_nofollow(path: &Path) -> io::Result<DirFd> {
     Ok(DirFd(unsafe { OwnedFd::from_raw_fd(fd) }))
 }
 
-fn check_dir_fd(dir: DirFd) -> Result<(), HerdError> {
+fn check_dir_fd(dir: DirFd) -> Result<(), BirdError> {
     let fd = dir.0.as_raw_fd();
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::fstat(fd, &mut st) };
@@ -176,20 +189,20 @@ fn check_dir_fd(dir: DirFd) -> Result<(), HerdError> {
         return Err(runtime_io(io::Error::last_os_error()));
     }
     if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "runtime directory rejected: symlink",
         ));
     }
     if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "runtime directory rejected: not a directory",
         ));
     }
     let uid = unsafe { libc::geteuid() };
     if st.st_uid != uid {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "runtime directory rejected: owner",
         ));
@@ -201,7 +214,7 @@ fn check_dir_fd(dir: DirFd) -> Result<(), HerdError> {
         }
         let mut st2: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(fd, &mut st2) } != 0 || (st2.st_mode & 0o777) != 0o700 {
-            return Err(HerdError::new(
+            return Err(BirdError::new(
                 code::UNAVAILABLE,
                 "runtime directory rejected: mode",
             ));
@@ -233,34 +246,34 @@ pub fn try_lock(runtime: &Path) -> io::Result<Option<std::fs::File>> {
     Ok(Some(file))
 }
 
-pub fn sibling_herdd() -> Result<PathBuf, HerdError> {
+pub fn sibling_birdd() -> Result<PathBuf, BirdError> {
     let exe = env::current_exe().map_err(|_| {
-        HerdError::new(code::UNAVAILABLE, "cannot locate the herd binary")
+        BirdError::new(code::UNAVAILABLE, "cannot locate the bird binary")
     })?;
     let dir = exe.parent().ok_or_else(|| {
-        HerdError::new(code::UNAVAILABLE, "cannot locate the herd binary")
+        BirdError::new(code::UNAVAILABLE, "cannot locate the bird binary")
     })?;
-    let path = dir.join("herdd");
+    let path = dir.join("birdd");
     if !path.is_file() {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
-            "sibling herdd is not next to herd",
+            "sibling birdd is not next to bird",
         ));
     }
     Ok(path)
 }
 
-/// Spawn the sibling daemon. The parent process of `herdd` exits after detach;
+/// Spawn the sibling daemon. The parent process of `birdd` exits after detach;
 /// this function does not wait for the socket.
-pub fn spawn_sibling(runtime: &Path) -> Result<std::process::Child, HerdError> {
-    let herdd = sibling_herdd()?;
-    Command::new(herdd)
-        .env("HERD_RUNTIME_DIR", runtime)
+pub fn spawn_sibling(runtime: &Path) -> Result<std::process::Child, BirdError> {
+    let birdd = sibling_birdd()?;
+    Command::new(birdd)
+        .env("BIRD_RUNTIME_DIR", runtime)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|_| HerdError::new(code::UNAVAILABLE, "could not start herdd"))
+        .map_err(|_| BirdError::new(code::UNAVAILABLE, "could not start birdd"))
 }
 
 #[cfg(test)]
@@ -275,7 +288,7 @@ mod tests {
     #[test]
     fn creates_a_private_directory() {
         let tmp = std::env::temp_dir().join(format!(
-            "herd-rt-{}-{}",
+            "bird-rt-{}-{}",
             std::process::id(),
             unique()
         ));
@@ -288,7 +301,7 @@ mod tests {
     #[test]
     fn tightens_a_loose_directory() {
         let tmp = std::env::temp_dir().join(format!(
-            "herd-rt-loose-{}-{}",
+            "bird-rt-loose-{}-{}",
             std::process::id(),
             unique()
         ));
@@ -303,7 +316,7 @@ mod tests {
     #[test]
     fn rejects_a_symlink() {
         let base = std::env::temp_dir().join(format!(
-            "herd-rt-link-{}-{}",
+            "bird-rt-link-{}-{}",
             std::process::id(),
             unique()
         ));
@@ -322,7 +335,7 @@ mod tests {
     #[test]
     fn rejects_a_file() {
         let path = std::env::temp_dir().join(format!(
-            "herd-rt-file-{}-{}",
+            "bird-rt-file-{}-{}",
             std::process::id(),
             unique()
         ));

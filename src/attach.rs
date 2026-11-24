@@ -1,4 +1,4 @@
-//! `herd attach`: one pane's PTY over the existing local socket.
+//! `bird attach`: one pane's PTY over the existing local socket.
 //!
 //! Handshake: the client sends one normal JSON request line,
 //! `{"id":1,"method":"pane.attach","params":{"name":N,"mode":"write"|"observe","cols":C,"rows":R}}`.
@@ -14,7 +14,7 @@
 //! Closing the socket also detaches. The pane's process keeps running.
 
 use crate::client;
-use crate::error::{code, HerdError};
+use crate::error::{code, BirdError};
 use crate::protocol::{self, MAX_REQUEST_BYTES};
 use crate::runtime;
 use serde_json::{json, Value};
@@ -33,7 +33,7 @@ pub const MAX_FRAME: usize = u16::MAX as usize;
 /// turned on (alternate screen, hidden cursor, mouse and focus reports,
 /// bracketed paste, application cursor keys and keypad) do not outlive it.
 pub const TERMINAL_RESET: &[u8] = b"\x1b[0m\x1b[?1049l\x1b[?25h\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>";
-/// How long `herd attach` retries while another writable attach is closing.
+/// How long `bird attach` retries while another writable attach is closing.
 const BUSY_RETRY: Duration = Duration::from_millis(1500);
 
 pub fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
@@ -161,7 +161,7 @@ pub struct Options<'a> {
 
 /// Run an attach on this process's stdin/stdout until detach. Returns the
 /// process exit code.
-pub fn run(runtime_dir: &Path, opts: &Options) -> Result<i32, HerdError> {
+pub fn run(runtime_dir: &Path, opts: &Options) -> Result<i32, BirdError> {
     install_handler(libc::SIGWINCH, on_winch);
     install_handler(libc::SIGTERM, on_quit);
     install_handler(libc::SIGHUP, on_quit);
@@ -277,9 +277,9 @@ fn end_note(runtime_dir: &Path, name: &str) -> String {
                 .and_then(|v| v.as_i64())
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "-".into());
-            format!("\r\n[herd: {name} exited, code {code}]\r\n")
+            format!("\r\n[bird: {name} exited, code {code}]\r\n")
         }
-        _ => "\r\n[herd: attach ended]\r\n".to_string(),
+        _ => "\r\n[bird: attach ended]\r\n".to_string(),
     }
 }
 
@@ -287,7 +287,7 @@ fn handshake_with_retry(
     runtime_dir: &Path,
     opts: &Options,
     size: Option<(u16, u16)>,
-) -> Result<(UnixStream, Vec<u8>), HerdError> {
+) -> Result<(UnixStream, Vec<u8>), BirdError> {
     let start = Instant::now();
     loop {
         match handshake(runtime_dir, opts, size) {
@@ -305,16 +305,16 @@ fn handshake(
     runtime_dir: &Path,
     opts: &Options,
     size: Option<(u16, u16)>,
-) -> Result<(UnixStream, Vec<u8>), HerdError> {
+) -> Result<(UnixStream, Vec<u8>), BirdError> {
     let path = runtime::socket_path(runtime_dir);
     let mut stream = UnixStream::connect(&path)
-        .map_err(|_| HerdError::new(code::UNAVAILABLE, "herdd is not running"))?;
+        .map_err(|_| BirdError::new(code::UNAVAILABLE, "birdd is not running"))?;
     let self_uid = unsafe { libc::geteuid() };
     let mut uid = 0u32;
     let mut gid = 0u32;
     let cred = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } == 0;
     if !protocol::authorize_peer(cred, uid, self_uid) {
-        return Err(HerdError::new(code::PEER_REJECTED, "daemon peer uid rejected"));
+        return Err(BirdError::new(code::PEER_REJECTED, "daemon peer uid rejected"));
     }
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -327,14 +327,14 @@ fn handshake(
         params["rows"] = json!(rows);
     }
     let mut line = serde_json::to_vec(&json!({"id": 1, "method": "pane.attach", "params": params}))
-        .map_err(|_| HerdError::new(code::INVALID_REQUEST, "could not encode the request"))?;
+        .map_err(|_| BirdError::new(code::INVALID_REQUEST, "could not encode the request"))?;
     line.push(b'\n');
     if line.len() > MAX_REQUEST_BYTES {
-        return Err(HerdError::new(code::TOO_LARGE, "request is too large"));
+        return Err(BirdError::new(code::TOO_LARGE, "request is too large"));
     }
     stream
         .write_all(&line)
-        .map_err(|_| HerdError::new(code::UNAVAILABLE, "could not write to herdd"))?;
+        .map_err(|_| BirdError::new(code::UNAVAILABLE, "could not write to birdd"))?;
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let index = loop {
@@ -342,22 +342,22 @@ fn handshake(
             break index;
         }
         if buf.len() > MAX_REQUEST_BYTES {
-            return Err(HerdError::new(code::TOO_LARGE, "reply is too large"));
+            return Err(BirdError::new(code::TOO_LARGE, "reply is too large"));
         }
         match stream.read(&mut tmp) {
-            Ok(0) => return Err(HerdError::new(code::UNAVAILABLE, "herdd closed the socket")),
+            Ok(0) => return Err(BirdError::new(code::UNAVAILABLE, "birdd closed the socket")),
             Ok(n) => buf.extend_from_slice(&tmp[..n]),
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return Err(HerdError::new(code::TIMEOUT, "timed out")),
+            Err(_) => return Err(BirdError::new(code::TIMEOUT, "timed out")),
         }
     };
     let leftover = buf.split_off(index + 1);
     let reply: Value = serde_json::from_slice(&buf)
-        .map_err(|_| HerdError::new(code::UNAVAILABLE, "malformed response"))?;
+        .map_err(|_| BirdError::new(code::UNAVAILABLE, "malformed response"))?;
     if let Some(err) = reply.get("error") {
         let name = err.get("code").and_then(|v| v.as_str()).unwrap_or("");
         let message = err.get("message").and_then(|v| v.as_str()).unwrap_or("attach failed");
-        return Err(HerdError::new(client::static_code(name), message));
+        return Err(BirdError::new(client::static_code(name), message));
     }
     let _ = stream.set_read_timeout(None);
     Ok((stream, leftover))

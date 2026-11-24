@@ -1,6 +1,6 @@
 //! Headless agent-pane supervisor.
 //!
-//! `herdd` owns each pane's PTY and screen. `herd` is the local client.
+//! `birdd` owns each pane's PTY and screen. `bird` is the local client.
 //! Request/response over a same-uid Unix socket.
 
 // `serde` is the framework `serde_json` uses for the socket messages.
@@ -32,4 +32,4 @@ pub mod runtime;
 pub mod spool;
 pub mod vt;
 
-pub use error::HerdError;
+pub use error::BirdError;

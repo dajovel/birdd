@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 static GUARD_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct Guard {
-    herd: PathBuf,
+    bird: PathBuf,
     dir: PathBuf,
     config_home: PathBuf,
     data_home: PathBuf,
@@ -33,7 +33,7 @@ impl Guard {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base = std::env::temp_dir().join(format!("herd-m1-{nanos}-{n}"));
+        let base = std::env::temp_dir().join(format!("bird-m1-{nanos}-{n}"));
         let dir = base.join("rt");
         let config_home = base.join("cfg");
         let data_home = base.join("data");
@@ -41,7 +41,7 @@ impl Guard {
         fs::create_dir_all(&config_home).unwrap();
         fs::create_dir_all(&data_home).unwrap();
         Self {
-            herd: PathBuf::from(env!("CARGO_BIN_EXE_herd")),
+            bird: PathBuf::from(env!("CARGO_BIN_EXE_bird")),
             dir,
             config_home,
             data_home,
@@ -49,8 +49,8 @@ impl Guard {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(&self.herd);
-        cmd.env("HERD_RUNTIME_DIR", &self.dir);
+        let mut cmd = Command::new(&self.bird);
+        cmd.env("BIRD_RUNTIME_DIR", &self.dir);
         cmd.env("XDG_CONFIG_HOME", &self.config_home);
         cmd.env("XDG_DATA_HOME", &self.data_home);
         cmd
@@ -72,7 +72,7 @@ impl Drop for Guard {
 }
 
 fn helper() -> &'static str {
-    env!("CARGO_BIN_EXE_herd_m1_helper")
+    env!("CARGO_BIN_EXE_bird_m1_helper")
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -145,7 +145,7 @@ fn run_list_read_send_stop_and_cli_exit_leaves_the_pane() {
             .output()
             .unwrap(),
     );
-    let _ = wait_read(&guard, "pane", "HERD_M1_READY");
+    let _ = wait_read(&guard, "pane", "BIRD_M1_READY");
 
     let listed = must(guard.command().args(["list", "--json"]).output().unwrap());
     let panes = json_stdout(&listed);
@@ -170,8 +170,8 @@ fn run_list_read_send_stop_and_cli_exit_leaves_the_pane() {
         .unwrap();
     assert_eq!(again_pid, pid);
 
-    let screen = wait_read(&guard, "pane", "HERD_M1_READY");
-    assert!(screen.contains("HERD_M1_READY"));
+    let screen = wait_read(&guard, "pane", "BIRD_M1_READY");
+    assert!(screen.contains("BIRD_M1_READY"));
 
     let token = "TOKENM1SEND";
     must(
@@ -242,7 +242,7 @@ fn runtime_dir_and_socket_are_private() {
     assert_eq!(status["status"], "running");
     assert!(status["pid"].as_u64().unwrap() > 1);
     let socket = status["socket"].as_str().unwrap();
-    assert!(socket.ends_with("herd.sock"));
+    assert!(socket.ends_with("bird.sock"));
     assert_eq!(mode_of(Path::new(socket)), 0o600);
     assert_eq!(mode_of(&guard.dir), 0o700);
 
@@ -262,7 +262,7 @@ fn runtime_dir_and_socket_are_private() {
 #[test]
 fn symlink_runtime_dir_is_rejected() {
     let base = std::env::temp_dir().join(format!(
-        "herd-m1-link-{}",
+        "bird-m1-link-{}",
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -277,26 +277,26 @@ fn symlink_runtime_dir_is_rejected() {
     let data = base.join("data");
     fs::create_dir(&config).unwrap();
     fs::create_dir(&data).unwrap();
-    let herd = PathBuf::from(env!("CARGO_BIN_EXE_herd"));
-    let enable = Command::new(&herd)
+    let bird = PathBuf::from(env!("CARGO_BIN_EXE_bird"));
+    let enable = Command::new(&bird)
         .env("XDG_CONFIG_HOME", &config)
         .env("XDG_DATA_HOME", &data)
-        .env("HERD_RUNTIME_DIR", &real)
+        .env("BIRD_RUNTIME_DIR", &real)
         .args(["enable"])
         .output()
         .unwrap();
     assert!(success(&enable), "{}", explain(&enable));
-    let output = Command::new(&herd)
+    let output = Command::new(&bird)
         .env("XDG_CONFIG_HOME", &config)
         .env("XDG_DATA_HOME", &data)
-        .env("HERD_RUNTIME_DIR", &link)
+        .env("BIRD_RUNTIME_DIR", &link)
         .args(["daemon", "start"])
         .output()
         .unwrap();
-    let _ = Command::new(&herd)
+    let _ = Command::new(&bird)
         .env("XDG_CONFIG_HOME", &config)
         .env("XDG_DATA_HOME", &data)
-        .env("HERD_RUNTIME_DIR", &real)
+        .env("BIRD_RUNTIME_DIR", &real)
         .args(["daemon", "stop"])
         .output();
     let _ = fs::remove_dir_all(&base);
@@ -325,12 +325,12 @@ fn logs_omit_send_text_and_argv() {
             .unwrap(),
     );
     let _ = wait_read(&guard, "logpane", token);
-    let log = fs::read_to_string(guard.dir.join("herdd.log")).expect("log missing");
+    let log = fs::read_to_string(guard.dir.join("birdd.log")).expect("log missing");
     assert!(log.contains("event=pane_spawn"), "{log}");
     assert!(log.contains("event=pane_send"), "{log}");
     assert!(!log.contains(token), "send text leaked into the log:\n{log}");
     assert!(!log.contains(arg), "argv leaked into the log:\n{log}");
-    assert!(!log.contains("HERD_M1_READY"), "screen text leaked into the log:\n{log}");
+    assert!(!log.contains("BIRD_M1_READY"), "screen text leaked into the log:\n{log}");
 }
 
 #[test]
@@ -367,7 +367,7 @@ fn prompt_keys_and_wait_cover_the_milestone_subset() {
             .output()
             .unwrap(),
     );
-    let _ = wait_read(&guard, "p", "HERD_M1_READY");
+    let _ = wait_read(&guard, "p", "BIRD_M1_READY");
     let quiet = must(
         guard
             .command()
@@ -416,7 +416,7 @@ fn assert_disabled(output: &Output) {
 #[test]
 fn fresh_install_stays_off_and_does_not_bind_a_socket() {
     let guard = Guard::bare();
-    let socket = guard.dir.join("herd.sock");
+    let socket = guard.dir.join("bird.sock");
     let status = must(guard.command().args(["status"]).output().unwrap());
     let status_text = text(&status.stdout);
     assert!(status_text.contains("enabled: false"), "{status_text}");
@@ -461,9 +461,9 @@ fn fresh_install_stays_off_and_does_not_bind_a_socket() {
     );
     assert!(!socket.exists(), "disabled start created a socket");
 
-    let herdd = PathBuf::from(env!("CARGO_BIN_EXE_herdd"));
-    let direct = Command::new(&herdd)
-        .env("HERD_RUNTIME_DIR", &guard.dir)
+    let birdd = PathBuf::from(env!("CARGO_BIN_EXE_birdd"));
+    let direct = Command::new(&birdd)
+        .env("BIRD_RUNTIME_DIR", &guard.dir)
         .env("XDG_CONFIG_HOME", &guard.config_home)
         .env("XDG_DATA_HOME", &guard.data_home)
         .output()
@@ -476,7 +476,7 @@ fn fresh_install_stays_off_and_does_not_bind_a_socket() {
     );
     assert!(!socket.exists());
 
-    let cfg = guard.config_home.join("herd");
+    let cfg = guard.config_home.join("bird");
     fs::create_dir_all(&cfg).unwrap();
     for body in [b"{}\n".as_slice(), b"{\"enabled\":false}\n".as_slice()] {
         fs::write(cfg.join("config.json"), body).unwrap();
@@ -496,7 +496,7 @@ fn enable_disable_round_trip_keeps_a_live_pane() {
     let guard = Guard::bare();
     let turned_on = must(guard.command().args(["enable"]).output().unwrap());
     assert_eq!(text(&turned_on.stdout).trim(), "enabled: true");
-    let cfg_dir = guard.config_home.join("herd");
+    let cfg_dir = guard.config_home.join("bird");
     let cfg_file = cfg_dir.join("config.json");
     assert_eq!(mode_of(&cfg_dir), 0o700);
     assert_eq!(mode_of(&cfg_file), 0o600);
@@ -540,7 +540,7 @@ fn enable_disable_round_trip_keeps_a_live_pane() {
         .as_u64()
         .unwrap();
     assert_eq!(still_pid, pid);
-    let _ = wait_read(&guard, "live", "HERD_M1_READY");
+    let _ = wait_read(&guard, "live", "BIRD_M1_READY");
 
     assert_disabled(
         &guard
@@ -582,7 +582,7 @@ fn enable_disable_round_trip_keeps_a_live_pane() {
     let body = json_stdout(&status);
     assert_eq!(body["enabled"], true);
     assert_eq!(body["daemon"], "running");
-    assert!(body["socket"].as_str().unwrap().ends_with("herd.sock"));
+    assert!(body["socket"].as_str().unwrap().ends_with("bird.sock"));
     assert!(body["pid"].as_u64().unwrap() > 1);
 }
 
@@ -598,22 +598,22 @@ fn help_agent_prints_the_guide() {
     assert!(pointer.contains("AGENTS.md"), "{pointer}");
     for phrase in [
         "off by default",
-        "herd enable",
-        "herd status",
-        "herd socket-path",
-        "herd list --json",
-        "herd read",
+        "bird enable",
+        "bird status",
+        "bird socket-path",
+        "bird list --json",
+        "bird read",
         "--history",
         "--lines 200",
-        "herd send",
-        "herd prompt",
+        "bird send",
+        "bird prompt",
         "--until quiet",
-        "herd keys",
+        "bird keys",
         "Enter",
-        "herd wait",
+        "bird wait",
         "--until exited",
-        "herd stop",
-        "herd run",
+        "bird stop",
+        "bird run",
         "sh -c",
         "Escape",
         "same user",
@@ -677,7 +677,7 @@ fn sources_and_lockfile_stay_local_and_small() {
         }
     }
     let allowed = [
-        "herd",
+        "bird",
         "itoa",
         "libc",
         "memchr",
@@ -767,7 +767,7 @@ fn stop_on_an_exited_pane_sends_no_signal_and_reports_exit() {
     let body = json_stdout(&stopped);
     assert_eq!(body["lifecycle"], "exited");
     assert_eq!(body["exit_code"], 0);
-    let log = fs::read_to_string(guard.dir.join("herdd.log")).unwrap_or_default();
+    let log = fs::read_to_string(guard.dir.join("birdd.log")).unwrap_or_default();
     assert!(!log.contains("event=pane_stop name=brief"), "exited pane was signalled\n{log}");
 }
 
@@ -781,9 +781,9 @@ fn daemon_refuses_new_work_over_the_socket_while_disabled() {
             .output()
             .unwrap(),
     );
-    let _ = wait_read(&guard, "live", "HERD_M1_READY");
+    let _ = wait_read(&guard, "live", "BIRD_M1_READY");
     must(guard.command().args(["disable"]).output().unwrap());
-    let socket = guard.dir.join("herd.sock");
+    let socket = guard.dir.join("bird.sock");
     let requests = [
         r#"{"id":1,"method":"pane.spawn","params":{"name":"sneak","argv":["/bin/sh"],"cwd":"/"}}"#,
         r#"{"id":2,"method":"pane.send_text","params":{"name":"live","text":"x\n"}}"#,
@@ -804,7 +804,7 @@ fn daemon_refuses_new_work_over_the_socket_while_disabled() {
     assert_eq!(names, vec!["live"], "{listed}");
     let read = raw_call(&socket, r#"{"id":6,"method":"pane.read","params":{"name":"live"}}"#);
     assert!(read["result"]["lines"].is_array(), "{read}");
-    assert!(!read_text(&guard, "live").contains("HERD_M1_ECHO"), "disabled send reached the pane");
+    assert!(!read_text(&guard, "live").contains("BIRD_M1_ECHO"), "disabled send reached the pane");
     must(guard.command().args(["stop", "live"]).output().unwrap());
 }
 
@@ -812,7 +812,7 @@ fn daemon_refuses_new_work_over_the_socket_while_disabled() {
 fn idle_connection_is_closed_after_the_read_timeout() {
     let guard = Guard::new();
     must(guard.command().args(["daemon", "start"]).output().unwrap());
-    let socket = guard.dir.join("herd.sock");
+    let socket = guard.dir.join("bird.sock");
     let stream = UnixStream::connect(&socket).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let start = Instant::now();
@@ -833,7 +833,7 @@ fn idle_connection_is_closed_after_the_read_timeout() {
 fn connection_cap_refuses_extras_and_recovers() {
     let guard = Guard::new();
     must(guard.command().args(["daemon", "start"]).output().unwrap());
-    let socket = guard.dir.join("herd.sock");
+    let socket = guard.dir.join("bird.sock");
     let mut held = Vec::new();
     for _ in 0..32 {
         held.push(UnixStream::connect(&socket).unwrap());
@@ -868,7 +868,7 @@ fn prompt_wait_quiet_waits_for_output_after_the_prompt() {
             .output()
             .unwrap(),
     );
-    let _ = wait_read(&guard, "slow", "HERD_M1_READY");
+    let _ = wait_read(&guard, "slow", "BIRD_M1_READY");
     thread::sleep(Duration::from_millis(400));
     let start = Instant::now();
     let waited = must(
@@ -882,7 +882,7 @@ fn prompt_wait_quiet_waits_for_output_after_the_prompt() {
     assert_eq!(json_stdout(&waited)["lifecycle"], "running");
     assert!(elapsed >= Duration::from_millis(300), "returned before any answer: {elapsed:?}");
     let screen = read_text(&guard, "slow");
-    assert!(screen.contains("HERD_M1_ECHO:LATEANSWER"), "{screen}");
+    assert!(screen.contains("BIRD_M1_ECHO:LATEANSWER"), "{screen}");
 }
 
 #[test]
@@ -925,7 +925,7 @@ fn large_history_read_stays_under_the_response_cap() {
     let start = Instant::now();
     loop {
         let screen = read_text(&guard, "flood");
-        if screen.contains("HERD_M1_READY") {
+        if screen.contains("BIRD_M1_READY") {
             break;
         }
         assert!(start.elapsed() < Duration::from_secs(15), "flood never finished");
@@ -942,7 +942,7 @@ fn large_history_read_stays_under_the_response_cap() {
     let body = json_stdout(&output);
     let lines = body["lines"].as_array().unwrap();
     assert!(lines.len() > 1000, "{}", lines.len());
-    assert!(lines.iter().any(|l| l.as_str().unwrap().contains("HERD_M1_READY")));
+    assert!(lines.iter().any(|l| l.as_str().unwrap().contains("BIRD_M1_READY")));
 }
 
 #[test]
@@ -976,7 +976,7 @@ fn silent_pane_reports_starting_then_running() {
             .output()
             .unwrap(),
     );
-    let _ = wait_read(&guard, "talker", "HERD_M1_READY");
+    let _ = wait_read(&guard, "talker", "BIRD_M1_READY");
     assert_eq!(pane_json(&guard, "talker")["lifecycle"], "running");
 }
 
@@ -990,7 +990,7 @@ fn prompt_uses_bracketed_paste_when_the_program_asks() {
             .output()
             .unwrap(),
     );
-    let _ = wait_read(&guard, "paste", "HERD_M1_READY");
+    let _ = wait_read(&guard, "paste", "BIRD_M1_READY");
     must(
         guard
             .command()
@@ -998,9 +998,9 @@ fn prompt_uses_bracketed_paste_when_the_program_asks() {
             .output()
             .unwrap(),
     );
-    let screen = wait_read(&guard, "paste", "HERD_M1_PASTE:");
+    let screen = wait_read(&guard, "paste", "BIRD_M1_PASTE:");
     assert!(
-        screen.contains("HERD_M1_PASTE:<ESC>[200~x<CR>y<ESC>[201~<CR>"),
+        screen.contains("BIRD_M1_PASTE:<ESC>[200~x<CR>y<ESC>[201~<CR>"),
         "{screen}"
     );
 }
@@ -1023,8 +1023,8 @@ fn run_by_name_flag_or_positional_and_rename_a_live_pane() {
             .output()
             .unwrap(),
     );
-    let _ = wait_read(&guard, "flagged", "HERD_M1_READY");
-    let _ = wait_read(&guard, "plain", "HERD_M1_READY");
+    let _ = wait_read(&guard, "flagged", "BIRD_M1_READY");
+    let _ = wait_read(&guard, "plain", "BIRD_M1_READY");
     let pid = pane_json(&guard, "flagged")["pid"].as_u64().unwrap();
 
     for bad in [
@@ -1115,7 +1115,7 @@ fn run_by_name_flag_or_positional_and_rename_a_live_pane() {
         assert_eq!(json_stdout(&out)["error"]["code"], code, "{args:?}");
     }
 
-    let log = fs::read_to_string(guard.dir.join("herdd.log")).unwrap_or_default();
+    let log = fs::read_to_string(guard.dir.join("birdd.log")).unwrap_or_default();
     assert!(log.contains("event=pane_rename name=renamed old_name=flagged"), "{log}");
     assert!(!log.contains(token), "{log}");
     must(guard.command().args(["stop", "renamed"]).output().unwrap());

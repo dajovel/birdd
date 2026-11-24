@@ -2,7 +2,7 @@
 //!
 //! This module does not look up the user home. Tests point it at a fixture.
 
-use crate::error::{code, HerdError};
+use crate::error::{code, BirdError};
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -52,9 +52,9 @@ pub fn command_line(exe: &Path, kind: &str) -> String {
     format!("{} hook {kind}", shell_quote(&exe.to_string_lossy()))
 }
 
-pub fn snippet(exe: &Path, kind: &str) -> Result<String, HerdError> {
+pub fn snippet(exe: &Path, kind: &str) -> Result<String, BirdError> {
     let events = events_for(kind).ok_or_else(|| {
-        HerdError::new(code::INVALID_REQUEST, "hook kind must be claude or codex")
+        BirdError::new(code::INVALID_REQUEST, "hook kind must be claude or codex")
     })?;
     let command = command_line(exe, kind);
     let mut hooks = serde_json::Map::new();
@@ -72,29 +72,29 @@ pub fn snippet(exe: &Path, kind: &str) -> Result<String, HerdError> {
     Ok(text)
 }
 
-pub fn install(dir: &Path, exe: &Path, kind: &str) -> Result<String, HerdError> {
+pub fn install(dir: &Path, exe: &Path, kind: &str) -> Result<String, BirdError> {
     mutate(dir, exe, kind, true)
 }
 
-pub fn uninstall(dir: &Path, exe: &Path, kind: &str) -> Result<String, HerdError> {
+pub fn uninstall(dir: &Path, exe: &Path, kind: &str) -> Result<String, BirdError> {
     mutate(dir, exe, kind, false)
 }
 
-fn mutate(dir: &Path, exe: &Path, kind: &str, add: bool) -> Result<String, HerdError> {
+fn mutate(dir: &Path, exe: &Path, kind: &str, add: bool) -> Result<String, BirdError> {
     let events = events_for(kind).ok_or_else(|| {
-        HerdError::new(code::INVALID_REQUEST, "hook kind must be claude or codex")
+        BirdError::new(code::INVALID_REQUEST, "hook kind must be claude or codex")
     })?;
     let path = config_file(dir, kind).unwrap();
     let existing = fs::symlink_metadata(&path).ok();
     if let Some(meta) = &existing {
         if meta.file_type().is_symlink() {
-            return Err(HerdError::new(
+            return Err(BirdError::new(
                 code::UNAVAILABLE,
                 "hook config rejected: symlink",
             ));
         }
         if !meta.file_type().is_file() {
-            return Err(HerdError::new(
+            return Err(BirdError::new(
                 code::UNAVAILABLE,
                 "hook config rejected: not a file",
             ));
@@ -109,11 +109,11 @@ fn mutate(dir: &Path, exe: &Path, kind: &str, add: bool) -> Result<String, HerdE
         json!({})
     } else {
         serde_json::from_str::<Value>(&before).map_err(|_| {
-            HerdError::new(code::INVALID_REQUEST, "hook config is not json")
+            BirdError::new(code::INVALID_REQUEST, "hook config is not json")
         })?
     };
     if !root.is_object() {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::INVALID_REQUEST,
             "hook config is not an object",
         ));
@@ -137,7 +137,7 @@ fn mutate(dir: &Path, exe: &Path, kind: &str, add: bool) -> Result<String, HerdE
     } else {
         let target = backup_target(&path);
         write_new_private(&target, before.as_bytes(), 0o600).map_err(|_| {
-            HerdError::new(code::UNAVAILABLE, "could not write the hook backup")
+            BirdError::new(code::UNAVAILABLE, "could not write the hook backup")
         })?;
         Some(target)
     };
@@ -146,14 +146,14 @@ fn mutate(dir: &Path, exe: &Path, kind: &str, add: bool) -> Result<String, HerdE
     let tmp = temp_path(&path);
     if write_new_private(&tmp, after.as_bytes(), final_mode).is_err() {
         let _ = fs::remove_file(&tmp);
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "could not write the hook config",
         ));
     }
     if fs::rename(&tmp, &path).is_err() {
         let _ = fs::remove_file(&tmp);
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "could not write the hook config",
         ));
@@ -168,15 +168,15 @@ fn mutate(dir: &Path, exe: &Path, kind: &str, add: bool) -> Result<String, HerdE
     ))
 }
 
-fn read_nofollow(path: &Path) -> Result<String, HerdError> {
+fn read_nofollow(path: &Path) -> Result<String, BirdError> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
-        .map_err(|_| HerdError::new(code::UNAVAILABLE, "hook config rejected: unreadable"))?;
+        .map_err(|_| BirdError::new(code::UNAVAILABLE, "hook config rejected: unreadable"))?;
     let mut text = String::new();
     std::io::Read::read_to_string(&mut file, &mut text)
-        .map_err(|_| HerdError::new(code::INVALID_REQUEST, "hook config is not utf-8"))?;
+        .map_err(|_| BirdError::new(code::INVALID_REQUEST, "hook config is not utf-8"))?;
     Ok(text)
 }
 
@@ -204,7 +204,7 @@ fn nonce() -> String {
     format!("{}-{nanos}", std::process::id())
 }
 
-/// `NAME.herd-bak`, or a timestamped sibling when that path already exists
+/// `NAME.bird-bak`, or a timestamped sibling when that path already exists
 /// (including as a symlink). An existing backup is never overwritten.
 fn backup_target(path: &Path) -> PathBuf {
     let base = backup_path(path);
@@ -221,7 +221,7 @@ fn temp_path(path: &Path) -> PathBuf {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "hooks".into());
-    path.with_file_name(format!(".{name}.herd-{}.tmp", nonce()))
+    path.with_file_name(format!(".{name}.bird-{}.tmp", nonce()))
 }
 
 fn group(command: &str) -> Value {
@@ -255,7 +255,7 @@ fn merge_in(root: &mut Value, events: &[&str], command: &str) -> bool {
     changed
 }
 
-/// Remove only Herd's own command entries. A group that held other hooks
+/// Remove only Bird's own command entries. A group that held other hooks
 /// keeps them; a group (or event list) that ends up empty is dropped.
 fn merge_out(root: &mut Value, command: &str) -> bool {
     let Some(hooks) = root.get_mut("hooks").and_then(|v| v.as_object_mut()) else {
@@ -313,7 +313,7 @@ fn contains_command(value: &Value, command: &str) -> bool {
 
 fn backup_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().map(|s| s.to_os_string()).unwrap_or_default();
-    name.push(".herd-bak");
+    name.push(".bird-bak");
     path.with_file_name(name)
 }
 
@@ -332,7 +332,7 @@ mod tests {
     #[test]
     fn install_is_idempotent_and_uninstall_removes_only_our_command() {
         let dir = std::env::temp_dir().join(format!(
-            "herd-hooks-{}-{}",
+            "bird-hooks-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -340,7 +340,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir(&dir).unwrap();
-        let exe = Path::new("/opt/herd/herd");
+        let exe = Path::new("/opt/bird/bird");
         let first = install(&dir, exe, "claude").unwrap();
         assert!(first.contains("settings.json"), "{first}");
         let text = fs::read_to_string(dir.join("settings.json")).unwrap();
@@ -352,12 +352,12 @@ mod tests {
         assert!(removed.contains("backup"), "{removed}");
         let after = fs::read_to_string(dir.join("settings.json")).unwrap();
         assert!(!after.contains("hook claude"), "{after}");
-        assert!(dir.join("settings.json.herd-bak").is_file());
+        assert!(dir.join("settings.json.bird-bak").is_file());
         let _ = fs::remove_dir_all(&dir);
     }
 
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("herd-hooks-{tag}-{}", nonce()));
+        let dir = std::env::temp_dir().join(format!("bird-hooks-{tag}-{}", nonce()));
         fs::create_dir(&dir).unwrap();
         dir
     }
@@ -369,11 +369,11 @@ mod tests {
     #[test]
     fn backup_and_config_are_private_and_backups_are_not_clobbered() {
         let dir = scratch("modes");
-        let exe = Path::new("/opt/herd/herd");
+        let exe = Path::new("/opt/bird/bird");
         let settings = dir.join("settings.json");
         fs::write(&settings, "{\"env\":{\"TOKEN\":\"x\"}}\n").unwrap();
         fs::set_permissions(&settings, fs::Permissions::from_mode(0o644)).unwrap();
-        let old_backup = dir.join("settings.json.herd-bak");
+        let old_backup = dir.join("settings.json.bird-bak");
         fs::write(&old_backup, "ORIGINAL").unwrap();
         install(&dir, exe, "claude").unwrap();
         assert_eq!(fs::read_to_string(&old_backup).unwrap(), "ORIGINAL");
@@ -382,7 +382,7 @@ mod tests {
             .map(|e| e.unwrap().path())
             .filter(|p| {
                 let name = p.file_name().unwrap().to_string_lossy().into_owned();
-                name.starts_with("settings.json.herd-bak.")
+                name.starts_with("settings.json.bird-bak.")
             })
             .collect();
         assert_eq!(backups.len(), 1, "{backups:?}");
@@ -409,7 +409,7 @@ mod tests {
     #[test]
     fn symlinks_are_not_followed() {
         let dir = scratch("links");
-        let exe = Path::new("/opt/herd/herd");
+        let exe = Path::new("/opt/bird/bird");
         let target = dir.join("elsewhere.json");
         fs::write(&target, "{}\n").unwrap();
         let settings = dir.join("settings.json");
@@ -423,10 +423,10 @@ mod tests {
         fs::write(&settings, "{\"keep\":1}\n").unwrap();
         let victim = dir.join("victim.txt");
         fs::write(&victim, "VICTIM").unwrap();
-        std::os::unix::fs::symlink(&victim, dir.join("settings.json.herd-bak")).unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join("settings.json.bird-bak")).unwrap();
         install(&dir, exe, "claude").unwrap();
         assert_eq!(fs::read_to_string(&victim).unwrap(), "VICTIM");
-        assert!(fs::symlink_metadata(dir.join("settings.json.herd-bak"))
+        assert!(fs::symlink_metadata(dir.join("settings.json.bird-bak"))
             .unwrap()
             .file_type()
             .is_symlink());
@@ -436,7 +436,7 @@ mod tests {
     #[test]
     fn uninstall_keeps_neighbour_hooks_in_the_same_group() {
         let dir = scratch("neighbour");
-        let exe = Path::new("/opt/herd/herd");
+        let exe = Path::new("/opt/bird/bird");
         let ours = command_line(exe, "claude");
         let fixture = json!({
             "hooks": {
