@@ -198,9 +198,21 @@ pub fn note_hint(state: &mut Status, requested: Activity) -> bool {
 /// What the pane's screen says, as medium-confidence evidence. `Done` and
 /// `Unknown` are refused, and hook evidence is left alone. Returns true when
 /// the activity changed.
+///
+/// One exception: a waiting prompt on screen beats a hook that said working
+/// or idle. Hooks fire when a tool starts, before the agent asks for
+/// permission, so the screen is the newer evidence. A hook `blocked` or
+/// `done` is still left alone.
 pub fn note_screen(state: &mut Status, requested: Activity) -> bool {
-    if matches!(requested, Activity::Done | Activity::Unknown) || state.source == Source::Hook {
+    if matches!(requested, Activity::Done | Activity::Unknown) {
         return false;
+    }
+    if state.source == Source::Hook {
+        let waiting_wins = requested == Activity::Blocked
+            && matches!(state.activity, Activity::Working | Activity::Idle | Activity::Unknown);
+        if !waiting_wins {
+            return false;
+        }
     }
     let changed = state.activity != requested;
     state.activity = requested;
@@ -209,7 +221,7 @@ pub fn note_screen(state: &mut Status, requested: Activity) -> bool {
 }
 
 /// Lines near the bottom of the screen that are checked for markers.
-const SCREEN_TAIL: usize = 12;
+const SCREEN_TAIL: usize = 16;
 
 /// Prompts that wait for the user: approvals, yes/no questions.
 const WAITING_MARKERS: &[&str] = &[
@@ -225,8 +237,20 @@ const WAITING_MARKERS: &[&str] = &[
     "waiting for your approval",
     "requires approval",
     "press enter to confirm",
+    "enter to confirm",
+    "enter to select",
+    "↑/↓ to navigate",
+    "awaiting approval",
+    "awaiting confirmation",
+    "approval required",
+    "permission required",
     "(y/n)",
     "[y/n]",
+];
+
+/// First words of a menu option that answers a permission question.
+const CHOICE_WORDS: &[&str] = &[
+    "allow", "deny", "yes", "no", "approve", "reject", "accept", "decline", "always", "never",
 ];
 
 /// Lines an agent shows only while it works on a turn.
@@ -240,6 +264,8 @@ const WORKING_MARKERS: &[&str] = &[
 /// `Blocked` for an approval or yes/no prompt near the bottom of the
 /// screen, `Working` for an agent's "esc to interrupt" line, else `None`.
 /// Waiting is checked first: an approval dialog may also say "esc to cancel".
+/// A numbered menu with at least two answer options ("1. Allow", "2. Deny",
+/// "3. No, and tell Codex ...") is waiting too, whatever its title says.
 pub fn classify_screen(lines: &[String]) -> Option<Activity> {
     let tail: Vec<String> = lines
         .iter()
@@ -249,13 +275,40 @@ pub fn classify_screen(lines: &[String]) -> Option<Activity> {
         .map(|line| line.to_lowercase())
         .collect();
     let has = |markers: &[&str]| tail.iter().any(|line| markers.iter().any(|m| line.contains(m)));
-    if has(WAITING_MARKERS) {
+    if has(WAITING_MARKERS) || choice_menu(&tail) {
         Some(Activity::Blocked)
     } else if has(WORKING_MARKERS) {
         Some(Activity::Working)
     } else {
         None
     }
+}
+
+/// True when at least two lines of `tail` (lowercased) are numbered options
+/// whose first word answers a question: `❯ 1. Allow`, `│ 2. Deny │`,
+/// `› 1. Yes, proceed (y)`. Leading cursors and box borders are skipped.
+fn choice_menu(tail: &[String]) -> bool {
+    let answers = tail
+        .iter()
+        .filter(|line| {
+            let text = line.trim_start_matches(|c: char| !c.is_alphanumeric());
+            let digits = text.chars().take_while(|c| c.is_ascii_digit()).count();
+            if digits == 0 || digits > 2 {
+                return false;
+            }
+            let rest = &text[digits..];
+            let Some(rest) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')')) else {
+                return false;
+            };
+            let word: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_alphanumeric())
+                .collect();
+            CHOICE_WORDS.contains(&word.as_str())
+        })
+        .count();
+    answers >= 2
 }
 
 /// Acknowledge one completion id. An older id does not clear a newer one.
@@ -326,6 +379,86 @@ mod tests {
         let mut old = lines(&["Do you want to proceed?"]);
         old.extend((0..20).map(|i| format!("output line {i}")));
         assert_eq!(classify_screen(&old), None);
+    }
+
+    /// The Claude Code permission box from a real screen: before the fix it
+    /// read `working` because of its "Esc to cancel" footer.
+    fn claude_permission_box() -> Vec<String> {
+        lines(&[
+            "╭──────────────────────────────────────────────────────────────╮",
+            "│ □ Permission                                                 │",
+            "│                                                              │",
+            "│ Test prompt: may I run `sudo launchctl kickstart -k system/x`?│",
+            "│                                                              │",
+            "│ ❯ 1. Allow                                                   │",
+            "│   2. Deny                                                    │",
+            "│   3. Ask again later                                         │",
+            "│   4. Type something.                                         │",
+            "│   5. Chat about this                                         │",
+            "╰──────────────────────────────────────────────────────────────╯",
+            "  Enter to select · ↑/↓ to navigate · Esc to cancel",
+        ])
+    }
+
+    #[test]
+    fn permission_prompts_are_waiting_not_working() {
+        assert_eq!(classify_screen(&claude_permission_box()), Some(Activity::Blocked));
+        // The same box without its footer is still a menu of answers.
+        let mut bare = claude_permission_box();
+        bare.pop();
+        assert_eq!(classify_screen(&bare), Some(Activity::Blocked));
+        // Older working text above the box does not win.
+        let mut busy = lines(&["✻ Running… (8s · esc to interrupt)"]);
+        busy.extend(claude_permission_box());
+        assert_eq!(classify_screen(&busy), Some(Activity::Blocked));
+        let codex = lines(&[
+            "Would you like to run the following command?",
+            "  $ sudo launchctl kickstart -k system/x",
+            "› 1. Yes, proceed (y)",
+            "  2. Yes, and don't ask again for this command (a)",
+            "  3. No, and tell Codex what to do differently (esc)",
+            "  Press enter to confirm or esc to cancel",
+        ]);
+        assert_eq!(classify_screen(&codex), Some(Activity::Blocked));
+        let codex_menu_only = lines(&[
+            "  $ rm -rf build",
+            "› 1. Yes, proceed (y)",
+            "  3. No, and tell Codex what to do differently (esc)",
+            "• Working (4s • esc to interrupt)",
+        ]);
+        assert_eq!(classify_screen(&codex_menu_only), Some(Activity::Blocked));
+        let grok = lines(&[
+            "⏺ Bash(sudo launchctl kickstart -k system/x)",
+            "Do you want to proceed with this operation?",
+            "❯ 1. Yes",
+            "  2. Yes, and don't ask again this session",
+            "  3. No (esc)",
+            "↑↓ navigate • enter select • esc cancel",
+        ]);
+        assert_eq!(classify_screen(&grok), Some(Activity::Blocked));
+        let grok_awaiting = lines(&["⏺ Awaiting confirmation", "  allow edit to src/main.rs?"]);
+        assert_eq!(classify_screen(&grok_awaiting), Some(Activity::Blocked));
+        // A numbered summary the agent wrote is not a menu.
+        let summary = lines(&[
+            "Done. Changes:",
+            "1. Added the parser",
+            "2. Fixed the yes/no flag",
+            "> ",
+        ]);
+        assert_eq!(classify_screen(&summary), None);
+    }
+
+    #[test]
+    fn a_waiting_screen_beats_a_working_hook() {
+        let mut hooked = run(&[Effect::PromptSubmitted]);
+        assert_eq!(hooked.activity, Activity::Working);
+        assert!(note_screen(&mut hooked, Activity::Blocked));
+        assert_eq!(hooked.activity, Activity::Blocked);
+        assert_eq!(hooked.source, Source::Screen);
+        // Hook done is left alone.
+        let mut done = run(&[Effect::PromptSubmitted, Effect::TurnEnded]);
+        assert_eq!(done.activity, Activity::Done);
+        assert!(!note_screen(&mut done, Activity::Blocked));
     }
 
     #[test]
