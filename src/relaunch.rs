@@ -24,9 +24,26 @@ impl Agent {
     }
 }
 
-/// The agent an argv starts, from the base name of `argv[0]`.
+/// Where the program sits in `argv`: 0, or past an `env K=V ...` prefix
+/// (the Neovim float starts claude as `env CLAUDE_CODE_NO_FLICKER=0 claude`).
+fn program_index(argv: &[String]) -> usize {
+    let Some(first) = argv.first() else {
+        return 0;
+    };
+    if first.rsplit('/').next() != Some("env") {
+        return 0;
+    }
+    let mut index = 1;
+    while argv.get(index).is_some_and(|a| a.contains('=') && !a.starts_with('-')) {
+        index += 1;
+    }
+    index
+}
+
+/// The agent an argv starts, from the base name of its program (`argv[0]`,
+/// or the first item after an `env K=V` prefix).
 pub fn agent_of(argv: &[String]) -> Option<Agent> {
-    let first = argv.first()?;
+    let first = argv.get(program_index(argv))?;
     let base = first.rsplit('/').next().unwrap_or(first);
     match base {
         "claude" => Some(Agent::Claude),
@@ -54,8 +71,9 @@ pub fn resume_argv(argv: &[String], session_id: &str) -> Option<Vec<String>> {
     if !session_ok(session_id) {
         return None;
     }
-    let rest = strip_resume(agent, &argv[1..]);
-    let mut out = vec![argv[0].clone()];
+    let at = program_index(argv);
+    let rest = strip_resume(agent, &argv[at + 1..]);
+    let mut out = argv[..=at].to_vec();
     match agent {
         Agent::Claude | Agent::Grok => {
             out.push("--resume".to_string());
@@ -156,6 +174,18 @@ mod tests {
             resume_argv(&v(&["codex", "resume", "--last"]), "new"),
             Some(v(&["codex", "resume", "new"]))
         );
+    }
+
+    #[test]
+    fn an_env_prefix_is_kept() {
+        let argv = v(&["/usr/bin/env", "CLAUDE_CODE_NO_FLICKER=0", "claude", "--model", "x"]);
+        assert_eq!(agent_of(&argv), Some(Agent::Claude));
+        assert_eq!(
+            resume_argv(&argv, "s9"),
+            Some(v(&["/usr/bin/env", "CLAUDE_CODE_NO_FLICKER=0", "claude", "--resume", "s9", "--model", "x"]))
+        );
+        assert_eq!(agent_of(&v(&["env", "A=1"])), None);
+        assert_eq!(agent_of(&v(&["env", "-i", "claude"])), None);
     }
 
     #[test]

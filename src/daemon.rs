@@ -139,6 +139,8 @@ struct Meta {
     screen_hash: u64,
     screen_changed: Instant,
     agent_moved: Option<Instant>,
+    /// The screen says a background task is running (a note, not activity).
+    background: bool,
 }
 
 /// Reap state. Signalling and reaping both happen under this lock, so a
@@ -778,6 +780,7 @@ fn new_meta(cwd: &str, argv: &[String], status: Status, start_sec: u64) -> Meta 
         screen_hash: 0,
         screen_changed: Instant::now(),
         agent_moved: None,
+        background: false,
     }
 }
 
@@ -1120,6 +1123,7 @@ fn summary(pane: &Pane) -> Value {
     body["id"] = json!(pane.id);
     body["exit_code"] = json!(meta.exit_code);
     body["resumed"] = json!(meta.run_argv != meta.argv);
+    body["background"] = json!(meta.background && meta.lifecycle != Lifecycle::Exited);
     add_relaunch_fields(&mut body, &meta.argv, &meta.status.session_id);
     body
 }
@@ -1171,6 +1175,7 @@ fn get_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
         "resumable": relaunch::resume_argv(&meta.argv, &meta.status.session_id).is_some(),
         "restartable": !meta.argv.is_empty(),
         "screen_kept": true,
+        "background": meta.background && meta.lifecycle != Lifecycle::Exited,
     }))
 }
 
@@ -1611,6 +1616,7 @@ fn remembered_summary(rec: &Record) -> Value {
         "argv": rec.argv,
         "exit_code": Value::Null,
         "screen_kept": false,
+        "background": false,
     });
     add_relaunch_fields(&mut body, &rec.argv, &rec.status.session_id);
     body
@@ -1704,8 +1710,14 @@ fn judge_screen(meta: &mut Meta, lines: &[String], hash: u64, now: Instant) -> O
     if now.saturating_duration_since(meta.started_at) < SAMPLE_GRACE {
         return None;
     }
+    meta.background = activity::background_screen(lines);
     if let Some(marked) = activity::classify_screen(lines) {
         return Some(marked);
+    }
+    // The agent is free while its background task runs; a footer that
+    // ticks (elapsed time, task count) is not work.
+    if meta.background {
+        return Some(Activity::Idle);
     }
     // Only changes after the grace: the first draw is not work.
     let moving = meta.agent_moved.is_some_and(|at| {
@@ -2353,6 +2365,18 @@ mod tests {
         let busy = vec!["✻ Working… (esc to interrupt)".to_string()];
         let at = at + STILL_FOR;
         assert_eq!(judge_screen(&mut meta, &busy, 5, at), Some(Activity::Working));
+        // A background task with a ticking footer: idle, with the note.
+        let bg = |n: u32| vec!["> ".to_string(), format!("  1 background task · {n}s")];
+        let at = at + Duration::from_millis(500);
+        assert_eq!(judge_screen(&mut meta, &bg(1), 6, at), Some(Activity::Idle));
+        let at = at + Duration::from_millis(500);
+        assert_eq!(judge_screen(&mut meta, &bg(2), 7, at), Some(Activity::Idle));
+        assert!(meta.background);
+        // The permission box wins over the moving screen.
+        let mut ask = bg(3);
+        ask.extend(["❯ 1. Allow".to_string(), "  2. Deny".to_string()]);
+        let at = at + Duration::from_millis(500);
+        assert_eq!(judge_screen(&mut meta, &ask, 8, at), Some(Activity::Blocked));
     }
 
     fn alive(child: &mut std::process::Child) -> bool {
