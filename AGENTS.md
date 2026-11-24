@@ -70,6 +70,42 @@ Errors are `{"error":{"code","message"}}` with exit status 1. Codes: `busy`,
 `waiting`, `not_waiting`, `not_found`, `disabled`, `unavailable`,
 `invalid_request`.
 
+## Notifications (webhook)
+
+So a remote assistant is woken without polling, birdd can POST to a webhook
+when an agent starts waiting for an answer (`waiting`), finishes a turn
+(`done`: working to idle), or exits (`exited`), and when anyone runs
+`bird notify` (`notify`). It is off until `notify.url` is set.
+
+```
+bird config notify.url https://example.invalid/webhook/ID    # or: off
+bird config notify.secret_file '$HOME/.config/birdd/webhook-secret'   # the default
+bird config notify.events waiting,done,exited,notify          # the default
+bird config --json                                            # "notify": {..., "secret": "ok"}
+bird notify test --json                                       # one test POST now: {"sent":true,"status":200}
+bird notify "build is green" [--agent NAME] --json            # a note; inside a pane it is named after that pane
+```
+
+Each POST is `Content-Type: application/json` with
+`Authorization: Bearer <secret>` and one compact object:
+`{"event","name","agent","from","to","question":{"text","options"}|null,"reply_tail","cursor","ts"}`
+(`text` too for `notify` and `test`). `reply_tail` is the last 500
+characters of the reply (or the screen's text), `cursor` works with
+`bird read --since`, `ts` is Unix milliseconds.
+
+- The secret is read from `notify.secret_file` at send time. The file must be
+  a regular file owned by this user with mode 0600; otherwise nothing is sent
+  and birdd logs a warning (`bird config` shows `secret: missing`,
+  `too_open`, ...). The secret is never logged or printed, and curl gets it on
+  stdin, not in its arguments.
+- One POST per transition, after the state has lasted `notify.hold_s`
+  (2 s): a state that flaps back sooner is not sent. At most one POST per
+  agent per `notify.agent_gap_s` (10 s; the newest state waits its turn) and
+  `notify.max_per_hour` (30) in all; beyond that events are dropped and
+  logged. Network errors, 429, and 5xx are retried after 2, 8, and 30 s.
+  Sending never blocks the daemon.
+- The URL must be https (plain http only to 127.0.0.1 or localhost).
+
 ## Discover
 
 ```

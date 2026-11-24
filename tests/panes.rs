@@ -949,3 +949,217 @@ fn daemon_restart_succeeds_while_other_clients_start_birdd() {
     wait_screen(&guard, "busy", "UP");
     must(guard.run(&["stop", "busy"]));
 }
+
+// Webhook notifications, against a local mock server. -----------------------
+
+#[derive(Clone, Debug)]
+struct Hit {
+    headers: Vec<String>,
+    body: Value,
+    at: Instant,
+}
+
+/// A tiny HTTP server on 127.0.0.1: records each request, answers with the
+/// next status from `statuses` (200 once they run out).
+struct Mock {
+    port: u16,
+    hits: std::sync::Arc<std::sync::Mutex<Vec<Hit>>>,
+    statuses: std::sync::Arc<std::sync::Mutex<Vec<u16>>>,
+}
+
+impl Mock {
+    fn start() -> Self {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let statuses = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (h, st) = (hits.clone(), statuses.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut headers = Vec::new();
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let line = line.trim_end().to_string();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                    headers.push(line);
+                }
+                let mut body = vec![0u8; length];
+                let _ = reader.read_exact(&mut body);
+                let code = {
+                    let mut s = st.lock().unwrap();
+                    if s.is_empty() { 200 } else { s.remove(0) }
+                };
+                h.lock().unwrap().push(Hit {
+                    headers,
+                    body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+                    at: Instant::now(),
+                });
+                let mut out = stream;
+                let _ = write!(out, "HTTP/1.1 {code} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        Self { port, hits, statuses }
+    }
+
+    fn hits(&self) -> Vec<Hit> {
+        self.hits.lock().unwrap().clone()
+    }
+
+    fn events(&self, event: &str) -> Vec<Hit> {
+        self.hits().into_iter().filter(|h| h.body["event"] == event).collect()
+    }
+
+    fn wait_event(&self, event: &str, count: usize, limit: Duration) -> Vec<Hit> {
+        wait_for(&format!("{count} {event} POST(s)"), limit, || {
+            let got = self.events(event);
+            (got.len() < count).then(|| format!("{:?}", self.hits().iter().map(|h| h.body.clone()).collect::<Vec<_>>()))
+        });
+        self.events(event)
+    }
+}
+
+const SECRET: &str = "tok-SECRET-4f2a";
+
+fn webhook_setup(guard: &Guard, mock: &Mock) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let secret = guard.base.join("webhook-secret");
+    fs::write(&secret, format!("{SECRET}\n")).unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+    let url = format!("http://127.0.0.1:{}/hook", mock.port);
+    must(guard.run(&["config", "notify.url", &url]));
+    must(guard.run(&["config", "notify.secret_file", secret.to_str().unwrap()]));
+    secret
+}
+
+#[test]
+fn webhooks_wake_a_bot_on_waiting_done_and_notes() {
+    use std::os::unix::fs::PermissionsExt;
+    let guard = Guard::new(None);
+    let mock = Mock::start();
+    let secret = webhook_setup(&guard, &mock);
+    must(guard.run(&["config", "notify.hold_s", "0.5"]));
+    must(guard.run(&["config", "notify.agent_gap_s", "0"]));
+
+    // The test event: bearer secret, JSON, and the secret shown nowhere.
+    let test = guard.zsh_json("notify test --json");
+    assert_eq!(test["sent"], true, "{test}");
+    let hit = &mock.events("test")[0];
+    assert!(hit.headers.iter().any(|h| h == &format!("Authorization: Bearer {SECRET}")), "{:?}", hit.headers);
+    assert!(hit.headers.iter().any(|h| h.eq_ignore_ascii_case("content-type: application/json")), "{:?}", hit.headers);
+    let shown = guard.zsh("config --json");
+    let cfg: Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(cfg["notify"]["secret"], "ok", "{cfg}");
+    assert!(!String::from_utf8_lossy(&shown.stdout).contains(SECRET));
+
+    // A secret file others can read: refused, with a warning, nothing sent.
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+    let refused = guard.zsh("notify test --json");
+    assert!(!refused.status.success());
+    let text = String::from_utf8_lossy(&refused.stdout).to_string();
+    assert!(text.contains("0600") && !text.contains(SECRET), "{text}");
+    assert_eq!(mock.events("test").len(), 1);
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // A Claude pane asks a question: one `waiting` POST with the question.
+    let (ctl, _inbox) = scripted_claude(&guard, "cl");
+    wait_for("idle", Duration::from_secs(10), || {
+        let s = guard.zsh_json("state cl --json");
+        (s["state"] != "idle").then(|| s.to_string())
+    });
+    let menu = "❯ deploy it\n\n⏺ Bash(make deploy)\n╭──────────────────────────╮\n│ Do you want to proceed?  │\n│ ❯ 1. Yes                 │\n│   2. No                  │\n╰──────────────────────────╯\n  Enter to select · ↑/↓ to navigate";
+    fs::write(&ctl, menu).unwrap();
+    let waiting = mock.wait_event("waiting", 1, Duration::from_secs(10));
+    let body = &waiting[0].body;
+    assert_eq!(body["name"], "cl", "{body}");
+    assert_eq!(body["agent"], "claude", "{body}");
+    assert_eq!(body["to"], "waiting", "{body}");
+    assert_eq!(body["question"]["options"], serde_json::json!([[1, "Yes"], [2, "No"]]), "{body}");
+    assert_eq!(body["reply_tail"], "❯ deploy it\n\n⏺ Bash(make deploy)", "no box edge left over: {body}");
+    assert!(body["ts"].as_u64().is_some() && body["cursor"].as_u64().is_some(), "{body}");
+
+    // Flapping: waiting for less than the hold sends nothing.
+    must(guard.run(&["config", "notify.hold_s", "5"]));
+    for screen in ["spin", "menu", "spin"] {
+        let start = Instant::now();
+        let mut tick = 0;
+        while start.elapsed() < Duration::from_millis(1500) {
+            tick += 1;
+            let text = if screen == "menu" { menu.to_string() } else { format!("❯ deploy it\n\n✶ Deploying… {tick}") };
+            fs::write(&ctl, text).unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+    // Done: working -> idle, held 5 s, with the reply tail.
+    fs::write(&ctl, "❯ deploy it\n\n⏺ Deployed to staging.\n\n✻ Baked for 9s · done\n\n────────\n❯ \n────────\n  ? for shortcuts").unwrap();
+    let done = mock.wait_event("done", 1, Duration::from_secs(15));
+    assert_eq!(mock.events("waiting").len(), 1, "a short waiting is not sent");
+    assert_eq!(done[0].body["from"], "working", "{}", done[0].body);
+    assert!(done[0].body["reply_tail"].as_str().unwrap().contains("Deployed to staging."), "{}", done[0].body);
+    assert!(done[0].body["question"].is_null());
+
+    // A note from (or for) an agent.
+    must(guard.run(&["config", "notify.hold_s", "0.5"]));
+    let note = guard.zsh_json("notify 'build finished: 3 warnings' --agent cl --json");
+    assert_eq!(note["queued"], true, "{note}");
+    let notes = mock.wait_event("notify", 1, Duration::from_secs(5));
+    assert_eq!(notes[0].body["text"], "build finished: 3 warnings");
+    assert_eq!(notes[0].body["name"], "cl");
+
+    // From inside a pane, with no --agent: the note is named after that pane.
+    // Exactly as an agent in a pane runs it: no env added. The pane's
+    // BIRD_SOCKET points bird notify at this daemon.
+    let script = format!("'{}' notify 'hello from inside'; exec sleep 30", guard.bird.display());
+    must(guard.run(&["run", "inner", "--", "/bin/sh", "-c", &script]));
+    let notes = mock.wait_event("notify", 2, Duration::from_secs(8));
+    assert_eq!(notes[1].body["text"], "hello from inside", "{}", screen_text(&guard, "inner"));
+    assert_eq!(notes[1].body["name"], "inner", "{}", notes[1].body);
+    must(guard.run(&["stop", "inner"]));
+
+    // Exited.
+    must(guard.run(&["stop", "cl"]));
+    let exited = mock.wait_event("exited", 2, Duration::from_secs(8));
+    assert!(exited.iter().any(|h| h.body["name"] == "cl"), "{:?}", exited.iter().map(|h| h.body.clone()).collect::<Vec<_>>());
+
+    let log = fs::read_to_string(guard.base.join("rt/birdd.log")).unwrap_or_default();
+    assert!(log.contains("notify_sent") && !log.contains(SECRET), "{log}");
+}
+
+#[test]
+fn webhooks_retry_network_errors_and_respect_rate_limits() {
+    let guard = Guard::new(None);
+    let mock = Mock::start();
+    webhook_setup(&guard, &mock);
+    must(guard.run(&["config", "notify.agent_gap_s", "3"]));
+    must(guard.run(&["config", "notify.max_per_hour", "2"]));
+    must(guard.run(&["daemon", "start"]));
+
+    // A 500 is retried (after about 2 s); the same body arrives again.
+    mock.statuses.lock().unwrap().push(500);
+    guard.zsh_json("notify first --agent a --json");
+    let first = mock.wait_event("notify", 2, Duration::from_secs(8));
+    assert_eq!(first[0].body, first[1].body);
+    assert!(first[1].at.duration_since(first[0].at) >= Duration::from_millis(1500));
+
+    // Per agent: one POST per 3 s; the next waits its turn.
+    guard.zsh_json("notify second --agent a --json");
+    let both = mock.wait_event("notify", 3, Duration::from_secs(8));
+    assert!(both[2].at.duration_since(first[0].at) >= Duration::from_millis(2500), "the gap is kept");
+
+    // Per hour: 2 sent already (the retry was one send); a third is dropped.
+    guard.zsh_json("notify third --agent b --json");
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(mock.events("notify").len(), 3, "over the hourly limit nothing more is sent");
+    let log = fs::read_to_string(guard.base.join("rt/birdd.log")).unwrap_or_default();
+    assert!(log.contains("notify_retry") && log.contains("why=rate"), "{log}");
+}

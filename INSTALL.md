@@ -214,6 +214,42 @@ says `daemon: running`.
 To remove it: `launchctl bootout "gui/$(id -u)/local.birdd"` and delete the
 plist.
 
+## 8b. Optional: webhook notifications
+
+birdd can POST to a webhook when an agent waits for an answer, finishes, or
+exits (see "Notifications" in AGENTS.md). It needs a URL and a secret. The
+secret is the user's: **ask the user to run the next block themselves** (it
+prompts for the secret without echoing it and keeps it out of shell history).
+Never ask for the secret in chat and never print it.
+
+```sh
+mkdir -p "$HOME/.config/birdd" && chmod 700 "$HOME/.config/birdd"
+( umask 077; read -rs "s?Webhook secret: "; echo; printf '%s\n' "$s" > "$HOME/.config/birdd/webhook-secret" )
+chmod 600 "$HOME/.config/birdd/webhook-secret"
+```
+
+Then set the URL (the user gives it):
+
+```sh
+bird config notify.url 'https://<the webhook URL>'
+```
+
+**Verify**
+
+```sh
+stat -f '%Lp' "$HOME/.config/birdd/webhook-secret"
+bird config --json | grep -o '"secret":"[a-z_]*"'
+bird notify test --json
+```
+
+Prints `600`, `"secret":"ok"`, and `{"sent":true,"status":200}` (any 2xx).
+`secret` other than `ok` (`missing`, `too_open`, `not_owned`, `empty`) means
+nothing will be sent: fix the file (`chmod 600`). birdd reads the settings at
+send time, but a running birdd from before this version must be restarted
+(`bird daemon restart`, ask first) to send at all.
+
+To turn it off: `bird config notify.url off`.
+
 ## 9. Neovim integration (optional)
 
 The Neovim front end (the birdd float, `:BirdEnable`, `:BirdStatus`) lives in
@@ -274,6 +310,8 @@ rm -f "$HOME/.local/bin/bird" "$HOME/.local/bin/birdd"
 | `bird status` says `enabled: false` | Bird is off by default. Run `bird enable` (with the user's OK). |
 | `bird status` says `daemon: stopped` | Run `bird daemon start`, then `bird status` again. |
 | `bird status` shows an `update:` line | The running birdd is older than the one on disk. `bird daemon restart` (ask first: agents restart). |
+| `bird notify test` fails: secret file | `bird config --json` shows `notify.secret`. Create it (step 8b) or `chmod 600` it. |
+| `bird notify test` fails: http 4xx | The URL or the secret is wrong; the webhook refused it. |
 | `bird status` shows a `legacy:` line | A daemon from before the rename (herdd) is still running. `bird daemon restart` moves its agents to birdd. |
 | `command not found: bird` | `$HOME/.local/bin` is not on PATH (step 6). |
 | `cargo` not found right after installing Rust | `source "$HOME/.cargo/env"` or open a new shell. |

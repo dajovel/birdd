@@ -100,6 +100,7 @@ fn dispatch(args: &[String]) -> Result<Outcome, BirdError> {
         "pending" => cmd_pending(&left[1..], json),
         "answer" => cmd_answer(&left[1..], json),
         "events" => cmd_events(&left[1..], json),
+        "notify" => cmd_notify(&left[1..], right, has_dd, json),
         _ => Err(usage("unknown command")),
     }
 }
@@ -497,6 +498,52 @@ fn cmd_wait(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
         return Ok(ok(result.to_string()));
     }
     Ok(ok(format_state_or_bytes(&result)))
+}
+
+/// `bird notify test` sends a test event now; `bird notify [--agent NAME]
+/// <text>` sends a note (event `notify`), named after the pane it runs in
+/// unless `--agent` says otherwise.
+fn cmd_notify(args: &[&str], right: &[String], has_dd: bool, json_out: bool) -> Result<Outcome, BirdError> {
+    let notify_usage = "usage: bird notify <text> [--agent NAME] | bird notify test";
+    if args == ["test"] && !has_dd {
+        let runtime_dir = prepared_runtime()?;
+        let result = call(&runtime_dir, "notify.test", json!({}), Duration::from_secs(25))?;
+        if json_out {
+            return Ok(ok(result.to_string()));
+        }
+        return Ok(ok(format!("sent: http {}", result["status"])));
+    }
+    let mut agent = None;
+    let mut words: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index] {
+            "--agent" => {
+                agent = Some(*args.get(index + 1).ok_or_else(|| usage(notify_usage))?);
+                index += 1;
+            }
+            other if !other.starts_with("--") => words.push(other.to_string()),
+            _ => return Err(usage(notify_usage)),
+        }
+        index += 1;
+    }
+    let text = if has_dd { join_text(right) } else { words.join(" ") };
+    if text.trim().is_empty() {
+        return Err(usage(notify_usage));
+    }
+    let params = json!({"text": text, "agent": agent});
+    // Inside a pane, BIRD_SOCKET names the daemon that runs it (as for
+    // `bird hook`), so the note goes there and is named after this pane.
+    let pane_socket = env::var_os("BIRD_SOCKET")
+        .filter(|v| !v.is_empty() && env::var_os("BIRD_RUNTIME_DIR").is_none());
+    let result = match pane_socket {
+        Some(sock) => client::call_socket(Path::new(&sock), "notify.send", params, Duration::from_secs(10))?,
+        None => call(&prepared_runtime()?, "notify.send", params, Duration::from_secs(10))?,
+    };
+    if json_out {
+        return Ok(ok(result.to_string()));
+    }
+    Ok(ok("queued".to_string()))
 }
 
 // Bot commands: one-shot, compact JSON, safe to poll. See AGENTS.md. --------
@@ -902,12 +949,46 @@ fn cmd_rename(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     Ok(ok(format!("renamed: {old} -> {new}\n{}", format_state_or_bytes(&result))))
 }
 
+/// `bird config notify.KEY VALUE`: url (or off), secret_file, events
+/// (comma list), hold_s, agent_gap_s, max_per_hour.
+fn set_notify(key: &str, value: &str) -> Result<(), BirdError> {
+    let bad = || usage("usage: bird config notify.url URL|off | notify.secret_file PATH | notify.events waiting,done,exited,notify | notify.hold_s N | notify.agent_gap_s N | notify.max_per_hour N");
+    let value = match key {
+        "url" if value == "off" => Value::Null,
+        "url" => {
+            if !crate::notify::url_ok(value) {
+                return Err(usage("notify.url must be https (or http to 127.0.0.1)"));
+            }
+            json!(value)
+        }
+        "secret_file" if !value.is_empty() => json!(value),
+        "events" => {
+            let events: Vec<&str> = value.split(',').map(str::trim).filter(|e| !e.is_empty()).collect();
+            if events.iter().any(|e| !crate::notify::DEFAULT_EVENTS.contains(e)) {
+                return Err(usage("notify.events takes waiting, done, exited, notify"));
+            }
+            json!(events)
+        }
+        "hold_s" | "agent_gap_s" => {
+            let n: f64 = value.parse().map_err(|_| bad())?;
+            if !n.is_finite() || n < 0.0 {
+                return Err(bad());
+            }
+            json!(n)
+        }
+        "max_per_hour" => json!(value.parse::<u64>().map_err(|_| bad())?),
+        _ => return Err(bad()),
+    };
+    config::set_notify_key(key, value)
+}
+
 const CONFIG_USAGE: &str =
     "usage: bird config [sounds|notifications|show_last_screen on|off] [--json]";
 
 fn cmd_config(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     match args {
         [] => {}
+        [key, value] if key.starts_with("notify.") => set_notify(&key["notify.".len()..], value)?,
         [key, value] => {
             let on = match *value {
                 "on" | "true" => true,
@@ -927,8 +1008,9 @@ fn cmd_config(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     let alerts = config::alerts();
     let enabled = config::is_enabled();
     let word = |b: bool| if b { "on" } else { "off" };
+    let notify = crate::notify::Settings::load().describe();
     Ok(ok(format!(
-        "enabled: {enabled}\nsounds: {}\nnotifications: {}\nsound_events: done={} blocked={}\nnotification_events: done={} blocked={}\nshow_last_screen: {}",
+        "enabled: {enabled}\nsounds: {}\nnotifications: {}\nsound_events: done={} blocked={}\nnotification_events: done={} blocked={}\nshow_last_screen: {}\nnotify.url: {}\nnotify.secret_file: {} ({})\nnotify.events: {}",
         word(alerts.sounds),
         word(alerts.notifications),
         word(alerts.sound_done),
@@ -936,6 +1018,13 @@ fn cmd_config(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
         word(alerts.notify_done),
         word(alerts.notify_blocked),
         word(config::show_last_screen()),
+        notify["url"].as_str().unwrap_or("off"),
+        notify["secret_file"].as_str().unwrap_or(""),
+        notify["secret"].as_str().unwrap_or(""),
+        notify["events"]
+            .as_array()
+            .map(|e| e.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(","))
+            .unwrap_or_default(),
     )))
 }
 
@@ -1743,6 +1832,11 @@ Bird is off until `bird enable`.
   bird config sounds on|off
   bird config notifications on|off
   bird config show_last_screen on|off
+  bird config notify.url URL|off
+  bird config notify.secret_file PATH
+  bird config notify.events waiting,done,exited,notify
+  bird notify <text> [--agent NAME]
+  bird notify test
   bird hook <claude|codex>
   bird hooks print|install|uninstall <claude|codex> [--dir PATH]
   bird stop <id|name>                 (alias: exit)
