@@ -4,6 +4,10 @@ Bird is a headless supervisor for named agent panes. The daemon `birdd` owns eac
 
 Milestone 1 speaks protocol version 1 over one local Unix socket. There is no TCP, UDP, or remote access.
 
+## Install
+
+Build with `cargo build --release`. [INSTALL.md](INSTALL.md) has the full macOS (Apple Silicon) install, written for a coding agent to follow step by step: prerequisites, build, installing `bird` and `birdd` into `$HOME/.local/bin`, verification, an optional login item, updating, uninstalling, and troubleshooting.
+
 
 ## Renamed from Herd
 
