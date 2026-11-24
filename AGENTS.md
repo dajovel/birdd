@@ -1,5 +1,7 @@
 # Bird
 
+> **Installing or updating Bird?** Follow [INSTALL.md](INSTALL.md) step by step, and run each Verify block. Do not install system software without the user's OK, and never overwrite an installed binary in place (copy to a temp file, then `mv`).
+
 Bird supervises named agent panes on this machine. The daemon `birdd` owns each pane's PTY and screen. The `bird` CLI is how you list, read, and write those panes. Bird has no window. The user already has a terminal. `bird read` is the attach-free text view. `bird attach` is the live, colored view for a person at a terminal.
 
 Bird is off by default. A missing config file, a missing `enabled` field, or `"enabled": false` all mean disabled. Fresh use does nothing until `bird enable`. `bird enable` does not spawn panes. Check `bird status` first. If it says disabled, stop and say so.
