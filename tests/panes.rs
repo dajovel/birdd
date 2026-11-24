@@ -42,6 +42,9 @@ impl Guard {
         cmd.env("XDG_DATA_HOME", self.base.join("data"));
         cmd.env_remove("BIRD_EXITED_KEEP_MS");
         cmd.env_remove("HERD_RUNTIME_DIR");
+        // Agent records birdd reads for session ids: never the real ones.
+        cmd.env("CLAUDE_CONFIG_DIR", self.base.join("claude-home"));
+        cmd.env("GROK_HOME", self.base.join("grok-home"));
         if let Some(ms) = self.keep_ms {
             cmd.env("BIRD_EXITED_KEEP_MS", ms.to_string());
         }
@@ -257,6 +260,85 @@ fn restart_and_resume_keep_the_name_and_id() {
     wait_screen(&guard, "plain", "PLAIN-UP");
     must(guard.run(&["stop", "plain"]));
     must(guard.run(&["stop", "ag"]));
+}
+
+/// A stand-in agent named `name` that reports no hooks. It leaves the same
+/// record the real agent does: Claude's `sessions/<pid>.json`, Grok's
+/// `active_sessions.json` row, Codex's open rollout transcript.
+fn hookless_agent(guard: &Guard, name: &str, record: &str) -> PathBuf {
+    let dir = guard.base.join("bin");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\nprintf 'ARGS[%s]\\n' \"$*\"\n{record}\nexec sleep 60\n")).unwrap();
+    let _ = Command::new("/bin/chmod").args(["755"]).arg(&path).status();
+    path
+}
+
+#[test]
+fn resume_reopens_the_conversation_without_hooks() {
+    let guard = Guard::new(None);
+    let claude_home = guard.base.join("claude-home");
+    let grok_home = guard.base.join("grok-home");
+    let codex_dir = guard.base.join("codex-home/sessions/2026/11/24");
+    for d in [claude_home.join("sessions"), grok_home.clone(), codex_dir.clone()] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let claude_id = "1a4a3e0f-8c72-4814-b09e-63b12a23a87c";
+    let grok_id = "01a206fb-32d8-7ef3-b337-635edac19977";
+    let codex_id = "01a20c7b-ebd0-70b3-9686-e9d2491e4ede";
+    let claude = hookless_agent(
+        &guard,
+        "claude",
+        &format!(
+            "printf '{{\"pid\":%s,\"sessionId\":\"{claude_id}\"}}' $$ > '{}/sessions/'$$.json",
+            claude_home.display()
+        ),
+    );
+    let grok = hookless_agent(
+        &guard,
+        "grok",
+        &format!(
+            "printf '[{{\"session_id\":\"{grok_id}\",\"pid\":%s}}]' $$ > '{}/active_sessions.json'",
+            grok_home.display()
+        ),
+    );
+    let codex = hookless_agent(
+        &guard,
+        "codex",
+        &format!("exec 3>>'{}/rollout-2026-11-24T08-36-17-{codex_id}.jsonl'", codex_dir.display()),
+    );
+    let cases = [
+        ("cl", claude, format!("--resume {claude_id} --model opus")),
+        ("gk", grok, format!("--resume {grok_id} --model opus")),
+        ("cx", codex, format!("resume {codex_id} --model opus")),
+    ];
+    for (name, bin, _) in &cases {
+        let bin = bin.to_str().unwrap();
+        // The Neovim float starts agents behind `env K=V`.
+        must(guard.run(&["run", name, "--", "/usr/bin/env", "BIRD_TEST=1", bin, "--model", "opus"]));
+        wait_screen(&guard, name, "ARGS[--model opus]");
+    }
+    for ((name, _, want), id) in cases.iter().zip([claude_id, grok_id, codex_id]) {
+        wait_for("session id read from the agent's records", Duration::from_secs(12), || {
+            let p = guard.pane(name);
+            (p["session_id"] != id || p["resumable"] != true).then(|| p.to_string())
+        });
+        // Stop, then lose the record (the real agents remove theirs on exit):
+        // birdd already keeps the id.
+        must(guard.run(&["stop", name]));
+        let _ = fs::remove_file(grok_home.join("active_sessions.json"));
+        let out = must(guard.run(&["resume", name, "--json"]));
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(body["resumed"], true, "{name}: {body}");
+        wait_screen(&guard, name, &format!("ARGS[{want}]"));
+    }
+    // A live agent: resume --stop reads the id at that moment and reopens it.
+    let out = must(guard.run(&["resume", "cl", "--stop", "--json"]));
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["resumed"], true, "{body}");
+    for (name, _, _) in &cases {
+        must(guard.run(&["stop", name]));
+    }
 }
 
 #[test]

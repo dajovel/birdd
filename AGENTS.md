@@ -96,6 +96,7 @@ Install and uninstall are opt-in. They require `--dir`, show the change, and wri
 bird list --json                 # each pane has a stable "id"
 bird reattach NAME               # live: attach; exited: print the frozen screen
 bird resume NAME                 # reopen the agent's own conversation, or restart clean
+                                 # (session id from hooks, or read from the agent's own records)
 bird restart NAME                # run the original argv in the original cwd
 bird remove NAME
 bird daemon restart              # restart birdd; live panes come back, resumed where possible

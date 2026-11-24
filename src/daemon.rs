@@ -14,6 +14,7 @@ use crate::protocol::{self, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, VERSION};
 use crate::pty::{self, Pty};
 use crate::relaunch;
 use crate::runtime;
+use crate::sessions;
 use crate::spool;
 use crate::vt::{self, Vt};
 use serde_json::{json, Value};
@@ -141,6 +142,8 @@ struct Meta {
     agent_moved: Option<Instant>,
     /// The screen says a background task is running (a note, not activity).
     background: bool,
+    /// When the agent's own records were last read for its session id.
+    session_checked: Option<Instant>,
 }
 
 /// Reap state. Signalling and reaping both happen under this lock, so a
@@ -781,6 +784,7 @@ fn new_meta(cwd: &str, argv: &[String], status: Status, start_sec: u64) -> Meta 
         screen_changed: Instant::now(),
         agent_moved: None,
         background: false,
+        session_checked: None,
     }
 }
 
@@ -1379,6 +1383,8 @@ fn stop_method(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError>
 
 fn stop_pane(server: &Arc<Server>, pane: &Pane) -> Result<Option<i32>, BirdError> {
     let signalled = !is_exited(pane);
+    // The conversation it has open now, so a later resume reopens that one.
+    refresh_session(server, pane, true);
     let result = stop_process(pane);
     if signalled {
         server.log.event(
@@ -1670,6 +1676,51 @@ fn note_output_hints(pane: &Pane, before: &str, after: &str) {
     }
 }
 
+/// How often a live agent's own records are read for its session id.
+const SESSION_EVERY: Duration = Duration::from_secs(5);
+
+/// Read the session id a live agent pane has open from the agent's own
+/// records (see `sessions`), so `resume` reopens that conversation even when
+/// no hook reported it. `force` skips the SESSION_EVERY wait. A changed id
+/// is kept in the pane's memory record. Returns true when it changed.
+fn refresh_session(server: &Arc<Server>, pane: &Pane, force: bool) -> bool {
+    let now = Instant::now();
+    let agent = {
+        let mut meta = lock_meta(&pane.meta);
+        if is_exited_meta(&meta) {
+            return false;
+        }
+        let due = force
+            || meta
+                .session_checked
+                .is_none_or(|at| now.saturating_duration_since(at) >= SESSION_EVERY);
+        if !due {
+            return false;
+        }
+        meta.session_checked = Some(now);
+        match relaunch::agent_of(&meta.run_argv).or_else(|| relaunch::agent_of(&meta.argv)) {
+            Some(agent) => agent,
+            None => return false,
+        }
+    };
+    if !process_matches(pane) {
+        return false;
+    }
+    let Some(id) = sessions::discover(agent, &sessions::process_tree(pane.pid)) else {
+        return false;
+    };
+    let changed = {
+        let mut meta = lock_meta(&pane.meta);
+        let changed = meta.status.session_id != id;
+        meta.status.session_id = id;
+        changed
+    };
+    if changed {
+        remember_pane(server, pane);
+    }
+    changed
+}
+
 /// Activity from the screen, for every live pane without hook evidence.
 /// Called from the accept loop every SAMPLE_EVERY.
 fn sample_screens(server: &Arc<Server>) {
@@ -1678,6 +1729,7 @@ fn sample_screens(server: &Arc<Server>) {
         if is_exited(&pane) {
             continue;
         }
+        refresh_session(server, &pane, false);
         let lines = lock_vt(&pane.vt).screen_lines();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         std::hash::Hash::hash(&lines, &mut hasher);
@@ -1810,6 +1862,9 @@ fn relaunch_pane(
     stop: bool,
 ) -> Result<(Arc<Pane>, bool), BirdError> {
     let live = lock_map(&server.panes).get(name).cloned();
+    if let Some(pane) = &live {
+        refresh_session(server, pane, true);
+    }
     let (argv, cwd, session) = match &live {
         Some(pane) => {
             let meta = lock_meta(&pane.meta);

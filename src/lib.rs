@@ -29,6 +29,7 @@ pub mod protocol;
 pub mod pty;
 pub mod relaunch;
 pub mod runtime;
+pub mod sessions;
 pub mod spool;
 pub mod vt;
 
