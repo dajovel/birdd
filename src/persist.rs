@@ -1,7 +1,10 @@
-//! Remembered pane marks. This file does not store a screen or a live process.
+//! Remembered panes. This file does not store a screen or a live process.
 //!
-//! A daemon restart loads the marks and shows those panes as exited. It does
-//! not open PTYs for them.
+//! Each record keeps the pane's stable id, its launch argv and cwd, the
+//! agent's session id, and its status marks. A daemon start loads them and
+//! shows those panes as exited, so they can be resumed, restarted, or
+//! removed. Panes marked `relaunch` (by `herd daemon restart`) are started
+//! again by the next daemon.
 
 use crate::activity::{Activity, Source, Status};
 use crate::error::{code, HerdError};
@@ -23,6 +26,29 @@ pub struct Record {
     pub status: Status,
     pub last_pid: u32,
     pub start_sec: u64,
+    /// Stable pane id. It survives stop, restart, resume, rename, and a
+    /// daemon restart, and ends with `herd remove`.
+    pub id: String,
+    /// The argv and cwd the pane was launched with (not a resume argv).
+    pub argv: Vec<String>,
+    pub launch_cwd: String,
+    /// Start this pane again when the next daemon starts.
+    pub relaunch: bool,
+}
+
+impl Record {
+    pub fn new(name: &str, status: Status) -> Self {
+        Self {
+            name: name.to_string(),
+            status,
+            last_pid: 0,
+            start_sec: 0,
+            id: String::new(),
+            argv: Vec::new(),
+            launch_cwd: String::new(),
+            relaunch: false,
+        }
+    }
 }
 
 pub fn data_dir() -> Result<PathBuf, HerdError> {
@@ -99,6 +125,28 @@ pub fn load(dir: &Path) -> BTreeMap<String, Record> {
                 status,
                 last_pid: pane.get("last_pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
                 start_sec: pane.get("start_sec").and_then(|v| v.as_u64()).unwrap_or(0),
+                id: pane
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|id| crate::name::validate(id))
+                    .unwrap_or("")
+                    .to_string(),
+                argv: pane
+                    .get("argv")
+                    .and_then(|v| v.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                launch_cwd: pane
+                    .get("launch_cwd")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                relaunch: pane.get("relaunch").and_then(|v| v.as_bool()).unwrap_or(false),
             },
         );
     }
@@ -156,6 +204,10 @@ fn encode(records: &BTreeMap<String, Record>) -> Vec<u8> {
                 "session_ended": rec.status.session_ended,
                 "last_pid": rec.last_pid,
                 "start_sec": rec.start_sec,
+                "id": rec.id,
+                "argv": rec.argv,
+                "launch_cwd": rec.launch_cwd,
+                "relaunch": rec.relaunch,
             })
         })
         .collect();
@@ -299,10 +351,13 @@ mod tests {
         records.insert(
             "agent".into(),
             Record {
-                name: "agent".into(),
-                status,
                 last_pid: 9,
                 start_sec: 10,
+                id: "a1b2c3d4e5f6".into(),
+                argv: vec!["claude".into(), "--model".into(), "opus".into()],
+                launch_cwd: "/tmp/work".into(),
+                relaunch: true,
+                ..Record::new("agent", status)
             },
         );
         store(&dir, &records).unwrap();
@@ -321,6 +376,10 @@ mod tests {
         assert_eq!(rec.status.acked_id, 1);
         assert_eq!(rec.status.session_id, "sess");
         assert_eq!(rec.last_pid, 9);
+        assert_eq!(rec.id, "a1b2c3d4e5f6");
+        assert_eq!(rec.argv, vec!["claude", "--model", "opus"]);
+        assert_eq!(rec.launch_cwd, "/tmp/work");
+        assert!(rec.relaunch);
         let _ = fs::remove_dir_all(&dir);
     }
 }

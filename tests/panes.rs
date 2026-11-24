@@ -1,5 +1,5 @@
-//! Exited panes can be removed and drop out on their own; activity comes
-//! from the screen when there are no hooks.
+//! Pane lifecycle (stop keeps the pane, reattach, resume, restart, remove,
+//! daemon restart) and activity from the screen when there are no hooks.
 //!
 //! Every command uses an isolated runtime, config, and data directory.
 
@@ -148,18 +148,165 @@ fn exited_panes_can_be_removed_and_a_live_one_needs_stop() {
     must(guard.run(&["remove", "live", "--stop"]));
 }
 
-#[test]
-fn exited_panes_drop_out_of_the_list_on_their_own() {
-    let guard = Guard::new(Some(600));
-    must(guard.run(&["run", "gone", "--", "/bin/sh", "-c", "exit 0"]));
-    must(guard.run(&["run", "stays", "--", "/bin/sleep", "60"]));
-    must(guard.run(&["wait", "gone", "--until", "exited", "--timeout", "5000"]));
-    wait_for("exited pane pruned", Duration::from_secs(6), || {
-        let names = guard.names();
-        names.contains(&"gone".to_string()).then(|| format!("{names:?}"))
+fn screen_text(guard: &Guard, name: &str) -> String {
+    let out = must(guard.run(&["read", name, "--screen"]));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn wait_screen(guard: &Guard, name: &str, want: &str) {
+    wait_for(&format!("{name} screen shows {want}"), Duration::from_secs(8), || {
+        let text = screen_text(guard, name);
+        (!text.contains(want)).then_some(text)
     });
-    assert!(guard.names().contains(&"stays".to_string()), "a live pane is never pruned");
-    must(guard.run(&["stop", "stays"]));
+}
+
+#[test]
+fn stopped_panes_stay_with_their_id_and_last_screen() {
+    // The old auto-drop knob must do nothing now.
+    let guard = Guard::new(Some(300));
+    must(guard.run(&["run", "keep", "--", "/bin/sh", "-c", "echo FROZEN-MARK; exec sleep 60"]));
+    wait_screen(&guard, "keep", "FROZEN-MARK");
+    let id = guard.pane("keep")["id"].as_str().unwrap().to_string();
+    assert_eq!(id.len(), 12, "{id}");
+    must(guard.run(&["exit", "keep"]));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(guard.names().contains(&"keep".to_string()), "a stopped pane stays listed");
+    // The id finds the same pane, and the screen is still there.
+    let by_id = guard.pane(&id);
+    assert_eq!(by_id["name"], "keep", "{by_id}");
+    assert_eq!(by_id["lifecycle"], "exited", "{by_id}");
+    assert_eq!(by_id["screen_kept"], true, "{by_id}");
+    let frozen = must(guard.run(&["reattach", &id]));
+    let text = String::from_utf8_lossy(&frozen.stdout);
+    assert!(text.contains("FROZEN-MARK"), "{text}");
+    assert!(text.contains("herd resume keep"), "{text}");
+    let json = must(guard.run(&["reattach", "keep", "--json"]));
+    let body: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(body["live"], false, "{body}");
+    assert!(body["screen"].to_string().contains("FROZEN-MARK"), "{body}");
+    // Remove still works, by id.
+    must(guard.run(&["remove", &id]));
+    assert!(!guard.names().contains(&"keep".to_string()));
+}
+
+/// A stand-in `claude`: prints its argv, reports a session id through the
+/// real hook path, then waits.
+fn fake_claude(guard: &Guard) -> PathBuf {
+    let dir = guard.base.join("bin");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("claude");
+    let script = format!(
+        "#!/bin/sh\nprintf 'ARGS[%s]\\n' \"$*\"\nprintf '%s' '{{\"hook_event_name\":\"SessionStart\",\"session_id\":\"sess-42\",\"cwd\":\"/tmp\"}}' | '{}' hook claude\nexec sleep 60\n",
+        guard.herd.display()
+    );
+    fs::write(&path, script).unwrap();
+    let _ = Command::new("/bin/chmod").args(["755"]).arg(&path).status();
+    path
+}
+
+#[test]
+fn restart_and_resume_keep_the_name_and_id() {
+    let guard = Guard::new(None);
+    let claude = fake_claude(&guard);
+    let claude = claude.to_str().unwrap();
+    let cwd = guard.base.to_str().unwrap().to_string();
+    must(guard.run(&["run", "ag", "--cwd", &cwd, "--", claude, "--model", "opus"]));
+    wait_screen(&guard, "ag", "ARGS[--model opus]");
+    wait_for("session id reported", Duration::from_secs(8), || {
+        let p = guard.pane("ag");
+        (p["session_id"] != "sess-42").then(|| p.to_string())
+    });
+    let first = guard.pane("ag");
+    let id = first["id"].as_str().unwrap().to_string();
+    assert_eq!(first["agent"], "claude", "{first}");
+    assert_eq!(first["resumable"], true, "{first}");
+
+    // A live pane needs --stop.
+    let refused = guard.run(&["resume", "ag"]);
+    assert!(!refused.status.success(), "{}", explain(&refused));
+    assert!(pid_alive(first["pid"].as_u64().unwrap()));
+
+    let out = must(guard.run(&["resume", "ag", "--stop", "--json"]));
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["resumed"], true, "{body}");
+    assert_eq!(body["id"], id.as_str(), "{body}");
+    assert!(!pid_alive(first["pid"].as_u64().unwrap()), "the old agent was stopped");
+    wait_screen(&guard, "ag", "ARGS[--resume sess-42 --model opus]");
+    let resumed = guard.pane("ag");
+    assert_eq!(resumed["launch_cwd"], cwd.as_str(), "{resumed}");
+    assert_eq!(resumed["argv"][1], "--model", "launch argv is kept: {resumed}");
+
+    // Restart runs the launch argv, clean.
+    must(guard.run(&["stop", id.as_str()]));
+    let out = must(guard.run(&["restart", id.as_str(), "--json"]));
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["resumed"], false, "{body}");
+    assert_eq!(body["name"], "ag", "{body}");
+    assert_eq!(body["id"], id.as_str(), "{body}");
+    wait_screen(&guard, "ag", "ARGS[--model opus]");
+    assert!(!screen_text(&guard, "ag").contains("--resume"));
+
+    // No session id: resume falls back to a clean restart.
+    must(guard.run(&["run", "plain", "--", "/bin/sh", "-c", "echo PLAIN-UP; exec sleep 60"]));
+    wait_screen(&guard, "plain", "PLAIN-UP");
+    must(guard.run(&["stop", "plain"]));
+    let out = must(guard.run(&["resume", "plain", "--json"]));
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["resumed"], false, "{body}");
+    wait_screen(&guard, "plain", "PLAIN-UP");
+    must(guard.run(&["stop", "plain"]));
+    must(guard.run(&["stop", "ag"]));
+}
+
+#[test]
+fn daemon_restart_brings_panes_back_and_resumes_agents() {
+    let guard = Guard::new(None);
+    let claude = fake_claude(&guard);
+    let claude = claude.to_str().unwrap();
+    must(guard.run(&["run", "ag", "--", claude]));
+    must(guard.run(&["run", "sh1", "--", "/bin/sh", "-c", "echo SH-UP; exec sleep 60"]));
+    must(guard.run(&["run", "done1", "--", "/bin/sh", "-c", "exit 3"]));
+    must(guard.run(&["wait", "done1", "--until", "exited", "--timeout", "5000"]));
+    wait_for("session id reported", Duration::from_secs(8), || {
+        let p = guard.pane("ag");
+        (p["session_id"] != "sess-42").then(|| p.to_string())
+    });
+    let ids: Vec<String> = ["ag", "sh1", "done1"]
+        .iter()
+        .map(|n| guard.pane(n)["id"].as_str().unwrap().to_string())
+        .collect();
+    let old_status: Value =
+        serde_json::from_slice(&must(guard.run(&["status", "--json"])).stdout).unwrap();
+    assert_eq!(old_status["daemon_outdated"], false, "{old_status}");
+    let old_pid = old_status["pid"].as_u64().unwrap();
+    let ag_pid = guard.pane("ag")["pid"].as_u64().unwrap();
+
+    let out = must(guard.run(&["daemon", "restart", "--json"]));
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_ne!(body["pid"].as_u64().unwrap(), old_pid, "{body}");
+    assert!(!pid_alive(old_pid));
+    assert!(!pid_alive(ag_pid));
+    let panes = body["panes"].as_array().unwrap();
+    let ag = panes.iter().find(|p| p["name"] == "ag").expect("ag came back");
+    assert_eq!(ag["resumed"], true, "{body}");
+    let sh = panes.iter().find(|p| p["name"] == "sh1").expect("sh1 came back");
+    assert_eq!(sh["resumed"], false, "{body}");
+    assert!(panes.iter().all(|p| p["name"] != "done1"), "an exited pane stays exited");
+
+    wait_screen(&guard, "ag", "ARGS[--resume sess-42]");
+    wait_screen(&guard, "sh1", "SH-UP");
+    for (name, id) in ["ag", "sh1", "done1"].iter().zip(&ids) {
+        assert_eq!(guard.pane(name)["id"], id.as_str(), "{name} kept its id");
+    }
+    assert_eq!(guard.pane("done1")["lifecycle"], "exited");
+    // A later plain daemon start does not relaunch anything again.
+    must(guard.run(&["stop", "ag"]));
+    must(guard.run(&["stop", "sh1"]));
+    must(guard.run(&["daemon", "stop"]));
+    must(guard.run(&["daemon", "start"]));
+    for name in ["ag", "sh1", "done1"] {
+        assert_eq!(guard.pane(name)["lifecycle"], "exited", "{name}");
+    }
 }
 
 /// A pane that shows the contents of `ctl` (redrawn only when it changes).
@@ -200,6 +347,21 @@ fn the_screen_tells_working_waiting_and_idle() {
 
     fs::write(&ctl, "> ").unwrap();
     wait_activity(&guard, "idle", Duration::from_secs(8));
+
+    // The Claude Code permission box is waiting, even while a line above
+    // it keeps changing and its footer says "Esc to cancel".
+    let permission = "\u{256d}\u{2500}\u{2500}\u{256e}\n\u{2502} \u{25a1} Permission\n\u{2502} Test prompt: may I run `sudo launchctl kickstart -k system/x`?\n\u{2502} \u{276f} 1. Allow\n\u{2502}   2. Deny\n\u{2502}   3. Ask again later\n\u{2502}   4. Type something.\n\u{2502}   5. Chat about this\n\u{2570}\u{2500}\u{2500}\u{256f}\n  Enter to select \u{b7} \u{2191}/\u{2193} to navigate \u{b7} Esc to cancel";
+    let start = Instant::now();
+    let mut tick = 0;
+    let mut last = Value::Null;
+    while start.elapsed() < Duration::from_secs(4) {
+        tick += 1;
+        fs::write(&ctl, format!("tick {tick}\n{permission}")).unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        last = guard.pane("agent");
+        assert_ne!(last["activity"], "working", "permission box read as working: {last}");
+    }
+    assert_eq!(last["activity"], "blocked", "{last}");
 
     // A screen the agent keeps changing, with no marker, is working.
     let start = Instant::now();

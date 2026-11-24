@@ -74,7 +74,7 @@ herd remove NAME
 
 `herd seen NAME --id N` acknowledges completion `N`, the `completion_id` you read from `list`, `get`, `wait`, or `prompt --wait`. Prefer it: a newer completion that arrived after you looked stays `done`. `herd seen NAME` without `--id` acknowledges whatever completion is current. `herd seen --all` acknowledges each current completion. A new user prompt clears `done`. A late seen of an older completion does not clear a newer one.
 
-`herd remove` drops an exited pane from `herd list`; it refuses a live pane unless `--stop` is given. Exited panes drop out on their own five minutes after they exit. Run `herd stop` only when the user asked you to stop that pane. Stopping a pane that already exited sends no signal. Leave panes you were not asked to stop, including someone else's pane.
+`herd remove` drops an exited pane from `herd list`; it refuses a live pane unless `--stop` is given. Exited panes stay listed, with their last screen, until removed. Run `herd stop` only when the user asked you to stop that pane. Stopping a pane that already exited sends no signal. Leave panes you were not asked to stop, including someone else's pane.
 
 ## Hooks
 
@@ -89,6 +89,19 @@ herd hooks uninstall claude --dir PATH
 `herd hook` reads one JSON payload from stdin. It keeps the event name, session id, cwd, notification type, and tool name. It exits 0 and prints nothing. It does not start `herdd`. If the socket is down it appends one spool line and still exits 0. Do not put secrets or prompt text in hook payloads. Herd drops those fields and does not log them.
 
 Install and uninstall are opt-in. They require `--dir`, show the change, and write a backup before editing an existing file. Pass a directory you mean to edit.
+
+## Lifecycle
+
+```
+herd list --json                 # each pane has a stable "id"
+herd reattach NAME               # live: attach; exited: print the frozen screen
+herd resume NAME                 # reopen the agent's own conversation, or restart clean
+herd restart NAME                # run the original argv in the original cwd
+herd remove NAME
+herd daemon restart              # restart herdd; live panes come back, resumed where possible
+```
+
+Commands take the pane id or the name. `herd stop` keeps the pane and its last screen; it stays listed until `herd remove`. `resume` and `restart` refuse a live pane unless `--stop`. Run `stop`, `resume --stop`, `restart --stop`, `remove`, and `daemon restart` only when the user asked: each one ends a running agent. `herd status` says when the herdd on disk is newer than the running daemon; tell the user, do not restart it yourself.
 
 ## Start
 
@@ -131,7 +144,7 @@ The flags live in the same `config.json` as `enabled`, and `herd enable` and `he
 
 `sounds` and `notifications` default to false. Each per-event key defaults to true once its master flag is on; set one to `false` to silence that event. Do not turn alerts on unless the user asked for them.
 
-`herd run`, `herd send`, `herd prompt`, `herd keys`, `herd attach`, and `herd daemon start` fail with `disabled` while the flag is off. The daemon enforces this too, so a direct socket client cannot bypass it. `herd list`, `herd read`, `herd wait`, `herd seen`, `herd stop`, and `herd remove` can still reach a daemon that is already running, so live panes can be inspected and wound down. `herd disable` does not kill those panes. While Herd is disabled, Neovim uses herdr again.
+`herd run`, `herd send`, `herd prompt`, `herd keys`, `herd attach`, `herd resume`, `herd restart`, `herd daemon start`, and `herd daemon restart` fail with `disabled` while the flag is off. The daemon enforces this too, so a direct socket client cannot bypass it. `herd list`, `herd read`, `herd wait`, `herd seen`, `herd stop`, and `herd remove` can still reach a daemon that is already running, so live panes can be inspected and wound down. `herd disable` does not kill those panes. While Herd is disabled, Neovim uses herdr again.
 
 ## After a restart
 

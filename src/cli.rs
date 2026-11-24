@@ -83,8 +83,11 @@ fn dispatch(args: &[String]) -> Result<Outcome, HerdError> {
         "rename" => cmd_rename(&left[1..], json),
         "config" => cmd_config(&left[1..], json),
         "hooks" => cmd_hooks(&left[1..]),
-        "stop" => cmd_stop(&left[1..], json),
+        "stop" | "exit" => cmd_stop(&left[1..], json),
         "remove" | "rm" => cmd_remove(&left[1..], json),
+        "reattach" => cmd_reattach(&left[1..], json),
+        "resume" => cmd_relaunch(&left[1..], json, true),
+        "restart" => cmd_relaunch(&left[1..], json, false),
         "enable" => cmd_enable(&left[1..], json),
         "disable" => cmd_disable(&left[1..], json),
         "status" => cmd_feature_status(&left[1..], json),
@@ -648,7 +651,109 @@ fn cmd_stop(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
         return Ok(ok(result.to_string()));
     }
     let pid = result.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
-    Ok(ok(format!("name: {name}\npid: {pid}\nlifecycle: exited")))
+    Ok(ok(format!("name: {name}\npid: {pid}\nlifecycle: exited\nnote: the pane and its last screen are kept; herd resume, herd restart, or herd remove")))
+}
+
+/// `herd reattach <id|name>`: attach to a live pane. An exited pane prints
+/// its frozen last screen and how to start it again. `--json` never
+/// attaches: it prints the pane and its screen.
+fn cmd_reattach(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
+    const USAGE: &str = "usage: herd reattach <id|name> [--observe]";
+    let observe = args.contains(&"--observe");
+    let rest: Vec<&str> = args.iter().copied().filter(|a| *a != "--observe").collect();
+    let key = one_name(&rest, USAGE)?;
+    let runtime_dir = observe_runtime()?;
+    let info = call(&runtime_dir, "pane.get", json!({"name": key}), Duration::from_secs(10))?;
+    let name = info.get("name").and_then(|v| v.as_str()).unwrap_or(key).to_string();
+    let exited = info.get("lifecycle").and_then(|v| v.as_str()) == Some("exited");
+    let screen = if exited || json_out {
+        call(
+            &runtime_dir,
+            "pane.read",
+            json!({"name": name, "screen": true}),
+            Duration::from_secs(10),
+        )
+        .ok()
+        .and_then(|r| r.get("lines").cloned())
+    } else {
+        None
+    };
+    if json_out {
+        return Ok(ok(json!({
+            "pane": info,
+            "live": !exited,
+            "screen": screen.unwrap_or(Value::Null),
+        })
+        .to_string()));
+    }
+    if !exited {
+        let runtime_dir = prepared_runtime()?;
+        let exit = crate::attach::run(
+            &runtime_dir,
+            &crate::attach::Options { name: &name, observe, size: None },
+        )?;
+        return Ok(Outcome { text: String::new(), exit });
+    }
+    let mut lines: Vec<String> = screen
+        .as_ref()
+        .and_then(|v| v.as_array())
+        .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    if screen.is_none() {
+        lines.push("(no screen kept: this pane is from an earlier daemon)".to_string());
+    }
+    let code = match info.get("exit_code").and_then(|v| v.as_i64()) {
+        Some(c) => format!(" (code {c})"),
+        None => String::new(),
+    };
+    lines.push(String::new());
+    lines.push(format!(
+        "[herd: {name} exited{code}. herd resume {name} · herd restart {name} · herd remove {name}]"
+    ));
+    Ok(ok(lines.join("\n")))
+}
+
+/// `herd resume` and `herd restart`.
+fn cmd_relaunch(args: &[&str], json_out: bool, resume: bool) -> Result<Outcome, HerdError> {
+    let usage_text = if resume {
+        "usage: herd resume <id|name> [--stop]"
+    } else {
+        "usage: herd restart <id|name> [--stop]"
+    };
+    let stop = args.contains(&"--stop");
+    let rest: Vec<&str> = args.iter().copied().filter(|a| *a != "--stop").collect();
+    let key = one_name(&rest, usage_text)?;
+    let runtime_dir = prepared_runtime()?;
+    let method = if resume { "pane.resume" } else { "pane.restart" };
+    let result = call(
+        &runtime_dir,
+        method,
+        json!({"name": key, "stop": stop}),
+        Duration::from_secs(30),
+    )?;
+    if json_out {
+        return Ok(ok(result.to_string()));
+    }
+    Ok(ok(format_launch(&result)))
+}
+
+fn format_launch(result: &Value) -> String {
+    let field = |key: &str| result.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let pid = result.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
+    let resumed = result.get("resumed").and_then(|v| v.as_bool()).unwrap_or(false);
+    let argv = result
+        .get("argv")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" "))
+        .unwrap_or_default();
+    format!(
+        "name: {}\nid: {}\npid: {pid}\nresumed: {resumed}\nargv: {argv}",
+        field("name"),
+        field("id"),
+    )
 }
 
 fn cmd_remove(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
@@ -672,13 +777,14 @@ fn cmd_remove(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
 fn cmd_daemon(args: &[&str], json_out: bool) -> Result<Outcome, HerdError> {
     let action = args.first().copied().unwrap_or("");
     if args.len() > 1 {
-        return Err(usage("usage: herd daemon start|stop|status"));
+        return Err(usage("usage: herd daemon start|stop|restart|status"));
     }
     match action {
         "start" => daemon_start(json_out),
         "stop" => daemon_stop(json_out),
+        "restart" => daemon_restart(json_out),
         "status" => daemon_status(json_out),
-        _ => Err(usage("usage: herd daemon start|stop|status")),
+        _ => Err(usage("usage: herd daemon start|stop|restart|status")),
     }
 }
 
@@ -707,6 +813,161 @@ fn daemon_stop(json_out: bool) -> Result<Outcome, HerdError> {
     Ok(ok(format!("status: stopped\nsocket: {}", socket.display())))
 }
 
+/// One pane to start again after a restart of an older herdd that does not
+/// know `daemon.restart`.
+struct Relaunch {
+    name: String,
+    argv: Vec<String>,
+    cwd: String,
+    session: String,
+}
+
+/// `herd daemon restart`: stop herdd (its panes stop too), start the
+/// on-disk herdd, and bring back every pane that was live, resuming the
+/// agent's conversation where a session id is known. Never run on its own.
+fn daemon_restart(json_out: bool) -> Result<Outcome, HerdError> {
+    if !config::is_enabled() {
+        return Err(config::disabled_error());
+    }
+    let runtime_dir = runtime::runtime_dir()?;
+    runtime::ensure_runtime_dir(&runtime_dir)?;
+    let mut legacy: Vec<Relaunch> = Vec::new();
+    if let Ok(hello) = client::try_hello(&runtime_dir) {
+        let old_pid = client::daemon_pid_from_hello(&hello).unwrap_or(0);
+        match call(&runtime_dir, "daemon.restart", json!({}), Duration::from_secs(10)) {
+            Ok(_) => {}
+            Err(err) if err.message == "unknown method" => {
+                legacy = legacy_plan(&runtime_dir)?;
+                call(&runtime_dir, "daemon.stop", json!({}), Duration::from_secs(10))?;
+            }
+            Err(err) => return Err(err),
+        }
+        wait_daemon_gone(&runtime_dir, old_pid)?;
+    }
+    client::ensure_daemon(&runtime_dir)?;
+    let mut failed = Vec::new();
+    for plan in &legacy {
+        let mut params = json!({"name": plan.name, "argv": plan.argv, "cwd": plan.cwd});
+        if !plan.session.is_empty() {
+            params["resume_session"] = json!(plan.session);
+        }
+        if call(&runtime_dir, "pane.spawn", params, Duration::from_secs(10)).is_err() {
+            failed.push(plan.name.clone());
+        }
+    }
+    let hello = client::try_hello(&runtime_dir)?;
+    let pid = client::daemon_pid_from_hello(&hello).unwrap_or(0);
+    let list = call(&runtime_dir, "pane.list", json!({}), Duration::from_secs(10))?;
+    let live: Vec<Value> = list
+        .get("panes")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter(|p| p.get("lifecycle").and_then(|v| v.as_str()) != Some("exited"))
+                .map(|p| {
+                    json!({
+                        "name": p.get("name").cloned().unwrap_or(Value::Null),
+                        "id": p.get("id").cloned().unwrap_or(Value::Null),
+                        "resumed": p.get("resumed").cloned().unwrap_or(json!(false)),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if json_out {
+        return Ok(ok(json!({
+            "status": "running",
+            "pid": pid,
+            "panes": live,
+            "failed": failed,
+        })
+        .to_string()));
+    }
+    let mut lines = vec!["status: running".to_string(), format!("pid: {pid}")];
+    for pane in &live {
+        let name = pane["name"].as_str().unwrap_or("");
+        let how = if pane["resumed"] == true { "resumed" } else { "restarted" };
+        lines.push(format!("pane: {name} {how}"));
+    }
+    for name in &failed {
+        lines.push(format!("pane: {name} failed to start"));
+    }
+    Ok(ok(lines.join("\n")))
+}
+
+/// What an older herdd can tell us about its live panes before it stops.
+fn legacy_plan(runtime_dir: &Path) -> Result<Vec<Relaunch>, HerdError> {
+    let list = call(runtime_dir, "pane.list", json!({}), Duration::from_secs(10))?;
+    let mut out = Vec::new();
+    for pane in list.get("panes").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+        if pane.get("lifecycle").and_then(|v| v.as_str()) == Some("exited") {
+            continue;
+        }
+        let Some(name) = pane.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(info) = call(runtime_dir, "pane.get", json!({"name": name}), Duration::from_secs(10))
+        else {
+            continue;
+        };
+        let argv: Vec<String> = info
+            .get("argv")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        if argv.is_empty() {
+            continue;
+        }
+        let text = |key: &str| info.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        out.push(Relaunch {
+            name: name.to_string(),
+            argv,
+            cwd: text("cwd"),
+            session: text("session_id"),
+        });
+    }
+    Ok(out)
+}
+
+/// Wait until the old daemon no longer answers and its process is gone, so
+/// the new one can take the runtime lock.
+fn wait_daemon_gone(runtime_dir: &Path, pid: u32) -> Result<(), HerdError> {
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(60) {
+        let answering = client::try_hello(runtime_dir).is_ok();
+        let alive = pid > 0 && unsafe { libc::kill(pid as i32, 0) } == 0;
+        if !answering && !alive {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Err(HerdError::new(code::TIMEOUT, "the old herdd did not stop"))
+}
+
+/// True when the herdd binary on disk is newer than the running daemon.
+pub fn binary_newer(binary_mtime_sec: u64, daemon_start_sec: u64) -> bool {
+    daemon_start_sec != 0 && binary_mtime_sec > daemon_start_sec
+}
+
+fn daemon_outdated(pid: u32) -> bool {
+    let Some(info) = crate::ancestry::proc_info(pid as i32) else {
+        return false;
+    };
+    let Ok(path) = runtime::sibling_herdd() else {
+        return false;
+    };
+    let mtime = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    binary_newer(mtime, info.start_sec)
+}
+
+const OUTDATED_NOTE: &str = "herdd on disk is newer than the running daemon; run `herd daemon restart` to load it (agents restart and resume where possible)";
+
 fn daemon_status(json_out: bool) -> Result<Outcome, HerdError> {
     let runtime_dir = runtime::runtime_dir()?;
     status_from_hello(&runtime_dir, json_out, true)
@@ -717,19 +978,25 @@ fn status_from_hello(runtime_dir: &Path, json_out: bool, allow_stopped: bool) ->
     match client::try_hello(runtime_dir) {
         Ok(hello) if client::protocol_ok(&hello) => {
             let pid = client::daemon_pid_from_hello(&hello).unwrap_or(0);
+            let outdated = daemon_outdated(pid);
             if json_out {
                 return Ok(ok(json!({
                     "status": "running",
                     "pid": pid,
                     "socket": socket,
                     "protocol": 1,
+                    "daemon_outdated": outdated,
                 })
                 .to_string()));
             }
-            Ok(ok(format!(
+            let mut text = format!(
                 "status: running\npid: {pid}\nsocket: {}\nprotocol: 1",
                 socket.display()
-            )))
+            );
+            if outdated {
+                text.push_str(&format!("\nupdate: {OUTDATED_NOTE}"));
+            }
+            Ok(ok(text))
         }
         Ok(_) => Err(HerdError::new(
             code::UNAVAILABLE,
@@ -816,6 +1083,7 @@ fn cmd_feature_status(args: &[&str], json_out: bool) -> Result<Outcome, HerdErro
                 .and_then(client::daemon_pid_from_hello)
                 .unwrap_or(0);
             body["pid"] = json!(pid);
+            body["daemon_outdated"] = json!(daemon_outdated(pid));
         }
         return Ok(ok(body.to_string()));
     }
@@ -833,6 +1101,9 @@ fn cmd_feature_status(args: &[&str], json_out: bool) -> Result<Outcome, HerdErro
             .and_then(client::daemon_pid_from_hello)
             .unwrap_or(0);
         lines.push(format!("pid: {pid}"));
+        if daemon_outdated(pid) {
+            lines.push(format!("update: {OUTDATED_NOTE}"));
+        }
     }
     lines.push(format!("socket: {}", socket.display()));
     Ok(ok(lines.join("\n")))
@@ -1047,9 +1318,12 @@ Herd is off until `herd enable`.
   herd config notifications on|off
   herd hook <claude|codex>
   herd hooks print|install|uninstall <claude|codex> [--dir PATH]
-  herd stop <name>
-  herd remove <name> [--stop]
-  herd daemon start|stop|status
+  herd stop <id|name>                 (alias: exit)
+  herd reattach <id|name> [--observe]
+  herd resume <id|name> [--stop]
+  herd restart <id|name> [--stop]
+  herd remove <id|name> [--stop]
+  herd daemon start|stop|restart|status
   herd socket-path
   herd help --agent
 
@@ -1068,10 +1342,34 @@ live pane becomes done or blocked, and show only the pane name and state.
 attach streams the pane's live screen, with color, on this terminal and
 forwards your keys to it. One writable attach per pane; --observe watches
 without writing. Closing attach detaches; the pane keeps running.
-A stopped daemon does not keep the process or the screen. Remembered names
-come back as exited and do not revive a process.
-remove drops an exited pane from the list; --stop stops a live one first.
-Exited panes drop out of the list on their own 5 minutes after they exit.
+Every pane has a stable id (list --json, get) that survives stop, resume,
+restart, rename, and daemon restart; commands take the id or the name.
+stop ends the agent but keeps the named pane and its last screen; it stays
+listed until remove. reattach attaches to a live pane and prints the frozen
+screen of an exited one. resume starts the agent again on its own
+conversation (claude --resume, codex resume, grok --resume) from the session
+id its hooks reported, or restarts it clean when there is none. restart runs
+the original argv in the original cwd. resume and restart refuse a live pane
+unless --stop. remove drops a pane from the list; --stop stops a live one
+first.
+A stopped daemon does not keep the process or the screen. Panes from an
+earlier daemon come back as exited, with their launch command, so they can
+be resumed or restarted. daemon restart stops herdd and its panes, starts
+the herdd on disk, and resumes every pane that was live. status says when
+the herdd on disk is newer than the running one; Herd never restarts itself.
 "
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::binary_newer;
+
+    #[test]
+    fn a_newer_binary_is_flagged_only_when_newer() {
+        assert!(binary_newer(200, 100));
+        assert!(!binary_newer(100, 100));
+        assert!(!binary_newer(50, 100));
+        assert!(!binary_newer(200, 0), "unknown start time never flags");
+    }
 }

@@ -12,6 +12,7 @@ use crate::name;
 use crate::persist::{self, Record};
 use crate::protocol::{self, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, VERSION};
 use crate::pty::{self, Pty};
+use crate::relaunch;
 use crate::runtime;
 use crate::spool;
 use crate::vt::{self, Vt};
@@ -63,9 +64,6 @@ const STILL_FOR: Duration = Duration::from_secs(3);
 const ECHO_FOR: Duration = Duration::from_millis(1_200);
 /// Screens are not judged this soon after spawn: the first draw is not work.
 const SAMPLE_GRACE: Duration = Duration::from_secs(2);
-/// Exited panes (and names remembered from an earlier daemon) stay listed
-/// this long, then drop out of `herd list`. `HERD_EXITED_KEEP_MS` overrides.
-const EXITED_KEEP: Duration = Duration::from_secs(300);
 
 /// Rate-limited `config::is_enabled()` for one attach.
 struct EnabledGate {
@@ -118,8 +116,11 @@ impl Lifecycle {
 }
 
 struct Meta {
+    /// Launch cwd and argv: what `restart` runs again.
     cwd: String,
     argv: Vec<String>,
+    /// The argv actually running (a resume argv after `resume`).
+    run_argv: Vec<String>,
     lifecycle: Lifecycle,
     started_ms: u64,
     started_at: Instant,
@@ -131,8 +132,6 @@ struct Meta {
     title_seen: String,
     title_flips: u8,
     title_flip_at: Instant,
-    /// When the process was reaped. Exited panes are dropped after EXITED_KEEP.
-    exited_at: Option<Instant>,
     /// Last input written to the pane (send, prompt, keys, attach typing).
     last_input: Option<Instant>,
     /// Screen sampler state: a hash of the screen text, when it last
@@ -196,7 +195,10 @@ struct Server {
     memory: Mutex<BTreeMap<String, Record>>,
     shutdown: AtomicBool,
     clients: AtomicUsize,
-    started: Instant,
+    started_ms: u64,
+    /// Set by `daemon.restart`: the panes live at shutdown are marked to be
+    /// started again by the next daemon.
+    relaunch: AtomicBool,
 }
 
 pub fn run() -> Result<(), HerdError> {
@@ -250,9 +252,11 @@ pub fn run() -> Result<(), HerdError> {
         memory: Mutex::new(memory),
         shutdown: AtomicBool::new(false),
         clients: AtomicUsize::new(0),
-        started: Instant::now(),
+        started_ms: unix_ms(),
+        relaunch: AtomicBool::new(false),
     });
     log.event("daemon_start", &[("pid", &server.pid.to_string())]);
+    relaunch_marked(&server);
     serve(listener, server);
     Ok(())
 }
@@ -344,7 +348,6 @@ fn serve(listener: UnixListener, server: Arc<Server>) {
         if sampled.elapsed() >= SAMPLE_EVERY {
             sampled = Instant::now();
             sample_screens(&server);
-            prune_exited(&server);
         }
         let mut poll_fd = libc::pollfd {
             fd: listener.as_raw_fd(),
@@ -477,9 +480,29 @@ fn finish_shutdown(server: &Arc<Server>) -> ! {
         let map = lock_map(&server.panes);
         map.values().cloned().collect()
     };
+    let relaunch = server.relaunch.load(Ordering::SeqCst);
+    let live: Vec<String> = panes
+        .iter()
+        .filter(|pane| !is_exited(pane))
+        .map(|pane| pane.name())
+        .collect();
     for pane in &panes {
         let _ = stop_pane(server, pane);
         remember_pane(server, pane);
+    }
+    if relaunch && !live.is_empty() {
+        let snapshot = {
+            let mut memory = lock_memory(&server.memory);
+            for name in &live {
+                if let Some(rec) = memory.get_mut(name) {
+                    rec.relaunch = true;
+                }
+            }
+            memory.clone()
+        };
+        if let Some(dir) = &server.data_dir {
+            let _ = persist::store(dir, &snapshot);
+        }
     }
     let _ = fs::remove_file(&server.socket);
     server
@@ -528,9 +551,23 @@ fn dispatch(server: &Arc<Server>, line: &str, peer: Option<i32>) -> (Value, bool
         "pane.seen_all" => Ok(seen_all(server)),
         "pane.rename" => rename_pane(server, &params),
         "pane.remove" => remove_pane(server, &params),
+        "pane.restart" => restart_method(server, &params, false),
+        "pane.resume" => restart_method(server, &params, true),
         "hook.report" => hook_report(server, &params, peer),
         "daemon.stop" => {
             return (ok_response(id, json!({"stopping": true})), true);
+        }
+        "daemon.restart" => {
+            server.relaunch.store(true, Ordering::SeqCst);
+            let live: Vec<String> = lock_map(&server.panes)
+                .values()
+                .filter(|pane| !is_exited(pane))
+                .map(|pane| pane.name())
+                .collect();
+            return (
+                ok_response(id, json!({"stopping": true, "relaunch": live})),
+                true,
+            );
         }
         "" => Err(HerdError::new(code::INVALID_REQUEST, "missing method")),
         _ => Err(HerdError::new(code::INVALID_REQUEST, "unknown method")),
@@ -541,7 +578,14 @@ fn dispatch(server: &Arc<Server>, line: &str, peer: Option<i32>) -> (Value, bool
 fn is_new_work(method: &str) -> bool {
     matches!(
         method,
-        "pane.spawn" | "pane.send_text" | "pane.prompt" | "pane.send_keys" | "pane.attach"
+        "pane.spawn"
+            | "pane.send_text"
+            | "pane.prompt"
+            | "pane.send_keys"
+            | "pane.attach"
+            | "pane.restart"
+            | "pane.resume"
+            | "daemon.restart"
     )
 }
 
@@ -569,6 +613,7 @@ fn hello_result(server: &Arc<Server>) -> Value {
         "pid": server.pid,
         "socket": server.socket,
         "instance": server.instance,
+        "started_unix_ms": server.started_ms,
     })
 }
 
@@ -589,6 +634,24 @@ fn spawn_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> 
     if name_taken(server, name) {
         return Err(HerdError::new(code::NAME_TAKEN, "pane name is taken"));
     }
+    // Optional: start the agent on this earlier session (`claude --resume`).
+    let resume = params.get("resume_session").and_then(|v| v.as_str());
+    let (pane, resumed) = launch(server, name, &argv, &cwd, resume)?;
+    Ok(launch_reply(&pane, resumed))
+}
+
+/// Start `argv` (or its resume form for `resume_session`) as pane `name`.
+/// The pane keeps `argv` as its launch argv either way.
+fn launch(
+    server: &Arc<Server>,
+    name: &str,
+    argv: &[String],
+    cwd: &str,
+    resume_session: Option<&str>,
+) -> Result<(Arc<Pane>, bool), HerdError> {
+    let resumed_argv = resume_session.and_then(|sid| relaunch::resume_argv(argv, sid));
+    let resumed = resumed_argv.is_some();
+    let run_argv = resumed_argv.unwrap_or_else(|| argv.to_vec());
     let owned_env = parent_env();
     let pairs: Vec<(&str, &str)> = owned_env
         .iter()
@@ -596,7 +659,7 @@ fn spawn_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> 
         .collect();
     let socket = server.socket.to_string_lossy().into_owned();
     let env = pty::build_child_env(&pairs, &server.instance, &socket);
-    let pty = match pty::spawn(&argv, Path::new(&cwd), &env) {
+    let pty = match pty::spawn(&run_argv, Path::new(cwd), &env) {
         Ok(pty) => pty,
         Err(err) => {
             server
@@ -605,14 +668,21 @@ fn spawn_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> 
             return Err(err);
         }
     };
-    let pane = install_pane(server, name, &cwd, &argv, pty)?;
-    let lifecycle = lock_meta(&pane.meta).lifecycle.as_str();
-    Ok(json!({
+    let session = if resumed { resume_session } else { None };
+    let pane = install_pane(server, name, cwd, argv, &run_argv, pty, session)?;
+    Ok((pane, resumed))
+}
+
+fn launch_reply(pane: &Pane, resumed: bool) -> Value {
+    let meta = lock_meta(&pane.meta);
+    json!({
         "name": pane.name(),
         "id": pane.id,
         "pid": pane.pid,
-        "lifecycle": lifecycle,
-    }))
+        "lifecycle": meta.lifecycle.as_str(),
+        "resumed": resumed,
+        "argv": meta.run_argv,
+    })
 }
 
 fn install_pane(
@@ -620,7 +690,9 @@ fn install_pane(
     name: &str,
     cwd: &str,
     argv: &[String],
+    run_argv: &[String],
     pty: Pty,
+    session: Option<&str>,
 ) -> Result<Arc<Pane>, HerdError> {
     let writer = pty.master.try_clone().map_err(|_| {
         let _ = pty::kill_ladder(pty.pid);
@@ -629,20 +701,32 @@ fn install_pane(
     let start_sec = ancestry::proc_info(pty.pid)
         .map(|info| info.start_sec)
         .unwrap_or(0);
-    let mut status = {
+    // The name keeps its id across stop, restart, resume, and daemon
+    // restarts, until `herd remove`.
+    let (mut status, id) = {
         let memory = lock_memory(&server.memory);
-        restore_status(memory.get(name), pty.pid, start_sec)
+        let rec = memory.get(name);
+        let id = rec
+            .map(|rec| rec.id.clone())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(new_pane_id);
+        (restore_status(rec, pty.pid, start_sec), id)
     };
     if status.cwd.is_empty() {
         status.cwd = cwd.to_string();
     }
+    if let Some(session) = session {
+        status.session_id = session.to_string();
+    }
+    let mut meta = new_meta(cwd, argv, status, start_sec);
+    meta.run_argv = run_argv.to_vec();
     let pane = Arc::new(Pane {
         name: Mutex::new(name.to_string()),
-        id: random_hex(8),
+        id,
         pid: pty.pid,
         writer: Mutex::new(writer),
         vt: Mutex::new(Vt::new(vt::DEFAULT_COLS, vt::DEFAULT_ROWS)),
-        meta: Mutex::new(new_meta(cwd, argv, status, start_sec)),
+        meta: Mutex::new(meta),
         proc: Mutex::new(Proc::default()),
         attach: Mutex::new(Attachers::default()),
     });
@@ -678,6 +762,7 @@ fn new_meta(cwd: &str, argv: &[String], status: Status, start_sec: u64) -> Meta 
     Meta {
         cwd: cwd.to_string(),
         argv: argv.to_vec(),
+        run_argv: argv.to_vec(),
         lifecycle: Lifecycle::Starting,
         started_ms: now,
         started_at: Instant::now(),
@@ -689,7 +774,6 @@ fn new_meta(cwd: &str, argv: &[String], status: Status, start_sec: u64) -> Meta 
         title_seen: String::new(),
         title_flips: 0,
         title_flip_at: Instant::now(),
-        exited_at: None,
         last_input: None,
         screen_hash: 0,
         screen_changed: Instant::now(),
@@ -1033,7 +1117,19 @@ fn summary(pane: &Pane) -> Value {
     body["pid"] = json!(pane.pid);
     body["cwd"] = json!(shown_cwd(&meta));
     body["cmd"] = json!(meta.argv.first().cloned().unwrap_or_default());
+    body["id"] = json!(pane.id);
+    body["exit_code"] = json!(meta.exit_code);
+    body["resumed"] = json!(meta.run_argv != meta.argv);
+    add_relaunch_fields(&mut body, &meta.argv, &meta.status.session_id);
     body
+}
+
+/// `agent` (claude, codex, grok, or null) and `resumable`: whether
+/// `resume` would reopen the agent's conversation instead of starting clean.
+fn add_relaunch_fields(body: &mut Value, argv: &[String], session_id: &str) {
+    body["agent"] = json!(relaunch::agent_of(argv).map(|a| a.as_str()));
+    body["resumable"] = json!(relaunch::resume_argv(argv, session_id).is_some());
+    body["restartable"] = json!(!argv.is_empty());
 }
 
 fn get_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
@@ -1051,7 +1147,9 @@ fn get_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
         "pid": pane.pid,
         "started_unix_ms": meta.started_ms,
         "cwd": shown_cwd(&meta),
+        "launch_cwd": meta.cwd,
         "argv": meta.argv,
+        "run_argv": meta.run_argv,
         "cols": vt.cols(),
         "rows": vt.rows(),
         "cursor_row": row,
@@ -1069,6 +1167,10 @@ fn get_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
         "session_id": meta.status.session_id,
         "last_change_unix_ms": meta.last_change_ms,
         "exit_code": meta.exit_code,
+        "agent": relaunch::agent_of(&meta.argv).map(|a| a.as_str()),
+        "resumable": relaunch::resume_argv(&meta.argv, &meta.status.session_id).is_some(),
+        "restartable": !meta.argv.is_empty(),
+        "screen_kept": true,
     }))
 }
 
@@ -1344,7 +1446,6 @@ fn mark_exited(pane: &Pane) -> Option<i32> {
     if meta.lifecycle != Lifecycle::Exited {
         meta.lifecycle = Lifecycle::Exited;
         meta.last_change_ms = unix_ms();
-        meta.exited_at = Some(Instant::now());
     }
     if meta.exit_code.is_none() {
         meta.exit_code = code;
@@ -1364,14 +1465,40 @@ fn write_pane(pane: &Pane, bytes: &[u8]) -> Result<usize, HerdError> {
 }
 
 fn lookup(server: &Arc<Server>, params: &Value) -> Result<Arc<Pane>, HerdError> {
-    let name = required_str(params, "name")?;
-    if !name::validate(name) {
+    let name = resolve(server, params)?;
+    let map = lock_map(&server.panes);
+    map.get(&name)
+        .cloned()
+        .ok_or_else(|| HerdError::new(code::NOT_FOUND, "no such pane"))
+}
+
+/// The pane name for `params.id` or `params.name`. `name` may also hold a
+/// pane id: a name wins over an id when both match.
+fn resolve(server: &Arc<Server>, params: &Value) -> Result<String, HerdError> {
+    let key = match params.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        Some(id) => id,
+        None => required_str(params, "name")?,
+    };
+    if !name::validate(key) {
         return Err(HerdError::new(code::INVALID_NAME, "invalid pane name"));
     }
     let map = lock_map(&server.panes);
-    map.get(name)
-        .cloned()
-        .ok_or_else(|| HerdError::new(code::NOT_FOUND, "no such pane"))
+    let memory = lock_memory(&server.memory);
+    if map.contains_key(key) || memory.contains_key(key) {
+        return Ok(key.to_string());
+    }
+    if let Some(pane) = map.values().find(|pane| pane.id == key) {
+        return Ok(pane.name());
+    }
+    if let Some(rec) = memory.values().find(|rec| rec.id == key && !map.contains_key(&rec.name)) {
+        return Ok(rec.name.clone());
+    }
+    Err(HerdError::new(code::NOT_FOUND, "no such pane"))
+}
+
+/// A new stable pane id: 12 hex characters (also a valid pane name).
+fn new_pane_id() -> String {
+    random_hex(6)
 }
 
 fn name_taken(server: &Arc<Server>, name: &str) -> bool {
@@ -1466,8 +1593,9 @@ fn status_fields(name: &str, meta: &Meta) -> Value {
 }
 
 fn remembered_summary(rec: &Record) -> Value {
-    json!({
+    let mut body = json!({
         "name": rec.name,
+        "id": rec.id,
         "pid": 0,
         "lifecycle": "exited",
         "session_ended": rec.status.session_ended,
@@ -1478,19 +1606,21 @@ fn remembered_summary(rec: &Record) -> Value {
         "completion_id": rec.status.completion_id,
         "acked_id": rec.status.acked_id,
         "session_id": rec.status.session_id,
-        "cwd": rec.status.cwd,
-        "cmd": "",
-    })
+        "cwd": if rec.status.cwd.is_empty() { &rec.launch_cwd } else { &rec.status.cwd },
+        "cmd": rec.argv.first().cloned().unwrap_or_default(),
+        "argv": rec.argv,
+        "exit_code": Value::Null,
+        "screen_kept": false,
+    });
+    add_relaunch_fields(&mut body, &rec.argv, &rec.status.session_id);
+    body
 }
 
 fn remembered_get(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
-    let name = required_str(params, "name")?;
-    if !name::validate(name) {
-        return Err(HerdError::new(code::INVALID_NAME, "invalid pane name"));
-    }
+    let name = resolve(server, params)?;
     let memory = lock_memory(&server.memory);
     let rec = memory
-        .get(name)
+        .get(&name)
         .ok_or_else(|| HerdError::new(code::NOT_FOUND, "no such pane"))?;
     Ok(remembered_summary(rec))
 }
@@ -1592,61 +1722,11 @@ fn judge_screen(meta: &mut Meta, lines: &[String], hash: u64, now: Instant) -> O
     }
 }
 
-fn exited_keep() -> Duration {
-    std::env::var("HERD_EXITED_KEEP_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(Duration::from_millis)
-        .unwrap_or(EXITED_KEEP)
-}
-
-/// Drop exited panes EXITED_KEEP after they exited, and names remembered
-/// from an earlier daemon EXITED_KEEP after this one started.
-fn prune_exited(server: &Arc<Server>) {
-    let keep = exited_keep();
-    let old_ghosts = server.started.elapsed() >= keep;
-    let snapshot = {
-        let mut map = lock_map(&server.panes);
-        let mut memory = lock_memory(&server.memory);
-        let gone: Vec<String> = map
-            .iter()
-            .filter(|(_, pane)| {
-                lock_meta(&pane.meta)
-                    .exited_at
-                    .is_some_and(|at| at.elapsed() >= keep)
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
-        let mut changed = false;
-        for name in &gone {
-            map.remove(name);
-            changed |= memory.remove(name).is_some();
-        }
-        if old_ghosts {
-            let before = memory.len();
-            memory.retain(|name, _| map.contains_key(name));
-            changed |= memory.len() != before;
-        }
-        for name in &gone {
-            server.log.event("pane_pruned", &[("name", name)]);
-        }
-        if !changed {
-            return;
-        }
-        memory.clone()
-    };
-    if let Some(dir) = &server.data_dir {
-        let _ = persist::store(dir, &snapshot);
-    }
-}
-
 /// `pane.remove`: drop an exited pane (or a remembered name) from the list.
 /// A live pane is refused unless `stop` is true, which stops it first.
 fn remove_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
-    let name = required_str(params, "name")?;
-    if !name::validate(name) {
-        return Err(HerdError::new(code::INVALID_NAME, "invalid pane name"));
-    }
+    let name = resolve(server, params)?;
+    let name = name.as_str();
     let stop = params.get("stop").and_then(|v| v.as_bool()).unwrap_or(false);
     let live = lock_map(&server.panes).get(name).cloned();
     let mut stopped = false;
@@ -1689,24 +1769,131 @@ fn remove_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError>
     Ok(json!({"name": name, "removed": true, "stopped": stopped}))
 }
 
-fn remember_pane(server: &Arc<Server>, pane: &Pane) {
-    let (status, start_sec) = {
-        let meta = lock_meta(&pane.meta);
-        (meta.status.clone(), meta.start_sec)
+/// `pane.restart` (`resume` false) and `pane.resume` (`resume` true): start
+/// the named pane again with its launch argv and cwd, keeping its name and
+/// id. Resume uses the agent's stored session id and falls back to a clean
+/// restart when there is none. A live pane is refused unless `stop` is true.
+fn restart_method(server: &Arc<Server>, params: &Value, resume: bool) -> Result<Value, HerdError> {
+    let name = resolve(server, params)?;
+    let stop = params.get("stop").and_then(|v| v.as_bool()).unwrap_or(false);
+    let (pane, resumed) = relaunch_pane(server, &name, resume, stop)?;
+    server.log.event(
+        if resume { "pane_resume" } else { "pane_restart" },
+        &[("name", &name), ("resumed", if resumed { "true" } else { "false" })],
+    );
+    Ok(launch_reply(&pane, resumed))
+}
+
+fn relaunch_pane(
+    server: &Arc<Server>,
+    name: &str,
+    resume: bool,
+    stop: bool,
+) -> Result<(Arc<Pane>, bool), HerdError> {
+    let live = lock_map(&server.panes).get(name).cloned();
+    let (argv, cwd, session) = match &live {
+        Some(pane) => {
+            let meta = lock_meta(&pane.meta);
+            (meta.argv.clone(), meta.cwd.clone(), meta.status.session_id.clone())
+        }
+        None => {
+            let memory = lock_memory(&server.memory);
+            let rec = memory
+                .get(name)
+                .ok_or_else(|| HerdError::new(code::NOT_FOUND, "no such pane"))?;
+            let cwd = if rec.launch_cwd.is_empty() {
+                rec.status.cwd.clone()
+            } else {
+                rec.launch_cwd.clone()
+            };
+            (rec.argv.clone(), cwd, rec.status.session_id.clone())
+        }
     };
-    // Read the name while holding the memory lock: a concurrent rename holds
-    // the same lock, so the record cannot land under a stale name.
-    let mut memory = lock_memory(&server.memory);
+    if argv.is_empty() {
+        return Err(HerdError::new(
+            code::INVALID_REQUEST,
+            "no launch command is stored for this pane; start it with herd run",
+        ));
+    }
+    let cwd = if cwd.is_empty() { "/".to_string() } else { cwd };
+    if let Some(pane) = &live {
+        if !is_exited(pane) {
+            if !stop {
+                return Err(HerdError::new(
+                    code::PANE_RUNNING,
+                    "pane is still running; stop it first",
+                ));
+            }
+            stop_pane(server, pane)?;
+        }
+    }
+    let session = if resume { Some(session.as_str()) } else { None };
+    launch(server, name, &argv, &cwd, session)
+}
+
+/// Start the panes `herd daemon restart` marked, resuming where possible.
+fn relaunch_marked(server: &Arc<Server>) {
+    let (marked, snapshot) = {
+        let mut memory = lock_memory(&server.memory);
+        let marked: Vec<String> = memory
+            .values()
+            .filter(|rec| rec.relaunch)
+            .map(|rec| rec.name.clone())
+            .collect();
+        if marked.is_empty() {
+            return;
+        }
+        for name in &marked {
+            if let Some(rec) = memory.get_mut(name) {
+                rec.relaunch = false;
+            }
+        }
+        (marked, memory.clone())
+    };
+    if let Some(dir) = &server.data_dir {
+        let _ = persist::store(dir, &snapshot);
+    }
+    for name in marked {
+        match relaunch_pane(server, &name, true, false) {
+            Ok((_, resumed)) => server.log.event(
+                "pane_relaunch",
+                &[("name", &name), ("resumed", if resumed { "true" } else { "false" })],
+            ),
+            Err(err) => server
+                .log
+                .event("pane_relaunch_failed", &[("name", &name), ("code", err.code)]),
+        }
+    }
+}
+
+fn remember_pane(server: &Arc<Server>, pane: &Pane) {
+    let (status, start_sec, argv, cwd) = {
+        let meta = lock_meta(&pane.meta);
+        (meta.status.clone(), meta.start_sec, meta.argv.clone(), meta.cwd.clone())
+    };
+    // Read the name while holding the map and memory locks: a concurrent
+    // rename holds the same locks, so the record cannot land under a stale
+    // name. A pane that was removed or replaced (restart, resume) under its
+    // name no longer owns the record and leaves it alone.
+    let map = lock_map(&server.panes);
     let name = pane.name();
+    if !map.get(&name).is_some_and(|p| std::ptr::eq(Arc::as_ptr(p), pane)) {
+        return;
+    }
+    let mut memory = lock_memory(&server.memory);
     let rec = Record {
-        name: name.clone(),
-        status,
         last_pid: pane.pid.max(0) as u32,
         start_sec,
+        id: pane.id.clone(),
+        argv,
+        launch_cwd: cwd,
+        relaunch: false,
+        ..Record::new(&name, status)
     };
     memory.insert(name, rec);
     let snapshot = memory.clone();
     drop(memory);
+    drop(map);
     if let Some(dir) = &server.data_dir {
         let _ = persist::store(dir, &snapshot);
     }
@@ -1774,7 +1961,10 @@ fn seen_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
         return Err(HerdError::new(code::INVALID_NAME, "invalid pane name"));
     }
     let id = params.get("completion_id").and_then(|v| v.as_u64());
-    if let Some(pane) = lock_map(&server.panes).get(name).cloned() {
+    // Bind first: the map guard must not live through the block, since
+    // remember_pane takes the map lock too.
+    let live = lock_map(&server.panes).get(name).cloned();
+    if let Some(pane) = live {
         let view = {
             let mut meta = lock_meta(&pane.meta);
             let id = id.unwrap_or(meta.status.completion_id);
@@ -2252,10 +2442,9 @@ mod tests {
         status.session_id = "old-session".into();
         status.cwd = "/old".into();
         Record {
-            name: "agent".into(),
-            status,
             last_pid: pid,
             start_sec,
+            ..Record::new("agent", status)
         }
     }
 
