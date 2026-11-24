@@ -284,6 +284,31 @@ pub fn classify_screen(lines: &[String]) -> Option<Activity> {
     }
 }
 
+/// Lines an agent shows while a shell it started keeps running in the
+/// background and the agent itself is free (Claude Code's "Running in the
+/// background" and "N background tasks", Codex's background terminals).
+const BACKGROUND_MARKERS: &[&str] = &[
+    "running in the background",
+    "background task",
+    "background shell",
+    "background terminal",
+    "shells running",
+];
+
+/// True when the bottom of the screen says a background task is running.
+/// This is a note next to the activity, not an activity of its own.
+pub fn background_screen(lines: &[String]) -> bool {
+    lines
+        .iter()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(SCREEN_TAIL)
+        .any(|line| {
+            let line = line.to_lowercase();
+            BACKGROUND_MARKERS.iter().any(|m| line.contains(m))
+        })
+}
+
 /// True when at least two lines of `tail` (lowercased) are numbered options
 /// whose first word answers a question: `❯ 1. Allow`, `│ 2. Deny │`,
 /// `› 1. Yes, proceed (y)`. Leading cursors and box borders are skipped.
@@ -446,6 +471,29 @@ mod tests {
             "> ",
         ]);
         assert_eq!(classify_screen(&summary), None);
+    }
+
+    #[test]
+    fn background_tasks_are_a_note_not_work() {
+        let bg = lines(&[
+            "> count to 20 in the background",
+            "⏺ Bash(for i in $(seq 1 20); do echo $i; sleep 0.5; done)",
+            "  ⎿  Running in the background (↓ to manage)",
+            "⏺ The count is running in the background.",
+            "> ",
+            "  1 background task · ↓ to manage",
+        ]);
+        assert!(background_screen(&bg));
+        assert_eq!(classify_screen(&bg), None, "no marker: the daemon decides");
+        // The prompt text alone is not a background task.
+        assert!(!background_screen(&lines(&["> count to 20 in the background", "> "])));
+        let counting = lines(&[
+            "⏺ Bash(for i in $(seq 1 20); do echo $i; sleep 0.5; done)",
+            "  ⎿  7",
+            "✻ Running… (4s · esc to interrupt)",
+        ]);
+        assert!(!background_screen(&counting));
+        assert_eq!(classify_screen(&counting), Some(Activity::Working));
     }
 
     #[test]

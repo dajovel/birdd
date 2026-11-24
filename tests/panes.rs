@@ -330,6 +330,70 @@ fn wait_activity(guard: &Guard, want: &str, limit: Duration) -> Value {
     got
 }
 
+/// David's checks, as faithful Claude Code screens.
+/// "count to 20 with sleep 0.5": working while it counts, idle once done.
+/// "count to 20 in the background": the agent is free (idle) while the
+/// shell keeps counting, with `background: true`, even though the footer
+/// ticks. A permission box is covered by the test below.
+#[test]
+fn counting_in_front_is_working_and_in_the_background_is_idle() {
+    let guard = Guard::new(None);
+    let ctl = screen_pane(&guard);
+    wait_activity(&guard, "idle", Duration::from_secs(10));
+    let mut seen = Vec::new();
+    let mut output = String::new();
+    for i in 1..=12 {
+        output.push_str(&format!("     {i}\n"));
+        let screen = format!(
+            "> count to 20 with sleep 0.5\n\n\u{23fa} Bash(for i in $(seq 1 20); do echo $i; sleep 0.5; done)\n  \u{23bf}\n{output}\n\u{273b} Running\u{2026} ({}s \u{b7} esc to interrupt)\n",
+            i / 2
+        );
+        fs::write(&ctl, screen).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        seen.push(guard.pane("agent")["activity"].as_str().unwrap_or("").to_string());
+    }
+    let working = seen.iter().filter(|a| *a == "working").count();
+    assert!(working >= seen.len() - 2, "counting should read working: {seen:?}");
+    assert!(!seen.iter().any(|a| a == "idle" || a == "blocked"), "{seen:?}");
+    fs::write(
+        &ctl,
+        "> count to 20 with sleep 0.5\n\n\u{23fa} Counted from 1 to 20.\n\n> \n  ? for shortcuts\n",
+    )
+    .unwrap();
+    let done = wait_activity(&guard, "idle", Duration::from_secs(8));
+    assert_eq!(done["background"], false, "{done}");
+
+    // In the background: the prompt is back, a footer counts the seconds.
+    let start = Instant::now();
+    let mut tick = 0;
+    let mut last = Value::Null;
+    while start.elapsed() < Duration::from_secs(5) {
+        tick += 1;
+        fs::write(
+            &ctl,
+            format!(
+                "> count to 20 in the background\n\n\u{23fa} Bash(for i in $(seq 1 20); do echo $i; sleep 0.5; done)\n  \u{23bf}  Running in the background (\u{2193} to manage)\n\n\u{23fa} The count is running in the background.\n\n> \n  1 background task \u{b7} {tick}s \u{b7} \u{2193} to manage\n"
+            ),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        last = guard.pane("agent");
+        assert_ne!(last["activity"], "working", "a ticking background footer read as work: {last}");
+    }
+    assert_eq!(last["activity"], "idle", "{last}");
+    assert_eq!(last["background"], true, "{last}");
+    let listed = must(guard.run(&["list", "--json"]));
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("\"background\":true"));
+
+    // The background task ends: no note any more.
+    fs::write(&ctl, "\u{23fa} Background count finished (1..20).\n\n> \n").unwrap();
+    wait_for("background note cleared", Duration::from_secs(5), || {
+        let p = guard.pane("agent");
+        (p["background"] != false).then(|| p.to_string())
+    });
+    must(guard.run(&["stop", "agent"]));
+}
+
 #[test]
 fn the_screen_tells_working_waiting_and_idle() {
     let guard = Guard::new(None);
