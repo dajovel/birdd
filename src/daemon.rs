@@ -559,6 +559,8 @@ fn dispatch(server: &Arc<Server>, line: &str, peer: Option<i32>) -> (Value, bool
         "pane.restart" => restart_method(server, &params, false),
         "pane.resume" => restart_method(server, &params, true),
         "hook.report" => hook_report(server, &params, peer),
+        "config.get" => Ok(crate::config::settings_json()),
+        "config.set" => config_set(&params),
         "daemon.stop" => {
             return (ok_response(id, json!({"stopping": true})), true);
         }
@@ -2101,6 +2103,17 @@ fn seen_all(server: &Arc<Server>) -> Value {
         let _ = persist::store(dir, &snapshot);
     }
     json!({"seen": names.len()})
+}
+
+/// `config.set {"key": K, "value": bool}`: change one setting
+/// (`sounds`, `notifications`, `show_last_screen`); replies with every setting.
+fn config_set(params: &Value) -> Result<Value, BirdError> {
+    let key = params.get("key").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(value) = params.get("value").and_then(|v| v.as_bool()) else {
+        return Err(BirdError::new(code::INVALID_REQUEST, "value must be true or false"));
+    };
+    crate::config::set_flag(key, value)?;
+    Ok(crate::config::settings_json())
 }
 
 fn hook_report(server: &Arc<Server>, params: &Value, peer: Option<i32>) -> Result<Value, BirdError> {
