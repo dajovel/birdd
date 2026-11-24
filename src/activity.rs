@@ -277,7 +277,7 @@ pub fn classify_screen(lines: &[String]) -> Option<Activity> {
     let has = |markers: &[&str]| tail.iter().any(|line| markers.iter().any(|m| line.contains(m)));
     if has(WAITING_MARKERS) || choice_menu(&tail) {
         Some(Activity::Blocked)
-    } else if has(WORKING_MARKERS) {
+    } else if has(WORKING_MARKERS) || tail.iter().any(|line| spinner_line(line)) {
         Some(Activity::Working)
     } else {
         None
@@ -305,8 +305,71 @@ pub fn background_screen(lines: &[String]) -> bool {
         .take(SCREEN_TAIL)
         .any(|line| {
             let line = line.to_lowercase();
-            BACKGROUND_MARKERS.iter().any(|m| line.contains(m))
+            BACKGROUND_MARKERS.iter().any(|m| line.contains(m)) || shell_count(&line)
         })
+}
+
+/// Claude Code's footer counts background shells: "1 shell", "2 shells",
+/// "1 shell still running".
+fn shell_count(line: &str) -> bool {
+    let mut rest = line;
+    while let Some(at) = rest.find(" shell") {
+        let before = &rest[..at];
+        let digits = before.chars().rev().take_while(|c| c.is_ascii_digit()).count();
+        let after = &rest[at + " shell".len()..];
+        let ends = after.is_empty() || after.starts_with('s') || after.starts_with(' ') || after.starts_with('·');
+        let starts = before.len() == digits
+            || before[..before.len() - digits].ends_with(|c: char| c == ' ' || c == '·');
+        if digits > 0 && ends && starts {
+            return true;
+        }
+        rest = &rest[at + 1..];
+    }
+    false
+}
+
+/// Glyphs Claude Code (and others) put in front of the verb while a turn runs.
+const SPINNER_GLYPHS: &[char] = &['·', '✢', '✳', '✶', '✻', '✽', '*', '∗', '✺', '❋', '✱'];
+
+/// An active spinner line: a spinner glyph, then a word ending in "…" (or
+/// "..."), as in `* Shenaniganing…` or `✻ Brewing… (12s · ↑ 1.2k tokens)`.
+/// Newer Claude Code (auto mode) shows no "esc to interrupt" text, so this
+/// line is the sign. The finished line, `* Brewed for 8s · done 8:33 AM`,
+/// has no ellipsis after its word and does not count.
+pub fn spinner_line(line: &str) -> bool {
+    let text = line.trim_start();
+    let mut chars = text.chars();
+    let Some(glyph) = chars.next() else {
+        return false;
+    };
+    if !SPINNER_GLYPHS.contains(&glyph) {
+        return false;
+    }
+    let rest = chars.as_str();
+    if !rest.starts_with(' ') {
+        return false;
+    }
+    let rest = rest.trim_start();
+    let word: String = rest.chars().take_while(|c| c.is_alphabetic()).collect();
+    if word.chars().count() < 3 {
+        return false;
+    }
+    let after = &rest[word.len()..];
+    if !(after.starts_with('…') || after.starts_with("...")) {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    !(lower.contains("interrupted") || lower.contains(" done"))
+}
+
+/// A braille spinner frame at the start of the terminal title (`⠋ Claude
+/// Code`): the agent is mid-turn.
+pub fn spinner_title(title: &str) -> bool {
+    title
+        .trim_start()
+        .chars()
+        .next()
+        .is_some_and(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
 }
 
 /// True when at least two lines of `tail` (lowercased) are numbered options
@@ -471,6 +534,48 @@ mod tests {
             "> ",
         ]);
         assert_eq!(classify_screen(&summary), None);
+    }
+
+    #[test]
+    fn a_spinner_verb_line_is_working_and_the_finished_line_is_not() {
+        // Exactly the two lines from David's screen (Claude Code 2.1.331, auto mode).
+        let working = lines(&[
+            "* Shenaniganing…",
+            "  Tip: Use /voice for push-to-talk dictation",
+            "╭────────────────────────────────╮",
+            "│ >                              │",
+            "╰────────────────────────────────╯",
+        ]);
+        assert_eq!(classify_screen(&working), Some(Activity::Working));
+        let done = lines(&[
+            "* Brewed for 8s · done 8:33 AM",
+            "╭────────────────────────────────╮",
+            "│ >                              │",
+            "╰────────────────────────────────╯",
+        ]);
+        assert_eq!(classify_screen(&done), None);
+        assert!(spinner_line("✻ Brewing… (12s · ↑ 1.2k tokens)"));
+        assert!(spinner_line("  ✶ Thinking..."));
+        assert!(!spinner_line("* Brewed for 8s · done 8:33 AM"));
+        assert!(!spinner_line("* a list item…"), "a short word is not a verb");
+        assert!(!spinner_line("⏺ Reading…"), "a message bullet is not a spinner");
+        assert!(!spinner_line("* Shenaniganing… (interrupted)"));
+        // Waiting still wins over a spinner.
+        let mut ask = working.clone();
+        ask.extend(lines(&["❯ 1. Allow", "  2. Deny"]));
+        assert_eq!(classify_screen(&ask), Some(Activity::Blocked));
+        assert!(spinner_title("⠋ Claude Code"));
+        assert!(!spinner_title("✳ Claude Code"));
+        assert!(!spinner_title(""));
+    }
+
+    #[test]
+    fn shell_footers_are_background_notes() {
+        assert!(background_screen(&lines(&["> ", "  1 shell"])));
+        assert!(background_screen(&lines(&["* Churned for 7s · done 8:35 AM · 1 shell still running"])));
+        assert!(background_screen(&lines(&["  2 shells · ? for shortcuts"])));
+        assert!(!background_screen(&lines(&["> open a shell for me", "the shell is zsh"])));
+        assert!(!background_screen(&lines(&["v1 shell"])));
     }
 
     #[test]

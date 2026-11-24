@@ -1719,6 +1719,10 @@ fn judge_screen(meta: &mut Meta, lines: &[String], hash: u64, now: Instant) -> O
     if meta.background {
         return Some(Activity::Idle);
     }
+    // A braille spinner in the title is a turn in progress.
+    if activity::spinner_title(&meta.title_seen) && meta.title_flip_at.elapsed() < STILL_FOR {
+        return Some(Activity::Working);
+    }
     // Only changes after the grace: the first draw is not work.
     let moving = meta.agent_moved.is_some_and(|at| {
         at >= meta.started_at + SAMPLE_GRACE && now.saturating_duration_since(at) < MOVING_FOR
@@ -2377,6 +2381,34 @@ mod tests {
         ask.extend(["❯ 1. Allow".to_string(), "  2. Deny".to_string()]);
         let at = at + Duration::from_millis(500);
         assert_eq!(judge_screen(&mut meta, &ask, 8, at), Some(Activity::Blocked));
+        // Auto-mode Claude: only the spinner glyph and elapsed time change,
+        // no "esc to interrupt" anywhere. Working, then idle once done.
+        let spin = |g: &str| vec![format!("{g} Shenaniganing…"), "  Tip: Use /voice for push-to-talk dictation".to_string(), "> ".to_string()];
+        let mut at = at;
+        for (i, g) in ["*", "✶", "✻", "✽", "*"].iter().enumerate() {
+            at += Duration::from_millis(500);
+            assert_eq!(judge_screen(&mut meta, &spin(g), 20 + i as u64, at), Some(Activity::Working), "frame {i}");
+        }
+        // The same frame for a while (a still spinner) is still working.
+        at += STILL_FOR + STILL_FOR;
+        assert_eq!(judge_screen(&mut meta, &spin("*"), 24, at), Some(Activity::Working));
+        // A "Running in the background" line left in the transcript does
+        // not turn a spinning turn into idle (the regression David hit).
+        let mixed = vec![
+            "⏺ Bash(sleep 10)".to_string(),
+            "  ⎿  Running in the background (↓ to manage)".to_string(),
+            "* Shenaniganing…".to_string(),
+            "> ".to_string(),
+        ];
+        at += Duration::from_millis(500);
+        assert_eq!(judge_screen(&mut meta, &mixed, 25, at), Some(Activity::Working));
+        at += STILL_FOR;
+        assert_eq!(judge_screen(&mut meta, &mixed, 25, at), Some(Activity::Working));
+        let fin = vec!["* Brewed for 8s · done 8:33 AM".to_string(), "> ".to_string()];
+        at += Duration::from_millis(500);
+        judge_screen(&mut meta, &fin, 30, at);
+        at += MOVING_FOR + STILL_FOR;
+        assert_eq!(judge_screen(&mut meta, &fin, 30, at), Some(Activity::Idle));
     }
 
     fn alive(child: &mut std::process::Child) -> bool {
