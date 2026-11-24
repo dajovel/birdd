@@ -246,7 +246,38 @@ const WAITING_MARKERS: &[&str] = &[
     "permission required",
     "(y/n)",
     "[y/n]",
+    // Grok's question card: "◆ Waiting for answers: 3 questions…",
+    // "z [ ] Type your answer here", "[3/3] ↑/↓ navigate · ←/→ question",
+    // "Tab:next answer | Esc:scrollback | Shift+x:dismiss".
+    "waiting for answers:",
+    "type your answer here",
+    "←/→ question",
+    "tab:next answer",
 ];
+
+/// Rows of Grok's permission card, from its prompter: "Yes, allow once",
+/// "Yes, proceed", "No, reject (type to add feedback)", and so on. They
+/// count only at the start of a line (after a cursor, border, or number),
+/// so a sentence that quotes one is not a prompt.
+const GROK_PERMISSION_ROWS: &[&str] = &[
+    "yes, allow once",
+    "yes, proceed",
+    "yes, allow edits in",
+    "yes, always allow",
+    "yes, and don't ask again",
+    "yes, run this subagent",
+    "yes, send once",
+    "no, reject (type to add feedback)",
+    "no, and tell grok what to do differently",
+    "always allow:",
+    "never allow:",
+];
+
+/// True for a line that starts with one of Grok's permission rows.
+fn grok_permission_row(line: &str) -> bool {
+    let text = line.trim_start_matches(|c: char| !c.is_alphabetic());
+    GROK_PERMISSION_ROWS.iter().any(|row| text.starts_with(row))
+}
 
 /// First words of a menu option that answers a permission question.
 const CHOICE_WORDS: &[&str] = &[
@@ -275,7 +306,7 @@ pub fn classify_screen(lines: &[String]) -> Option<Activity> {
         .map(|line| line.to_lowercase())
         .collect();
     let has = |markers: &[&str]| tail.iter().any(|line| markers.iter().any(|m| line.contains(m)));
-    if has(WAITING_MARKERS) || choice_menu(&tail) {
+    if has(WAITING_MARKERS) || choice_menu(&tail) || tail.iter().any(|line| grok_permission_row(line)) {
         Some(Activity::Blocked)
     } else if has(WORKING_MARKERS) || tail.iter().any(|line| spinner_line(line)) {
         Some(Activity::Working)
@@ -534,6 +565,80 @@ mod tests {
             "> ",
         ]);
         assert_eq!(classify_screen(&summary), None);
+    }
+
+    /// Grok's question card, as a live Grok pane drew it.
+    fn grok_question_card() -> Vec<String> {
+        lines(&[
+            "◆ Waiting for answers: 3 questions…                                       [stop]",
+            "╭──────────────────────────────────────────────────────────────────────────╮",
+            "│ Which parts of this pane do you want to try?                             │",
+            "│ 1 [ ] Waiting detection                                                  │",
+            "│ 2 [ ] Lifecycle keys                                                     │",
+            "│ 3 [ ] Click to type                                                      │",
+            "│ z [ ] Type your answer here                                              │",
+            "│ [3/3] ↑/↓ navigate · ←/→ question · y copy                  Enter:submit │",
+            "╰──────────────────────────────────────────────────────────────────────────╯",
+            " Tab:next answer | Esc:scrollback | Shift+x:dismiss",
+        ])
+    }
+
+    /// Grok's permission card. The row labels are Grok's own (from its
+    /// prompter); the layout around them is a guess, so the test also
+    /// checks the rows with and without numbers.
+    fn grok_permission_card() -> Vec<String> {
+        lines(&[
+            "◆ Bash sed -n '1,40p' init.lua",
+            "╭──────────────────────────────────────────────────────────────────────────╮",
+            "│ Run sed -n '1,40p' init.lua?                                             │",
+            "│ ❯ 1 Yes, allow once                                                      │",
+            "│   2 Yes, always allow `sed -n` for this project                          │",
+            "│   3 No, reject (type to add feedback)                                    │",
+            "│     Yes, and don't ask again for anything (always-approve mode)          │",
+            "╰──────────────────────────────────────────────────────────────────────────╯",
+        ])
+    }
+
+    #[test]
+    fn grok_questions_and_permission_cards_are_waiting() {
+        assert_eq!(classify_screen(&grok_question_card()), Some(Activity::Blocked));
+        // Each part alone is enough: the header, the answer row, the footer.
+        let header = lines(&["◆ Waiting for answers: 1 question…   [stop]", "│ Pick one │"]);
+        assert_eq!(classify_screen(&header), Some(Activity::Blocked));
+        let footer = lines(&[" Tab:next answer | Esc:scrollback | Shift+x:dismiss"]);
+        assert_eq!(classify_screen(&footer), Some(Activity::Blocked));
+
+        assert_eq!(classify_screen(&grok_permission_card()), Some(Activity::Blocked));
+        for row in [
+            "❯ Yes, allow once",
+            "  1. Yes, proceed",
+            "│ 2 No, and tell Grok what to do differently │",
+            "  Always allow: cargo test",
+            "  Yes, allow edits in ~/src for this session",
+        ] {
+            assert_eq!(classify_screen(&lines(&["Run cargo test?", row])), Some(Activity::Blocked), "{row}");
+        }
+
+        // Waiting beats working: a spinner or "esc to interrupt" above the card.
+        let mut busy = lines(&["✶ Thinking… (3s · esc to interrupt)"]);
+        busy.extend(grok_question_card());
+        assert_eq!(classify_screen(&busy), Some(Activity::Blocked));
+        let mut busy = lines(&["✶ Pondering…"]);
+        busy.extend(grok_permission_card());
+        assert_eq!(classify_screen(&busy), Some(Activity::Blocked));
+
+        // Grok's idle screen, and prose that quotes a row, are not waiting.
+        let idle = lines(&[
+            "    The permission card was that shell call waiting for you. Rejecting",
+            "    the card cancelled the turn; pick \"Yes, allow once\" next time.",
+            "    ◆ Ask 3 questions",
+            "    Turn cancelled by user in 26s.",
+            " ╭──────────────────────────────────────────────────────╮",
+            " │ ❯                                                    │",
+            " ╰─────────────────────────────── Grok 4.7 (high) · plan ─╯",
+            " Ctrl+x:shortcuts",
+        ]);
+        assert_eq!(classify_screen(&idle), None);
     }
 
     #[test]

@@ -458,6 +458,34 @@ fn wait_then_ask_for_permission_flow() {
 }
 
 #[test]
+fn grok_question_and_permission_cards_are_waiting() {
+    let guard = Guard::new(None);
+    let ctl = screen_pane(&guard);
+    wait_activity(&guard, "idle", Duration::from_secs(10));
+    let question = "\u{25c6} Waiting for answers: 3 questions\u{2026}   [stop]\n\u{2502} Which parts of this pane do you want to try?\n\u{2502} 1 [ ] Waiting detection\n\u{2502} 2 [ ] Lifecycle keys\n\u{2502} z [ ] Type your answer here\n\u{2502} [3/3] \u{2191}/\u{2193} navigate \u{b7} \u{2190}/\u{2192} question \u{b7} y copy   Enter:submit\n Tab:next answer | Esc:scrollback | Shift+x:dismiss\n";
+    // A line above the card keeps changing; the card still reads waiting.
+    let start = Instant::now();
+    let mut tick = 0;
+    let mut last = Value::Null;
+    while start.elapsed() < Duration::from_secs(3) {
+        tick += 1;
+        fs::write(&ctl, format!("tick {tick}\n{question}")).unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        last = guard.pane("agent");
+        assert_ne!(last["activity"], "working", "question card read as working: {last}");
+    }
+    assert_eq!(last["activity"], "blocked", "{last}");
+
+    fs::write(&ctl, " \u{2502} \u{276f} \u{2502}\n Ctrl+x:shortcuts\n").unwrap();
+    wait_activity(&guard, "idle", Duration::from_secs(8));
+
+    let permission = "\u{25c6} Bash sed -n '1,40p' init.lua\n\u{2502} \u{276f} 1 Yes, allow once\n\u{2502}   2 No, reject (type to add feedback)\n\u{2502}     Yes, and don't ask again for anything (always-approve mode)\n";
+    fs::write(&ctl, format!("\u{2736} Pondering\u{2026}\n{permission}")).unwrap();
+    wait_activity(&guard, "blocked", Duration::from_secs(5));
+    must(guard.run(&["stop", "agent"]));
+}
+
+#[test]
 fn the_screen_tells_working_waiting_and_idle() {
     let guard = Guard::new(None);
     let ctl = screen_pane(&guard);
