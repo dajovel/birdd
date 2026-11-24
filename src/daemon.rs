@@ -1714,22 +1714,25 @@ fn judge_screen(meta: &mut Meta, lines: &[String], hash: u64, now: Instant) -> O
     if let Some(marked) = activity::classify_screen(lines) {
         return Some(marked);
     }
+    // Active title evidence is the agent's own: a braille spinner frame set
+    // recently, or a title that keeps flipping. It beats the background
+    // note below (waiting was checked above and still wins).
+    let since_title = now.saturating_duration_since(meta.title_flip_at);
+    let braille = activity::spinner_title(&meta.title_seen) && since_title < STILL_FOR;
+    let spinning = meta.title_flips >= 2 && since_title < Duration::from_secs(2);
+    if braille || spinning {
+        return Some(Activity::Working);
+    }
     // The agent is free while its background task runs; a footer that
     // ticks (elapsed time, task count) is not work.
     if meta.background {
         return Some(Activity::Idle);
     }
-    // A braille spinner in the title is a turn in progress.
-    if activity::spinner_title(&meta.title_seen) && meta.title_flip_at.elapsed() < STILL_FOR {
-        return Some(Activity::Working);
-    }
     // Only changes after the grace: the first draw is not work.
     let moving = meta.agent_moved.is_some_and(|at| {
         at >= meta.started_at + SAMPLE_GRACE && now.saturating_duration_since(at) < MOVING_FOR
     });
-    let spinning = meta.title_flips >= 2
-        && now.saturating_duration_since(meta.title_flip_at) < Duration::from_secs(2);
-    if moving || spinning {
+    if moving {
         Some(Activity::Working)
     } else if now.saturating_duration_since(meta.screen_changed) >= STILL_FOR {
         Some(Activity::Idle)
@@ -2335,6 +2338,41 @@ mod tests {
             proc: Mutex::new(Proc::default()),
             attach: Mutex::new(Attachers::default()),
         }
+    }
+
+    #[test]
+    fn title_spinner_beats_the_background_note_but_not_waiting() {
+        let t0 = Instant::now();
+        let mut meta = new_meta("/", &[], Status::new(), 0);
+        meta.started_at = t0;
+        let footer = vec!["> ".to_string(), "  ⏵⏵ auto mode on · 1 shell · ← 1 agent".to_string()];
+        let at = t0 + SAMPLE_GRACE + STILL_FOR;
+        // No title evidence: the shell footer alone is idle, with the note.
+        assert_eq!(judge_screen(&mut meta, &footer, 1, at), Some(Activity::Idle));
+        assert!(meta.background);
+        // A braille frame in the title, set just now: working, no verb line needed.
+        meta.title_seen = "⠋ Claude Code".to_string();
+        meta.title_flip_at = at;
+        let at = at + Duration::from_millis(500);
+        assert_eq!(judge_screen(&mut meta, &footer, 1, at), Some(Activity::Working));
+        assert!(meta.background, "the note stays next to working");
+        // A title that keeps flipping (any glyphs): working too.
+        meta.title_seen = "✳ Claude Code".to_string();
+        meta.title_flips = 3;
+        meta.title_flip_at = at;
+        let at = at + Duration::from_millis(500);
+        assert_eq!(judge_screen(&mut meta, &footer, 1, at), Some(Activity::Working));
+        // A waiting prompt still wins over the title spinner.
+        meta.title_seen = "⠙ Claude Code".to_string();
+        meta.title_flip_at = at;
+        let mut ask = footer.clone();
+        ask.extend(["❯ 1. Allow".to_string(), "  2. Deny".to_string()]);
+        let at = at + Duration::from_millis(500);
+        assert_eq!(judge_screen(&mut meta, &ask, 2, at), Some(Activity::Blocked));
+        // A stale braille frame (no title change for STILL_FOR) is evidence no more.
+        meta.title_flips = 0;
+        let at = at + STILL_FOR + Duration::from_millis(100);
+        assert_eq!(judge_screen(&mut meta, &footer, 1, at), Some(Activity::Idle));
     }
 
     #[test]
