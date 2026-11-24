@@ -40,7 +40,17 @@ bird remove <id|name> [--stop]
 bird daemon start|stop|restart|status
 bird socket-path
 bird help --agent
+
+bird agents --json
+bird state <name> --json
+bird reply <name> --json
+bird read <name> --since LINE --json
+bird pending --json
+bird answer <name> <number|label> [--wait --until idle] --json
+bird events [--since CURSOR] [--wait MS] --json
 ```
+
+The last group is for bots that call in through one-shot shell commands; `AGENTS.md` ("For bots") describes the loop and the safety rules.
 
 Bird is off until `bird enable`. The flag is `$XDG_CONFIG_HOME/bird/config.json`, or `~/.config/bird/config.json` when `XDG_CONFIG_HOME` is unset. A missing file, a missing `enabled` field, or `"enabled": false` means disabled. The directory is mode `0700` and the file is mode `0600`. The file stores only that flag.
 

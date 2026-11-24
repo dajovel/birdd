@@ -37,4 +37,10 @@ pub mod code {
     pub const DISABLED: &str = "disabled";
     pub const ATTACH_BUSY: &str = "attach_busy";
     pub const PANE_RUNNING: &str = "pane_running";
+    /// The agent is mid-turn; a prompt waits until it is idle.
+    pub const BUSY: &str = "busy";
+    /// The agent is waiting for an answer: use `bird answer`, not a prompt.
+    pub const WAITING: &str = "waiting";
+    /// `bird answer` on an agent that is not waiting for one.
+    pub const NOT_WAITING: &str = "not_waiting";
 }

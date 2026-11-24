@@ -8,6 +8,63 @@ Bird is off by default. A missing config file, a missing `enabled` field, or `"e
 
 Any agent running as the same user may use this CLI. The socket accepts only that uid. That same user may run `bird hook`.
 
+## For bots (one-shot shell calls)
+
+This section is for assistants that reach this Mac through one-shot,
+non-interactive shell commands (zsh, no TTY, no stdin, about 30 s per call,
+paid per output token). Every command below is a single call that returns one
+line of compact JSON. Nothing needs a socket held open; poll instead.
+
+States (`state`): `idle` (ready for a prompt), `working`, `waiting` (a
+question or permission prompt needs an answer), `exited`, `starting`,
+`unknown`.
+
+```
+bird agents --json                       # [{"name","agent","state","cwd"}]
+bird state NAME --json                   # {"name","agent","state","cursor"} + "question" while waiting
+bird prompt NAME "text" --wait --until idle --timeout 25000 --json
+bird reply NAME --json                   # {"name","state","reply"}: answer to the last prompt
+bird read NAME --since LINE --json       # {"from","cursor","lines"}: only lines from LINE on
+bird pending --json                      # [{"name","agent","question":{"text","options":[[1,"Allow"],...]}}]
+bird answer NAME 1 --wait --until idle --json     # or a label: yes, no, allow, deny, Red
+bird events --since CURSOR --json        # {"cursor","events":[{"seq","t","name","from","to"}]}
+bird events --since CURSOR --wait 25000 --json    # returns as soon as something changes
+```
+
+The loop for one task:
+
+1. `bird state NAME --json`. Prompt only when `state` is `idle`.
+2. `bird prompt NAME "text" --wait --until idle --timeout 25000 --json`. It
+   returns when the agent is idle again (with `reply`, the answer without the
+   input box or footer), when it asks something (`state: waiting` with
+   `question`), or after the timeout (`timed_out: true`: the agent keeps
+   working; check later with `bird state`, then `bird reply`).
+3. On `waiting`: read `question.text` and `question.options`, decide, then
+   `bird answer NAME <number|label> --wait --until idle --json`. The reply
+   comes back the same way.
+
+Rules the daemon enforces:
+
+- A prompt to an agent pane (claude, codex, grok) is refused mid-turn:
+  error `busy` while working, `waiting` while a question is open (use
+  `bird answer`), so a prompt never lands in the middle of a turn.
+- `bird answer` works only while the agent is `waiting` (`not_waiting`
+  otherwise) and only picks the option you name. Nothing is approved for you;
+  there is no default and no auto-approve.
+- The socket is owner-only (mode 0600, same uid). There is no network
+  listener.
+
+Cursors: `bird state` and `bird read` return `cursor`, a line number. Pass it
+as `--since` next time to get only what came after. The cursor stops where
+the agent's input box and footer start, so a read repeats those few lines;
+rows still on screen may be redrawn. `gap: true` means older lines are gone.
+Events: keep the `cursor` from each `bird events` reply; `reset: true` means
+birdd restarted (all kept events are returned again).
+
+Errors are `{"error":{"code","message"}}` with exit status 1. Codes: `busy`,
+`waiting`, `not_waiting`, `not_found`, `disabled`, `unavailable`,
+`invalid_request`.
+
 ## Discover
 
 ```
@@ -53,7 +110,7 @@ bird prompt NAME --wait --until quiet -- "text"
 bird keys NAME Enter
 ```
 
-`send` writes the argument as given and does not add a newline. `prompt` writes the text and then Enter. When the program has bracketed paste on, `prompt` wraps the text in paste markers, so an embedded newline or CR is pasted, not submitted. `prompt --wait --until quiet` waits for output after the prompt, then for output to settle.
+`send` writes the argument as given and does not add a newline. `prompt` writes the text and then Enter. When the program has bracketed paste on, `prompt` wraps the text in paste markers, so an embedded newline or CR is pasted, not submitted. `prompt --wait --until quiet` waits for output after the prompt, then for output to settle. A prompt to an agent pane (claude, codex, grok) is refused while the agent is working (`busy`) or waiting for an answer (`waiting`); other programs are not gated.
 
 ## Wait, done, and seen
 
@@ -70,7 +127,7 @@ bird stop NAME
 bird remove NAME
 ```
 
-`--until` also accepts `quiet` and `running`. `quiet` means output has settled, or the process has exited. It does not mean the agent is idle. `--until idle` also matches `done`, because a finished turn is idle. Use `--until done` when you need an unacknowledged completion. `--timeout` is milliseconds, at most 120000. A miss fails with `timeout`.
+`--until` also accepts `quiet` and `running`. `quiet` means output has settled, or the process has exited. It does not mean the agent is idle. `--until idle` also matches `done`, because a finished turn is idle. Use `--until done` when you need an unacknowledged completion. `--timeout` is milliseconds, at most 120000. A miss fails with `timeout`, except for `--until idle`, `waiting`, and `settled`: those poll from the CLI, also return when the agent asks a question (`state: waiting`) or exits, and on a miss answer normally with `timed_out: true` (see "For bots").
 
 `done` is a hook report that the main agent went from working or blocked to idle, and that completion has not been acknowledged. Silence, a CPU drop, a hint, or the process exiting does not create `done`. An agent that starts out idle is not `done`. Exit is lifecycle `exited`. A recorded completion stays recorded on its own. A `SessionEnd` hook sets `session_ended: true` but does not change lifecycle; `/clear` ends one session and starts another while the process keeps running, and `wait --until exited` still waits for the process.
 

@@ -121,6 +121,9 @@ pub struct Vt {
     pen: Pen,
     scrollback: VecDeque<Vec<Cell>>,
     scroll_bytes: usize,
+    /// Rows ever pushed into scrollback (dropped ones included): the line
+    /// number of the screen's top row, for `lines_since` cursors.
+    pushed: u64,
     row_cap: usize,
     byte_cap: usize,
     title: String,
@@ -161,6 +164,7 @@ impl Vt {
             pen: Pen::reset(),
             scrollback: VecDeque::new(),
             scroll_bytes: 0,
+            pushed: 0,
             row_cap,
             byte_cap,
             title: String::new(),
@@ -219,6 +223,41 @@ impl Vt {
         let mut rows: Vec<Vec<Cell>> = self.scrollback.iter().cloned().collect();
         rows.extend(self.active_rows());
         self.render_rows(rows)
+    }
+
+    /// True while the program uses the alternate screen (a full-screen TUI).
+    pub fn alt_screen(&self) -> bool {
+        self.alt
+    }
+
+    /// The line number of the screen's top row.
+    pub fn top_line(&self) -> u64 {
+        self.pushed
+    }
+
+    /// The line number of the cursor's row (see `lines_since`).
+    pub fn cursor_line(&self) -> u64 {
+        self.pushed + self.active().row as u64
+    }
+
+    /// Lines numbered `since` and up: kept scrollback rows, then the screen
+    /// rows, trailing blank rows dropped. Line numbers only grow as rows
+    /// scroll off the top, so a cursor from an earlier call fetches only what
+    /// came after it (rows still on screen may yet change). Returns the
+    /// number of the first line given and the lines.
+    pub fn lines_since(&self, since: u64) -> (u64, Vec<String>) {
+        let kept = if self.alt { 0 } else { self.scrollback.len() as u64 };
+        let oldest = self.pushed - kept;
+        let first = since.max(oldest);
+        let mut rows: Vec<Vec<Cell>> = Vec::new();
+        if !self.alt {
+            let skip = (first - oldest) as usize;
+            rows.extend(self.scrollback.iter().skip(skip).cloned());
+        }
+        let screen_from = first.saturating_sub(self.pushed) as usize;
+        rows.extend(self.active_rows().into_iter().skip(screen_from));
+        let lines = trim_trailing_empty(self.render_rows(rows));
+        (first, lines)
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
@@ -835,6 +874,7 @@ impl Vt {
     }
 
     fn push_scrollback(&mut self, row: Vec<Cell>) {
+        self.pushed = self.pushed.saturating_add(1);
         let cost = row.len().saturating_mul(std::mem::size_of::<Cell>());
         self.scrollback.push_back(row);
         self.scroll_bytes = self.scroll_bytes.saturating_add(cost);
@@ -1329,6 +1369,27 @@ mod tests {
         let text = visible(&vt).join("\n");
         assert!(!text.lines().any(|l| l.trim() == "B"), "{text}");
         assert!(text.contains("Resume this session with:"), "{text}");
+    }
+
+    #[test]
+    fn line_cursors_only_grow() {
+        let mut vt = Vt::new(10, 3);
+        vt.feed(b"a\r\nb\r\n");
+        assert_eq!(vt.lines_since(0), (0, vec!["a".to_string(), "b".to_string()]));
+        assert_eq!(vt.cursor_line(), 2);
+        vt.feed(b"c\r\nd\r\ne");
+        // a and b scrolled off into history: numbers 0 and 1 still name them.
+        assert_eq!(vt.cursor_line(), 4);
+        let (first, lines) = vt.lines_since(2);
+        assert_eq!((first, lines), (2, vec!["c".to_string(), "d".to_string(), "e".to_string()]));
+        let (first, lines) = vt.lines_since(4);
+        assert_eq!((first, lines), (4, vec!["e".to_string()]));
+        // A capped history: a cursor older than what is kept starts at the oldest.
+        let mut small = Vt::with_caps(10, 2, 1, 1 << 20);
+        small.feed(b"1\r\n2\r\n3\r\n4");
+        let (first, lines) = small.lines_since(0);
+        assert_eq!(first, 1);
+        assert_eq!(lines, vec!["2", "3", "4"]);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! `birdd`: one process per user, owner of the PTYs, no network and no UI.
 
 use crate::activity::{self, Activity, Source, Status};
+use crate::agentapi;
 use crate::alert;
 use crate::attach::{self, FrameReader};
 use crate::ancestry;
@@ -144,6 +145,10 @@ struct Meta {
     background: bool,
     /// When the agent's own records were last read for its session id.
     session_checked: Option<Instant>,
+    /// The last prompt sent through `pane.prompt` (its first 200 chars,
+    /// kept in memory only) and the line it was typed on: `pane.reply`
+    /// returns what came after it.
+    last_prompt: Option<(String, u64)>,
 }
 
 /// Reap state. Signalling and reaping both happen under this lock, so a
@@ -204,7 +209,20 @@ struct Server {
     /// Set by `daemon.restart`: the panes live at shutdown are marked to be
     /// started again by the next daemon.
     relaunch: AtomicBool,
+    /// State changes for `events.list` (bots poll it instead of a push).
+    events: Mutex<Events>,
 }
+
+/// Up to EVENTS_KEPT state changes, numbered from 1, and the last state
+/// seen per pane id. A cursor is `<boot>.<seq>`: a different boot (a new
+/// daemon) starts the list over.
+struct Events {
+    seq: u64,
+    ring: std::collections::VecDeque<Value>,
+    last: HashMap<String, (String, &'static str)>,
+}
+
+const EVENTS_KEPT: usize = 500;
 
 pub fn run() -> Result<(), BirdError> {
     if !crate::config::is_enabled() {
@@ -259,6 +277,11 @@ pub fn run() -> Result<(), BirdError> {
         clients: AtomicUsize::new(0),
         started_ms: unix_ms(),
         relaunch: AtomicBool::new(false),
+        events: Mutex::new(Events {
+            seq: 0,
+            ring: std::collections::VecDeque::new(),
+            last: HashMap::new(),
+        }),
     });
     log.event("daemon_start", &[("pid", &server.pid.to_string())]);
     relaunch_marked(&server);
@@ -353,6 +376,7 @@ fn serve(listener: UnixListener, server: Arc<Server>) {
         if sampled.elapsed() >= SAMPLE_EVERY {
             sampled = Instant::now();
             sample_screens(&server);
+            watch_states(&server);
         }
         let mut poll_fd = libc::pollfd {
             fd: listener.as_raw_fd(),
@@ -560,6 +584,12 @@ fn dispatch(server: &Arc<Server>, line: &str, peer: Option<i32>) -> (Value, bool
         "pane.resume" => restart_method(server, &params, true),
         "hook.report" => hook_report(server, &params, peer),
         "config.get" => Ok(crate::config::settings_json()),
+        "pane.state" => pane_state(server, &params),
+        "pane.lines" => pane_lines(server, &params),
+        "pane.reply" => pane_reply(server, &params),
+        "pane.pending" => Ok(pane_pending(server)),
+        "pane.answer" => pane_answer(server, &params),
+        "events.list" => Ok(events_list(server, &params)),
         "config.set" => config_set(&params),
         "daemon.stop" => {
             return (ok_response(id, json!({"stopping": true})), true);
@@ -787,6 +817,7 @@ fn new_meta(cwd: &str, argv: &[String], status: Status, start_sec: u64) -> Meta 
         agent_moved: None,
         background: false,
         session_checked: None,
+        last_prompt: None,
     }
 }
 
@@ -1256,6 +1287,25 @@ fn send_text(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
 fn prompt(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let pane = lookup(server, params)?;
     let text = required_str(params, "text")?;
+    if params.get("if_ready").and_then(|v| v.as_bool()).unwrap_or(false) {
+        ready_for_prompt(&pane)?;
+    }
+    {
+        let line = lock_vt(&pane.vt).cursor_line();
+        let mut meta = lock_meta(&pane.meta);
+        meta.last_prompt = Some((text.chars().take(200).collect(), line));
+        // A safe prompt starts a turn: say so now, so a second prompt or a
+        // poll right after this one does not see the old `idle`. The screen
+        // sampler settles it again (idle after the screen goes still).
+        if params.get("if_ready").and_then(|v| v.as_bool()).unwrap_or(false)
+            && meta.status.source != Source::Hook
+        {
+            meta.status.activity = Activity::Working;
+            meta.status.source = Source::Screen;
+            meta.screen_changed = Instant::now();
+            meta.last_change_ms = unix_ms();
+        }
+    }
     let paste = lock_vt(&pane.vt).bracketed_paste();
     let body = prompt_body(text, paste);
     let written_at = Instant::now();
@@ -2105,6 +2155,301 @@ fn seen_all(server: &Arc<Server>) -> Value {
     json!({"seen": names.len()})
 }
 
+// Bot API: compact, poll-friendly views (see AGENTS.md "For bots"). ----------
+
+/// The one-word state a bot acts on (`agentapi::state_word`).
+fn bot_state(meta: &Meta) -> &'static str {
+    agentapi::state_word(meta.lifecycle.as_str(), meta.status.activity.as_str())
+}
+
+fn pane_agent(meta: &Meta) -> Option<&'static str> {
+    relaunch::agent_of(&meta.run_argv)
+        .or_else(|| relaunch::agent_of(&meta.argv))
+        .map(|a| a.as_str())
+}
+
+/// Agent panes (claude, codex, grok) take a prompt only between turns: not
+/// while working, and not while a question waits for an answer. Other
+/// programs are not gated.
+fn ready_for_prompt(pane: &Pane) -> Result<(), BirdError> {
+    let meta = lock_meta(&pane.meta);
+    if meta.lifecycle == Lifecycle::Exited {
+        return Err(BirdError::new(code::UNAVAILABLE, "the agent has exited"));
+    }
+    if pane_agent(&meta).is_none() {
+        return Ok(());
+    }
+    match meta.status.activity {
+        Activity::Idle | Activity::Done => Ok(()),
+        Activity::Blocked => Err(BirdError::new(
+            code::WAITING,
+            "the agent is waiting for an answer: bird state shows the question, bird answer replies",
+        )),
+        Activity::Working => Err(BirdError::new(
+            code::BUSY,
+            "the agent is working: wait until it is idle (bird wait NAME --until idle)",
+        )),
+        Activity::Unknown => Err(BirdError::new(
+            code::BUSY,
+            "the agent's state is not known yet: retry in a few seconds",
+        )),
+    }
+}
+
+fn question_json(q: &agentapi::Question) -> Value {
+    json!({
+        "text": q.text,
+        "options": q.options.iter().map(|(n, label)| json!([n, label])).collect::<Vec<_>>(),
+    })
+}
+
+/// `pane.state {name}`: `{name, agent, state, cursor}`, plus `question`
+/// (text and `[number, label]` options) while the agent waits.
+fn pane_state(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
+    let pane = lookup(server, params)?;
+    let (screen, cursor) = {
+        let vt = lock_vt(&pane.vt);
+        let screen = vt.screen_lines();
+        let content = vt::trim_trailing_empty(screen.clone());
+        (screen, vt.top_line() + agentapi::chrome_start(&content) as u64)
+    };
+    let meta = lock_meta(&pane.meta);
+    let state = bot_state(&meta);
+    let mut body = json!({
+        "name": pane.name(),
+        "agent": pane_agent(&meta),
+        "state": state,
+        "cursor": cursor,
+    });
+    drop(meta);
+    if state == "waiting" {
+        if let Some(q) = agentapi::question(&screen) {
+            body["question"] = question_json(&q);
+        }
+    }
+    Ok(body)
+}
+
+/// `pane.lines {name, since}`: lines numbered `since` and up (history, then
+/// the screen), `from` (the first number given), and `cursor` for the next
+/// call. `gap` is set when older lines than `from` were asked for but are no
+/// longer kept (or did not fit in one reply).
+fn pane_lines(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
+    let pane = lookup(server, params)?;
+    let since = match params.get("since") {
+        None | Some(Value::Null) => 0,
+        Some(v) => v.as_u64().ok_or_else(|| {
+            BirdError::new(code::INVALID_REQUEST, "since must be a line number")
+        })?,
+    };
+    let vt = lock_vt(&pane.vt);
+    let (first, lines) = vt.lines_since(since);
+    let alt = vt.alt_screen();
+    drop(vt);
+    let total = lines.len();
+    let (lines, _) = fit_lines(lines, READ_BUDGET);
+    let first = first + (total - lines.len()) as u64;
+    // The next read starts where the bottom chrome (input box, footer)
+    // starts: the agent draws its next output there.
+    let cursor = first + agentapi::chrome_start(&lines) as u64;
+    let mut body = json!({
+        "from": first,
+        "cursor": cursor,
+        "lines": lines,
+    });
+    if first > since {
+        body["gap"] = json!(true);
+    }
+    if alt {
+        body["alt"] = json!(true);
+    }
+    Ok(body)
+}
+
+/// The agent's answer to the last prompt sent through Bird, without its
+/// screen chrome.
+fn reply_of(pane: &Pane) -> Option<String> {
+    let (prompt, line) = lock_meta(&pane.meta).last_prompt.clone()?;
+    let vt = lock_vt(&pane.vt);
+    let lines = if vt.alt_screen() {
+        vt.screen_lines()
+    } else {
+        // The echo may be redrawn a little above the line it was typed on.
+        vt.lines_since(line.saturating_sub(10)).1
+    };
+    Some(agentapi::reply_text(&lines, &prompt))
+}
+
+/// `pane.reply {name}`: `{name, state, reply}` for the last prompt sent
+/// through Bird.
+fn pane_reply(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
+    let pane = lookup(server, params)?;
+    let reply = reply_of(&pane).ok_or_else(|| {
+        BirdError::new(code::INVALID_REQUEST, "no prompt was sent to this pane through bird")
+    })?;
+    let state = bot_state(&lock_meta(&pane.meta));
+    Ok(json!({"name": pane.name(), "state": state, "reply": reply}))
+}
+
+/// `pane.pending`: every agent waiting for an answer, with its question.
+fn pane_pending(server: &Arc<Server>) -> Value {
+    let panes: Vec<Arc<Pane>> = lock_map(&server.panes).values().cloned().collect();
+    let mut out = Vec::new();
+    for pane in panes {
+        let (state, agent) = {
+            let meta = lock_meta(&pane.meta);
+            (bot_state(&meta), pane_agent(&meta))
+        };
+        if state != "waiting" {
+            continue;
+        }
+        let screen = lock_vt(&pane.vt).screen_lines();
+        let mut item = json!({"name": pane.name(), "agent": agent});
+        match agentapi::question(&screen) {
+            Some(q) => item["question"] = question_json(&q),
+            None => item["question"] = Value::Null,
+        }
+        out.push(item);
+    }
+    out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    json!({"pending": out})
+}
+
+/// `pane.answer {name, choice}`: pick an option of the question the agent is
+/// waiting on, by number or label. The number key is sent; when the menu
+/// only moved its selection to that option (it wants Enter too), Enter
+/// follows. Nothing is chosen for the caller: no default, no auto-approve.
+fn pane_answer(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
+    let pane = lookup(server, params)?;
+    let choice = required_str(params, "choice")?;
+    if bot_state(&lock_meta(&pane.meta)) != "waiting" {
+        return Err(BirdError::new(code::NOT_WAITING, "the agent is not waiting for an answer"));
+    }
+    let screen = lock_vt(&pane.vt).screen_lines();
+    let q = agentapi::question(&screen).ok_or_else(|| {
+        BirdError::new(
+            code::INVALID_REQUEST,
+            "no numbered options on screen: read it (bird read) and use bird keys",
+        )
+    })?;
+    let n = agentapi::choose(&q.options, choice).ok_or_else(|| {
+        BirdError::new(code::INVALID_REQUEST, "no option matches that choice")
+    })?;
+    let label = q.options.iter().find(|(m, _)| *m == n).map(|(_, l)| l.clone()).unwrap_or_default();
+    write_pane(&pane, n.to_string().as_bytes())?;
+    let mut entered = false;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(1500) {
+        thread::sleep(Duration::from_millis(100));
+        let now = lock_vt(&pane.vt).screen_lines();
+        match agentapi::question(&now) {
+            Some(again) if again == q || again.options == q.options => {
+                // Same menu still up: Enter only once the selection sits on n.
+                if start.elapsed() >= Duration::from_millis(400) && selected_option(&now) == Some(n) {
+                    write_pane(&pane, b"\r")?;
+                    entered = true;
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    {
+        let mut meta = lock_meta(&pane.meta);
+        if meta.status.source != Source::Hook {
+            meta.status.activity = Activity::Working;
+            meta.status.source = Source::Screen;
+            meta.screen_changed = Instant::now();
+            meta.last_change_ms = unix_ms();
+        }
+    }
+    server.log.event("pane_answer", &[("name", &pane.name()), ("option", &n.to_string())]);
+    Ok(json!({"name": pane.name(), "chose": n, "label": label, "enter": entered}))
+}
+
+/// The number of the menu option the cursor glyph sits on, if any.
+fn selected_option(lines: &[String]) -> Option<u32> {
+    lines.iter().rev().filter(|l| !l.trim().is_empty()).take(30).find_map(|line| {
+        let t = line.trim().trim_start_matches(['│', '┃']).trim_start();
+        let rest = ["❯", "›", ">", "▶", "►"].iter().find_map(|g| t.strip_prefix(g))?;
+        let digits: String = rest.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse().ok()
+    })
+}
+
+/// Record state changes: called from the accept loop every SAMPLE_EVERY.
+fn watch_states(server: &Arc<Server>) {
+    let panes: Vec<Arc<Pane>> = lock_map(&server.panes).values().cloned().collect();
+    let now: Vec<(String, String, &'static str)> = panes
+        .iter()
+        .map(|p| (p.id.clone(), p.name(), bot_state(&lock_meta(&p.meta))))
+        .collect();
+    let mut ev = server.events.lock().unwrap_or_else(|e| e.into_inner());
+    for (id, name, state) in &now {
+        let prev = ev.last.get(id).map(|(_, s)| *s);
+        if prev != Some(*state) {
+            push_event(&mut ev, name, prev, state);
+        }
+        ev.last.insert(id.clone(), (name.clone(), state));
+    }
+    let gone: Vec<String> = ev
+        .last
+        .keys()
+        .filter(|id| !now.iter().any(|(i, _, _)| i == *id))
+        .cloned()
+        .collect();
+    for id in gone {
+        if let Some((name, state)) = ev.last.remove(&id) {
+            push_event(&mut ev, &name, Some(state), "removed");
+        }
+    }
+}
+
+fn push_event(ev: &mut Events, name: &str, from: Option<&str>, to: &str) {
+    ev.seq += 1;
+    let seq = ev.seq;
+    ev.ring.push_back(json!({"seq": seq, "t": unix_ms(), "name": name, "from": from, "to": to}));
+    while ev.ring.len() > EVENTS_KEPT {
+        ev.ring.pop_front();
+    }
+}
+
+/// `events.list {since}`: state changes after cursor `since` (from an earlier
+/// reply), and the new `cursor`. Without `since`: the last 20. `reset` says
+/// the cursor came from another daemon run (everything kept is returned);
+/// `gap` says changes between the cursor and the first one returned are gone.
+fn events_list(server: &Arc<Server>, params: &Value) -> Value {
+    let boot = format!("{:x}", server.started_ms);
+    let ev = server.events.lock().unwrap_or_else(|e| e.into_inner());
+    let cursor = format!("{boot}.{}", ev.seq);
+    let since = params.get("since").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let Some(since) = since else {
+        let skip = ev.ring.len().saturating_sub(20);
+        let events: Vec<Value> = ev.ring.iter().skip(skip).cloned().collect();
+        return json!({"cursor": cursor, "events": events});
+    };
+    let (from_boot, from_seq) = since
+        .split_once('.')
+        .map(|(b, s)| (b.to_string(), s.parse::<u64>().unwrap_or(0)))
+        .unwrap_or_default();
+    let reset = from_boot != boot;
+    let after = if reset { 0 } else { from_seq };
+    let events: Vec<Value> = ev
+        .ring
+        .iter()
+        .filter(|e| e["seq"].as_u64().unwrap_or(0) > after)
+        .cloned()
+        .collect();
+    let oldest = ev.ring.front().and_then(|e| e["seq"].as_u64()).unwrap_or(ev.seq + 1);
+    let mut body = json!({"cursor": cursor, "events": events});
+    if reset {
+        body["reset"] = json!(true);
+    } else if after + 1 < oldest && after < ev.seq {
+        body["gap"] = json!(true);
+    }
+    body
+}
+
 /// `config.set {"key": K, "value": bool}`: change one setting
 /// (`sounds`, `notifications`, `show_last_screen`); replies with every setting.
 fn config_set(params: &Value) -> Result<Value, BirdError> {
@@ -2655,5 +3000,18 @@ mod tests {
         let (all, cut) = fit_lines(vec!["a".into(), "b".into()], 1000);
         assert!(!cut);
         assert_eq!(all, vec!["a".to_string(), "b".to_string()]);
+    }
+}
+#[cfg(test)]
+mod answer_tests {
+    #[test]
+    fn the_selected_option_is_found_above_blank_rows() {
+        let mut lines: Vec<String> = ["❯ count to 3", "│ Do you want to proceed? │", "│ ❯ 1. Yes │", "│   2. No  │", "  Enter to select"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        lines.extend(std::iter::repeat_n(String::new(), 40));
+        assert_eq!(super::selected_option(&lines), Some(1));
+        assert_eq!(super::selected_option(&["  1. Yes".to_string()]), None);
     }
 }
