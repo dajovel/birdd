@@ -190,7 +190,7 @@ fn wait_until(guard: &Guard, name: &str, until: &str) -> Value {
     let output = must(
         guard
             .command()
-            .args(["wait", "--json", name, "--until", until, "--timeout", "10000"])
+            .args(["wait", "--json", name, "--until", until, "--timeout", "10000ms"])
             .output()
             .unwrap(),
     );
@@ -506,7 +506,7 @@ fn seen_id_idle_matches_done_session_end_and_a_fresh_run_starts_clean() {
         guard
             .command()
             .args([
-                "prompt", "--json", "agent", "--wait", "--until", "idle", "--timeout", "10000", "--",
+                "prompt", "--json", "agent", "--wait", "--until", "idle", "--timeout", "10000ms", "--",
                 r#"{"hook_event_name":"Stop","session_id":"sess-a"}"#,
             ])
             .output()
@@ -544,7 +544,7 @@ fn seen_id_idle_matches_done_session_end_and_a_fresh_run_starts_clean() {
     assert_eq!(ended["session_ended"], true, "{ended}");
     let timed = guard
         .command()
-        .args(["wait", "--json", "agent", "--until", "exited", "--timeout", "300"])
+        .args(["wait", "--json", "agent", "--until", "exited", "--timeout", "300ms"])
         .output()
         .unwrap();
     assert!(!success(&timed));

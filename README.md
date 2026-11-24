@@ -25,9 +25,9 @@ bird get <name>
 bird read <name> [--lines N] [--history] [--screen]
 bird attach <name> [--observe] [--cols N --rows N]
 bird send <name> -- <text>
-bird prompt <name> [--wait] [--until STATE] [--timeout MS] <text>
+bird prompt <name> [--wait] [--until STATE] [--timeout 60s] <text>
 bird keys <name> <KEY>...
-bird wait <name> [--until STATE] [--timeout MS]
+bird wait <name> [--until STATE] [--timeout 60s]
 bird seen <name>
 bird seen --all
 bird hook <claude|codex>
@@ -47,7 +47,7 @@ bird reply <name> --json
 bird read <name> --since LINE --json
 bird pending --json
 bird answer <name> <number|label> [--wait --until idle] --json
-bird events [--since CURSOR] [--wait MS] --json
+bird events [--since CURSOR] [--wait 25s] --json
 ```
 
 The last group is for bots that call in through one-shot shell commands; `AGENTS.md` ("For bots") describes the loop and the safety rules.

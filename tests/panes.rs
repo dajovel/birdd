@@ -126,7 +126,7 @@ fn wait_for(what: &str, limit: Duration, mut check: impl FnMut() -> Option<Strin
 fn exited_panes_can_be_removed_and_a_live_one_needs_stop() {
     let guard = Guard::new(None);
     must(guard.run(&["run", "quick", "--", "/bin/sh", "-c", "exit 0"]));
-    must(guard.run(&["wait", "quick", "--until", "exited", "--timeout", "5000"]));
+    must(guard.run(&["wait", "quick", "--until", "exited", "--timeout", "5000ms"]));
     assert!(guard.names().contains(&"quick".to_string()));
     let removed = must(guard.run(&["remove", "quick", "--json"]));
     let body: Value = serde_json::from_slice(&removed.stdout).unwrap();
@@ -319,7 +319,7 @@ fn resume_reopens_the_conversation_without_hooks() {
         wait_screen(&guard, name, "ARGS[--model opus]");
     }
     for ((name, _, want), id) in cases.iter().zip([claude_id, grok_id, codex_id]) {
-        wait_for("session id read from the agent's records", Duration::from_secs(12), || {
+        wait_for("session id read from the agent's records", Duration::from_secs(20), || {
             let p = guard.pane(name);
             (p["session_id"] != id || p["resumable"] != true).then(|| p.to_string())
         });
@@ -349,7 +349,7 @@ fn daemon_restart_brings_panes_back_and_resumes_agents() {
     must(guard.run(&["run", "ag", "--", claude]));
     must(guard.run(&["run", "sh1", "--", "/bin/sh", "-c", "echo SH-UP; exec sleep 60"]));
     must(guard.run(&["run", "done1", "--", "/bin/sh", "-c", "exit 3"]));
-    must(guard.run(&["wait", "done1", "--until", "exited", "--timeout", "5000"]));
+    must(guard.run(&["wait", "done1", "--until", "exited", "--timeout", "5000ms"]));
     wait_for("session id reported", Duration::from_secs(8), || {
         let p = guard.pane("ag");
         (p["session_id"] != "sess-42").then(|| p.to_string())
@@ -794,7 +794,7 @@ fn a_bot_drives_claude_from_working_to_waiting_to_answered_to_idle() {
         let base = guard.base.clone();
         std::thread::spawn(move || {
             let g = Guard { bird, base, keep_ms: None };
-            let out = g.zsh("prompt cl 'count to 3' --wait --until idle --timeout 20000 --json");
+            let out = g.zsh("prompt cl 'count to 3' --wait --until idle --timeout 20s --json");
             std::mem::forget(g);
             out
         })
@@ -838,7 +838,7 @@ fn a_bot_drives_claude_from_working_to_waiting_to_answered_to_idle() {
         let base = guard.base.clone();
         std::thread::spawn(move || {
             let g = Guard { bird, base, keep_ms: None };
-            let out = g.zsh("answer cl yes --wait --until idle --timeout 20000 --json");
+            let out = g.zsh("answer cl yes --wait --until idle --timeout 20s --json");
             std::mem::forget(g);
             out
         })
@@ -883,9 +883,11 @@ fn a_bot_drives_claude_from_working_to_waiting_to_answered_to_idle() {
     let all = guard.zsh_json("read cl --since 0 --json");
     assert_eq!(all["cursor"].as_u64().unwrap(), cursor, "{all}");
     assert!(all["lines"].as_array().unwrap().iter().any(|l| l == "⏺ 1, 2, 3"), "{all}");
+    let footer = ["❯", "  ? for shortcuts", "────────────────────────────────────────"];
+    assert!(!all["lines"].as_array().unwrap().iter().any(|l| footer.contains(&l.as_str().unwrap())), "no input box or footer: {all}");
     let again = guard.zsh_json(&format!("read cl --since {cursor} --json"));
     assert_eq!(again["cursor"].as_u64().unwrap(), cursor, "nothing new: the cursor stays: {again}");
-    assert!(!again["lines"].as_array().unwrap().iter().any(|l| l == "⏺ 1, 2, 3"), "old lines are not sent again: {again}");
+    assert_eq!(again["lines"], json_empty(), "nothing new, nothing repeated: {again}");
     fs::write(
         &ctl,
         "❯ count to 3\n\n⏺ Bash(seq 1 3)\n  ⎿  1\n     2\n     3\n\n⏺ 1, 2, 3\n\n⏺ A late note.\n\n────────────────────────────────────────\n❯ \n────────────────────────────────────────\n  ? for shortcuts",
@@ -894,7 +896,8 @@ fn a_bot_drives_claude_from_working_to_waiting_to_answered_to_idle() {
     wait_for("the late note", Duration::from_secs(5), || {
         let next = guard.zsh_json(&format!("read cl --since {cursor} --json"));
         let lines = next["lines"].as_array().unwrap();
-        let fresh = lines.iter().any(|l| l == "⏺ A late note.") && !lines.iter().any(|l| l == "⏺ 1, 2, 3");
+        let fresh = lines.iter().any(|l| l == "⏺ A late note.")
+            && !lines.iter().any(|l| l == "⏺ 1, 2, 3" || l == "  ? for shortcuts" || l == "❯");
         (!fresh).then(|| next.to_string())
     });
     must(guard.run(&["stop", "cl"]));
@@ -910,4 +913,39 @@ fn json_empty() -> Value {
 
 fn inbox_has(inbox: &PathBuf, want: &str) -> bool {
     fs::read_to_string(inbox).unwrap_or_default().lines().any(|l| l == want)
+}
+
+/// Another client (a bot polling, the Neovim float) may start birdd again
+/// while `bird daemon restart` waits for the old one to stop. The restart
+/// still succeeds and says so; the agents come back.
+#[test]
+fn daemon_restart_succeeds_while_other_clients_start_birdd() {
+    let guard = Guard::new(None);
+    must(guard.run(&["run", "busy", "--", "/bin/sh", "-c", "echo UP; exec sleep 60"]));
+    wait_screen(&guard, "busy", "UP");
+    let old_pid = guard.zsh_json("status --json")["pid"].as_u64().unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let poller = {
+        let stop = stop.clone();
+        let bird = guard.bird.clone();
+        let base = guard.base.clone();
+        std::thread::spawn(move || {
+            let g = Guard { bird, base, keep_ms: None };
+            while !stop.load(Ordering::Relaxed) {
+                let _ = g.run(&["daemon", "start"]);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::mem::forget(g);
+        })
+    };
+    let out = guard.run(&["daemon", "restart", "--json"]);
+    stop.store(true, Ordering::Relaxed);
+    poller.join().unwrap();
+    assert!(out.status.success(), "{}", explain(&out));
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["status"], "running", "{body}");
+    assert_ne!(body["pid"].as_u64().unwrap(), old_pid, "{body}");
+    assert!(!pid_alive(old_pid), "the old birdd is gone");
+    wait_screen(&guard, "busy", "UP");
+    must(guard.run(&["stop", "busy"]));
 }

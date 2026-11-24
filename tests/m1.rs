@@ -371,7 +371,7 @@ fn prompt_keys_and_wait_cover_the_milestone_subset() {
     let quiet = must(
         guard
             .command()
-            .args(["wait", "p", "--until", "quiet", "--timeout", "2000"])
+            .args(["wait", "p", "--until", "quiet", "--timeout", "2000ms"])
             .output()
             .unwrap(),
     );
@@ -396,7 +396,7 @@ fn prompt_keys_and_wait_cover_the_milestone_subset() {
 
     let timed = guard
         .command()
-        .args(["wait", "--json", "p", "--until", "exited", "--timeout", "200"])
+        .args(["wait", "--json", "p", "--until", "exited", "--timeout", "200ms"])
         .output()
         .unwrap();
     assert!(!success(&timed), "{}", explain(&timed));
@@ -752,7 +752,7 @@ fn stop_on_an_exited_pane_sends_no_signal_and_reports_exit() {
     let waited = must(
         guard
             .command()
-            .args(["wait", "--json", "brief", "--until", "exited", "--timeout", "5000"])
+            .args(["wait", "--json", "brief", "--until", "exited", "--timeout", "5000ms"])
             .output()
             .unwrap(),
     );
@@ -874,7 +874,7 @@ fn prompt_wait_quiet_waits_for_output_after_the_prompt() {
     let waited = must(
         guard
             .command()
-            .args(["prompt", "--json", "slow", "--wait", "--until", "quiet", "--timeout", "5000", "--", "LATEANSWER"])
+            .args(["prompt", "--json", "slow", "--wait", "--until", "quiet", "--timeout", "5000ms", "--", "LATEANSWER"])
             .output()
             .unwrap(),
     );
@@ -903,7 +903,7 @@ fn a_pane_that_closes_its_terminal_stays_running_until_reaped() {
     assert_eq!(live["lifecycle"], "running", "{live}");
     let timed = guard
         .command()
-        .args(["wait", "--json", "detached", "--until", "exited", "--timeout", "300"])
+        .args(["wait", "--json", "detached", "--until", "exited", "--timeout", "300ms"])
         .output()
         .unwrap();
     assert_eq!(json_stdout(&timed)["error"]["code"], "timeout", "{}", explain(&timed));
@@ -961,7 +961,7 @@ fn silent_pane_reports_starting_then_running() {
     let running = must(
         guard
             .command()
-            .args(["wait", "--json", "mute", "--until", "running", "--timeout", "100"])
+            .args(["wait", "--json", "mute", "--until", "running", "--timeout", "100ms"])
             .output()
             .unwrap(),
     );
@@ -1078,7 +1078,7 @@ fn run_by_name_flag_or_positional_and_rename_a_live_pane() {
     let waited = must(
         guard
             .command()
-            .args(["wait", "renamed", "--until", "running", "--timeout", "1000"])
+            .args(["wait", "renamed", "--until", "running", "--timeout", "1000ms"])
             .output()
             .unwrap(),
     );
@@ -1086,7 +1086,7 @@ fn run_by_name_flag_or_positional_and_rename_a_live_pane() {
     let waited_json = must(
         guard
             .command()
-            .args(["wait", "--json", "renamed", "--until", "running", "--timeout", "1000"])
+            .args(["wait", "--json", "renamed", "--until", "running", "--timeout", "1000ms"])
             .output()
             .unwrap(),
     );
