@@ -22,19 +22,19 @@ question or permission prompt needs an answer), `exited`, `starting`,
 ```
 bird agents --json                       # [{"name","agent","state","cwd"}]
 bird state NAME --json                   # {"name","agent","state","cursor"} + "question" while waiting
-bird prompt NAME "text" --wait --until idle --timeout 25000 --json
+bird prompt NAME "text" --wait --until idle --timeout 25s --json
 bird reply NAME --json                   # {"name","state","reply"}: answer to the last prompt
 bird read NAME --since LINE --json       # {"from","cursor","lines"}: only lines from LINE on
 bird pending --json                      # [{"name","agent","question":{"text","options":[[1,"Allow"],...]}}]
 bird answer NAME 1 --wait --until idle --json     # or a label: yes, no, allow, deny, Red
 bird events --since CURSOR --json        # {"cursor","events":[{"seq","t","name","from","to"}]}
-bird events --since CURSOR --wait 25000 --json    # returns as soon as something changes
+bird events --since CURSOR --wait 25s --json    # returns as soon as something changes
 ```
 
 The loop for one task:
 
 1. `bird state NAME --json`. Prompt only when `state` is `idle`.
-2. `bird prompt NAME "text" --wait --until idle --timeout 25000 --json`. It
+2. `bird prompt NAME "text" --wait --until idle --timeout 25s --json`. It
    returns when the agent is idle again (with `reply`, the answer without the
    input box or footer), when it asks something (`state: waiting` with
    `question`), or after the timeout (`timed_out: true`: the agent keeps
@@ -55,9 +55,14 @@ Rules the daemon enforces:
   listener.
 
 Cursors: `bird state` and `bird read` return `cursor`, a line number. Pass it
-as `--since` next time to get only what came after. The cursor stops where
-the agent's input box and footer start, so a read repeats those few lines;
-rows still on screen may be redrawn. `gap: true` means older lines are gone.
+as `--since` next time to get only what came after. `read --since` leaves out
+the agent's input box, footer, and spinner or timing line, and its cursor
+stops where they start (the agent draws its next output there), so nothing is
+sent twice. Rows still on screen may be redrawn. `gap: true` means older
+lines are gone.
+
+Durations (`--timeout`, `events --wait`) take a unit: `500ms`, `25s`, `2m`.
+A bare number is seconds.
 Events: keep the `cursor` from each `bird events` reply; `reset: true` means
 birdd restarted (all kept events are returned again).
 
@@ -115,11 +120,11 @@ bird keys NAME Enter
 ## Wait, done, and seen
 
 ```
-bird wait NAME --until exited --timeout 60000
-bird wait NAME --until working --timeout 60000
-bird wait NAME --until idle --timeout 60000
-bird wait NAME --until blocked --timeout 60000
-bird wait NAME --until done --timeout 60000
+bird wait NAME --until exited --timeout 60s
+bird wait NAME --until working --timeout 60s
+bird wait NAME --until idle --timeout 60s
+bird wait NAME --until blocked --timeout 60s
+bird wait NAME --until done --timeout 60s
 bird seen NAME --id N
 bird seen NAME
 bird seen --all
@@ -127,7 +132,7 @@ bird stop NAME
 bird remove NAME
 ```
 
-`--until` also accepts `quiet` and `running`. `quiet` means output has settled, or the process has exited. It does not mean the agent is idle. `--until idle` also matches `done`, because a finished turn is idle. Use `--until done` when you need an unacknowledged completion. `--timeout` is milliseconds, at most 120000. A miss fails with `timeout`, except for `--until idle`, `waiting`, and `settled`: those poll from the CLI, also return when the agent asks a question (`state: waiting`) or exits, and on a miss answer normally with `timed_out: true` (see "For bots").
+`--until` also accepts `quiet` and `running`. `quiet` means output has settled, or the process has exited. It does not mean the agent is idle. `--until idle` also matches `done`, because a finished turn is idle. Use `--until done` when you need an unacknowledged completion. `--timeout` takes a unit: `500ms`, `60s`, `2m` (a bare number is seconds); the daemon-side waits allow at most 2m. A miss fails with `timeout`, except for `--until idle`, `waiting`, and `settled`: those poll from the CLI, also return when the agent asks a question (`state: waiting`) or exits, and on a miss answer normally with `timed_out: true` (see "For bots").
 
 `done` is a hook report that the main agent went from working or blocked to idle, and that completion has not been acknowledged. Silence, a CPU drop, a hint, or the process exiting does not create `done`. An agent that starts out idle is not `done`. Exit is lifecycle `exited`. A recorded completion stays recorded on its own. A `SessionEnd` hook sets `session_ended: true` but does not change lifecycle; `/clear` ends one session and starts another while the process keeps running, and `wait --until exited` still waits for the process.
 

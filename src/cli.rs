@@ -375,13 +375,13 @@ fn cmd_prompt(
                 index += 1;
             }
             "--timeout" => {
-                let value = args.get(index + 1).ok_or_else(|| usage("missing --timeout ms"))?;
-                timeout_ms = Some(parse_u64(value, "timeout")?);
+                let value = args.get(index + 1).ok_or_else(|| usage("missing --timeout value (60s, 500ms, 2m)"))?;
+                timeout_ms = Some(parse_duration_ms(value)?);
                 index += 1;
             }
             other if name.is_none() && !other.starts_with('-') => name = Some(other),
             other if !other.starts_with('-') => words.push(other.to_string()),
-            _ => return Err(usage("usage: bird prompt <name> [--wait] [--until STATE] [--timeout MS] <text>")),
+            _ => return Err(usage("usage: bird prompt <name> [--wait] [--until STATE] [--timeout 60s] <text>")),
         }
         index += 1;
     }
@@ -468,12 +468,12 @@ fn cmd_wait(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
                 index += 1;
             }
             "--timeout" => {
-                let value = args.get(index + 1).ok_or_else(|| usage("missing --timeout ms"))?;
-                timeout_ms = Some(parse_u64(value, "timeout")?);
+                let value = args.get(index + 1).ok_or_else(|| usage("missing --timeout value (60s, 500ms, 2m)"))?;
+                timeout_ms = Some(parse_duration_ms(value)?);
                 index += 1;
             }
             other if name.is_none() && !other.starts_with('-') => name = Some(other),
-            _ => return Err(usage("usage: bird wait <name> [--until STATE] [--timeout MS]")),
+            _ => return Err(usage("usage: bird wait <name> [--until STATE] [--timeout 60s]")),
         }
         index += 1;
     }
@@ -704,10 +704,10 @@ fn cmd_pending(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
         .join("\n\n")))
 }
 
-/// `bird answer NAME CHOICE [--wait [--until idle|waiting]] [--timeout MS]`:
+/// `bird answer NAME CHOICE [--wait [--until idle|waiting]] [--timeout 60s]`:
 /// pick an option by number or label on the question the agent waits on.
 fn cmd_answer(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
-    let answer_usage = "usage: bird answer <name> <number|label> [--wait] [--until idle|waiting] [--timeout MS] [--json]";
+    let answer_usage = "usage: bird answer <name> <number|label> [--wait] [--until idle|waiting] [--timeout 60s] [--json]";
     let mut words = Vec::new();
     let mut wait = false;
     let mut until = None;
@@ -721,8 +721,8 @@ fn cmd_answer(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
                 index += 1;
             }
             "--timeout" => {
-                let value = args.get(index + 1).ok_or_else(|| usage("missing --timeout ms"))?;
-                timeout_ms = Some(parse_u64(value, "timeout")?);
+                let value = args.get(index + 1).ok_or_else(|| usage("missing --timeout value (60s, 500ms, 2m)"))?;
+                timeout_ms = Some(parse_duration_ms(value)?);
                 index += 1;
             }
             other if !other.starts_with("--") => words.push(other),
@@ -764,11 +764,11 @@ fn cmd_answer(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     Ok(out)
 }
 
-/// `bird events [--since CURSOR] [--wait MS]`: state changes since a cursor
+/// `bird events [--since CURSOR] [--wait 25s]`: state changes since a cursor
 /// from an earlier call, and the next cursor. `--wait` polls until one
-/// arrives (or MS pass).
+/// arrives (or that much time passes).
 fn cmd_events(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
-    let events_usage = "usage: bird events [--since CURSOR] [--wait MS] [--json]";
+    let events_usage = "usage: bird events [--since CURSOR] [--wait 25s] [--json]";
     let mut since = None;
     let mut wait_ms = None;
     let mut index = 0;
@@ -780,7 +780,7 @@ fn cmd_events(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
             }
             "--wait" => {
                 let value = args.get(index + 1).ok_or_else(|| usage(events_usage))?;
-                wait_ms = Some(parse_u64(value, "wait")?);
+                wait_ms = Some(parse_duration_ms(value)?);
                 index += 1;
             }
             _ => return Err(usage(events_usage)),
@@ -1295,18 +1295,40 @@ fn legacy_plan(sock: &Path) -> Result<Vec<Relaunch>, BirdError> {
 
 /// Wait until the old daemon no longer answers and its process is gone, so
 /// the new one can take the runtime lock.
+/// Wait until the old daemon, process `pid`, has exited. It stops its
+/// panes first, so this can take a while. Another client may start a new
+/// birdd on the same socket meanwhile (that is fine and is not the old one):
+/// the old process itself is what is watched, by pid and start time, so a
+/// recycled pid does not count. With no pid, the socket must go quiet or be
+/// answered by a different daemon.
 fn wait_daemon_gone(sock: &Path, pid: u32) -> Result<(), BirdError> {
+    let started = (pid > 0)
+        .then(|| crate::ancestry::proc_info(pid as i32).map(|info| info.start_sec))
+        .flatten();
+    let old_alive = || match started {
+        Some(start) => crate::ancestry::proc_info(pid as i32).is_some_and(|info| info.start_sec == start),
+        None => pid > 0 && unsafe { libc::kill(pid as i32, 0) } == 0,
+    };
+    let limit = Duration::from_secs(90);
     let start = std::time::Instant::now();
-    while start.elapsed() < Duration::from_secs(60) {
-        let answering =
-            client::call_socket(sock, "hello", json!({}), Duration::from_millis(300)).is_ok();
-        let alive = pid > 0 && unsafe { libc::kill(pid as i32, 0) } == 0;
-        if !answering && !alive {
-            return Ok(());
+    while start.elapsed() < limit {
+        if pid > 0 {
+            if !old_alive() {
+                return Ok(());
+            }
+        } else {
+            match client::call_socket(sock, "hello", json!({}), Duration::from_millis(300)) {
+                Err(_) => return Ok(()),
+                Ok(hello) if client::daemon_pid_from_hello(&hello).is_some_and(|p| p != pid) => return Ok(()),
+                Ok(_) => {}
+            }
         }
         thread::sleep(Duration::from_millis(50));
     }
-    Err(BirdError::new(code::TIMEOUT, "the old birdd did not stop"))
+    Err(BirdError::new(
+        code::TIMEOUT,
+        &format!("the old birdd (pid {pid}) is still running after 90 s (it may still be stopping its agents); check bird status"),
+    ))
 }
 
 /// A herdd from before the rename that still answers: its socket and pid.
@@ -1547,6 +1569,31 @@ fn validate_name(name: &str) -> Result<(), BirdError> {
     }
 }
 
+/// A duration for `--timeout` and `--wait`, in milliseconds: `500ms`, `60s`,
+/// `2m`, `1.5s`. A bare number is seconds.
+pub fn parse_duration_ms(text: &str) -> Result<u64, BirdError> {
+    let bad = || usage("durations look like 60s, 500ms, 2m (a bare number is seconds)");
+    let t = text.trim();
+    let (number, scale) = if let Some(n) = t.strip_suffix("ms") {
+        (n, 1.0)
+    } else if let Some(n) = t.strip_suffix('s') {
+        (n, 1000.0)
+    } else if let Some(n) = t.strip_suffix('m') {
+        (n, 60_000.0)
+    } else {
+        (t, 1000.0)
+    };
+    let value: f64 = number.trim().parse().map_err(|_| bad())?;
+    if !value.is_finite() || value < 0.0 || number.trim().starts_with('+') {
+        return Err(bad());
+    }
+    let ms = value * scale;
+    if ms > u64::MAX as f64 / 2.0 {
+        return Err(bad());
+    }
+    Ok(ms.round() as u64)
+}
+
 fn parse_u64(text: &str, label: &str) -> Result<u64, BirdError> {
     text.parse::<u64>().map_err(|_| {
         BirdError::new(code::INVALID_REQUEST, format!("{label} must be a number"))
@@ -1687,9 +1734,9 @@ Bird is off until `bird enable`.
   bird read <name> [--lines N] [--history] [--screen]
   bird attach <name> [--observe] [--cols N --rows N]
   bird send <name> -- <text>
-  bird prompt <name> [--wait] [--until STATE] [--timeout MS] <text>
+  bird prompt <name> [--wait] [--until STATE] [--timeout 60s] <text>
   bird keys <name> <KEY>...
-  bird wait <name> [--until STATE] [--timeout MS]
+  bird wait <name> [--until STATE] [--timeout 60s]
   bird seen <name> [--id N]
   bird seen --all
   bird config
@@ -1710,18 +1757,19 @@ Bird is off until `bird enable`.
 For bots (one-shot calls, compact JSON; see AGENTS.md \"For bots\"):
   bird agents --json
   bird state <name> --json
-  bird prompt <name> <text> --wait --until idle|waiting [--timeout MS] --json
+  bird prompt <name> <text> --wait --until idle|waiting [--timeout 60s] --json
   bird reply <name> --json
   bird read <name> --since LINE --json
   bird pending --json
   bird answer <name> <number|label> [--wait --until idle] --json
-  bird events [--since CURSOR] [--wait MS] --json
+  bird events [--since CURSOR] [--wait 25s] --json
 
 Commands accept --json. Bird stays off until `bird enable`.
 Activity comes from hooks at high confidence. Without hooks it comes from
 the pane's screen at medium confidence: working (an \"esc to interrupt\" line
 or a moving screen), blocked (an approval or yes/no prompt: waiting for
 input), or idle (a still screen). The screen never reports done.
+--timeout and --wait take 500ms, 60s, 2m; a bare number is seconds.
 wait and prompt --wait understand exited, quiet, running, working, idle,
 blocked, and done. `idle` also matches `done`. Pass the completion_id you
 observed to `bird seen <name> --id N` so a newer completion is not cleared. `bird hook` prints nothing, exits 0, and does not start birdd.
@@ -1761,5 +1809,23 @@ mod tests {
         assert!(!binary_newer(100, 100));
         assert!(!binary_newer(50, 100));
         assert!(!binary_newer(200, 0), "unknown start time never flags");
+    }
+}
+
+#[cfg(test)]
+mod duration_tests {
+    use super::parse_duration_ms;
+
+    #[test]
+    fn durations_take_units_and_a_bare_number_is_seconds() {
+        assert_eq!(parse_duration_ms("500ms").unwrap(), 500);
+        assert_eq!(parse_duration_ms("60s").unwrap(), 60_000);
+        assert_eq!(parse_duration_ms("2m").unwrap(), 120_000);
+        assert_eq!(parse_duration_ms("1.5s").unwrap(), 1_500);
+        assert_eq!(parse_duration_ms("25").unwrap(), 25_000);
+        assert_eq!(parse_duration_ms("0").unwrap(), 0);
+        for bad in ["", "s", "-1s", "1h", "fast", "+3", "1e400"] {
+            assert!(parse_duration_ms(bad).is_err(), "{bad}");
+        }
     }
 }

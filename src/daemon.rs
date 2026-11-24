@@ -2249,9 +2249,12 @@ fn pane_lines(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> 
     let total = lines.len();
     let (lines, _) = fit_lines(lines, READ_BUDGET);
     let first = first + (total - lines.len()) as u64;
-    // The next read starts where the bottom chrome (input box, footer)
-    // starts: the agent draws its next output there.
-    let cursor = first + agentapi::chrome_start(&lines) as u64;
+    // The agent's bottom chrome (input box, footer, spinner or timing line)
+    // is left out; the next read starts where it starts, since the agent
+    // draws its next output there.
+    let mut lines = lines;
+    lines.truncate(agentapi::chrome_start(&lines));
+    let cursor = first + lines.len() as u64;
     let mut body = json!({
         "from": first,
         "cursor": cursor,
