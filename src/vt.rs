@@ -81,6 +81,8 @@ struct Screen {
     row: usize,
     col: usize,
     wrap: bool,
+    /// Cursor saved by `ESC 7` / `CSI s`, restored by `ESC 8` / `CSI u`.
+    saved: Option<(usize, usize)>,
 }
 
 impl Screen {
@@ -90,6 +92,7 @@ impl Screen {
             row: 0,
             col: 0,
             wrap: false,
+            saved: None,
         }
     }
 }
@@ -98,6 +101,9 @@ impl Screen {
 enum State {
     Ground,
     Esc,
+    /// `ESC` followed by intermediate bytes (0x20-0x2f), as in `ESC ( B`
+    /// (select a character set): consumed through the final byte.
+    EscIntermediate,
     Csi,
     Osc,
     /// Consume until ST (`ESC \`) or BEL. Used for strings we do not apply.
@@ -346,6 +352,7 @@ impl Vt {
         match self.state {
             State::Ground => self.utf8.clone(),
             State::Esc => b"\x1b".to_vec(),
+            State::EscIntermediate => b"\x1b(".to_vec(),
             State::Csi => b"\x1b[".to_vec(),
             State::Osc => b"\x1b]".to_vec(),
             State::SkipString => b"\x1bP".to_vec(),
@@ -357,6 +364,7 @@ impl Vt {
         match self.state {
             State::Ground => self.ground(b),
             State::Esc => self.esc(b),
+            State::EscIntermediate => self.esc_intermediate(b),
             State::Csi => self.csi(b),
             State::Osc => self.osc(b),
             State::SkipString => self.skip_string(b),
@@ -414,9 +422,46 @@ impl Vt {
                 self.app_keypad = false;
                 self.state = State::Ground;
             }
+            b'7' => {
+                self.save_cursor();
+                self.state = State::Ground;
+            }
+            b'8' => {
+                self.restore_cursor();
+                self.state = State::Ground;
+            }
+            // Character set selection and the like: no effect on the text,
+            // but the final byte belongs to the sequence and is not printed.
+            0x20..=0x2f => self.state = State::EscIntermediate,
             0x18 | 0x1a => self.state = State::Ground,
             _ => self.state = State::Ground,
         }
+    }
+
+    fn esc_intermediate(&mut self, b: u8) {
+        match b {
+            0x20..=0x2f => {}
+            0x1b => self.state = State::Esc,
+            0x00..=0x1f => {
+                if b == 0x18 || b == 0x1a {
+                    self.state = State::Ground;
+                } else {
+                    self.ground(b);
+                    self.state = State::EscIntermediate;
+                }
+            }
+            _ => self.state = State::Ground,
+        }
+    }
+
+    fn save_cursor(&mut self) {
+        let screen = self.active_mut();
+        screen.saved = Some((screen.row, screen.col));
+    }
+
+    fn restore_cursor(&mut self) {
+        let (row, col) = self.active().saved.unwrap_or((0, 0));
+        self.set_cursor(row, col);
     }
 
     fn csi(&mut self, b: u8) {
@@ -510,6 +555,8 @@ impl Vt {
             b'S' => self.scroll_up(motion(params)),
             b'T' => self.scroll_down(motion(params)),
             b'm' => self.sgr(params),
+            b's' if params.iter().all(|p| p.is_none()) => self.save_cursor(),
+            b'u' if params.iter().all(|p| p.is_none()) => self.restore_cursor(),
             _ => {}
         }
     }
@@ -895,6 +942,9 @@ fn resize_screen(
     next.row = screen.row - shift;
     next.col = screen.col.min(cols - 1);
     next.wrap = false;
+    next.saved = screen
+        .saved
+        .map(|(r, c)| (r.saturating_sub(shift).min(rows - 1), c.min(cols - 1)));
     (next, gone)
 }
 
@@ -1251,6 +1301,34 @@ mod tests {
         // Finished sequences leave nothing pending.
         vt.feed(b"m");
         assert!(vt.pending.is_empty());
+    }
+
+    #[test]
+    fn charset_selection_prints_nothing_and_the_cursor_round_trips() {
+        let mut vt = Vt::new(20, 4);
+        // Claude Code's exit: reset the charset (`ESC ( B`, then SI), save the
+        // cursor, reset the scroll region, restore it.
+        vt.feed(b"ab\x1b(B\x0fcd\x1b)0\x1b#8e\x1b7\x1b[r\x1b8f");
+        assert_eq!(visible(&vt)[0], "abcdef");
+        assert_eq!(vt.cursor(), (0, 6));
+        vt.feed(b"\x1b[3;5H\x1b7\x1b[H\x1b[2Bx\x1b8y\x1b[sZ\x1b[1;1H\x1b[u!");
+        let lines = visible(&vt);
+        assert_eq!(lines[2], "x   y!", "CSI u went back over the Z");
+        // Split across feeds, and an ESC 8 with nothing saved goes home.
+        let mut vt = Vt::new(10, 2);
+        vt.feed(b"q\x1b(");
+        vt.feed(b"Br\x1b[2;3H\x1b8s");
+        assert_eq!(visible(&vt)[0], "sr");
+    }
+
+    #[test]
+    fn claude_exit_bytes_leave_no_stray_letter() {
+        // The tail of a real Claude Code /exit, then its resume note.
+        let mut vt = Vt::new(40, 6);
+        vt.feed(b"\x1b[38;2;177;185;249m\xe2\x9d\xaf /exit\x1b[39m\r\n\r\n\x1b[?2004l\x1b(B\x0f\x1b[?1016l\x1b[?7h\x1b[?25h\x1b7\x1b[r\x1b8\x1b]0;\x07\r\nResume this session with:\r\nclaude --resume abc\r\n");
+        let text = visible(&vt).join("\n");
+        assert!(!text.lines().any(|l| l.trim() == "B"), "{text}");
+        assert!(text.contains("Resume this session with:"), "{text}");
     }
 
     #[test]
