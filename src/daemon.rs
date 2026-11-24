@@ -211,6 +211,8 @@ struct Server {
     relaunch: AtomicBool,
     /// State changes for `events.list` (bots poll it instead of a push).
     events: Mutex<Events>,
+    /// Feeds the webhook notifier thread (see `notify.rs`).
+    notifier: Mutex<Option<mpsc::Sender<NotifyMsg>>>,
 }
 
 /// Up to EVENTS_KEPT state changes, numbered from 1, and the last state
@@ -282,7 +284,10 @@ pub fn run() -> Result<(), BirdError> {
             ring: std::collections::VecDeque::new(),
             last: HashMap::new(),
         }),
+        notifier: Mutex::new(None),
     });
+    let tx = spawn_notifier(Arc::clone(&server));
+    *server.notifier.lock().unwrap_or_else(|e| e.into_inner()) = tx;
     log.event("daemon_start", &[("pid", &server.pid.to_string())]);
     relaunch_marked(&server);
     serve(listener, server);
@@ -590,6 +595,8 @@ fn dispatch(server: &Arc<Server>, line: &str, peer: Option<i32>) -> (Value, bool
         "pane.pending" => Ok(pane_pending(server)),
         "pane.answer" => pane_answer(server, &params),
         "events.list" => Ok(events_list(server, &params)),
+        "notify.send" => notify_send(server, &params, peer),
+        "notify.test" => notify_test(),
         "config.set" => config_set(&params),
         "daemon.stop" => {
             return (ok_response(id, json!({"stopping": true})), true);
@@ -2388,10 +2395,14 @@ fn watch_states(server: &Arc<Server>) {
         .map(|p| (p.id.clone(), p.name(), bot_state(&lock_meta(&p.meta))))
         .collect();
     let mut ev = server.events.lock().unwrap_or_else(|e| e.into_inner());
+    let mut changes = Vec::new();
     for (id, name, state) in &now {
         let prev = ev.last.get(id).map(|(_, s)| *s);
         if prev != Some(*state) {
             push_event(&mut ev, name, prev, state);
+            if let Some(from) = prev {
+                changes.push(NotifyMsg::Transition { name: name.clone(), from, to: state });
+            }
         }
         ev.last.insert(id.clone(), (name.clone(), state));
     }
@@ -2405,6 +2416,328 @@ fn watch_states(server: &Arc<Server>) {
         if let Some((name, state)) = ev.last.remove(&id) {
             push_event(&mut ev, &name, Some(state), "removed");
         }
+    }
+    drop(ev);
+    if !changes.is_empty() {
+        if let Some(tx) = server.notifier.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            for change in changes {
+                let _ = tx.send(change);
+            }
+        }
+    }
+}
+
+// Webhook notifications (see notify.rs). -------------------------------------
+
+enum NotifyMsg {
+    Transition { name: String, from: &'static str, to: &'static str },
+    Note { name: Option<String>, text: String },
+}
+
+/// A transition waiting out its hold, or a note to send.
+struct NotifyPending {
+    event: &'static str,
+    name: String,
+    from: Option<&'static str>,
+    to: Option<&'static str>,
+    text: Option<String>,
+    due: Instant,
+}
+
+struct NotifyOut {
+    event: &'static str,
+    name: String,
+    body: String,
+    attempt: u32,
+    next_at: Instant,
+}
+
+const NOTIFY_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(8),
+    Duration::from_secs(30),
+];
+
+/// The notifier runs on its own thread: holds, rate limits, retries, and the
+/// curl POSTs never block the daemon's accept loop.
+fn spawn_notifier(server: Arc<Server>) -> Option<mpsc::Sender<NotifyMsg>> {
+    let (tx, rx) = mpsc::channel::<NotifyMsg>();
+    thread::Builder::new()
+        .name("notifier".into())
+        .spawn(move || notifier_loop(server, rx))
+        .ok()?;
+    Some(tx)
+}
+
+fn notify_event(from: &str, to: &str) -> Option<&'static str> {
+    match (from, to) {
+        (_, "waiting") => Some("waiting"),
+        ("working", "idle") => Some("done"),
+        (_, "exited") => Some("exited"),
+        _ => None,
+    }
+}
+
+fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
+    // Transitions by pane name (the newest replaces an older one), notes in order.
+    let mut held: HashMap<String, NotifyPending> = HashMap::new();
+    let mut notes: Vec<NotifyPending> = Vec::new();
+    let mut outbox: Vec<NotifyOut> = Vec::new();
+    let mut last_sent: HashMap<String, Instant> = HashMap::new();
+    let mut hour: std::collections::VecDeque<Instant> = std::collections::VecDeque::new();
+    let mut warned: Option<&'static str> = None;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(msg) => {
+                let settings = crate::notify::Settings::load();
+                let now = Instant::now();
+                match msg {
+                    NotifyMsg::Transition { name, from, to } => {
+                        // A state that did not last: drop what it would have sent.
+                        if held.get(&name).is_some_and(|p| p.to != Some(to)) {
+                            held.remove(&name);
+                        }
+                        if let Some(event) = notify_event(from, to) {
+                            let wait = if event == "exited" { Duration::ZERO } else { settings.hold };
+                            held.insert(
+                                name.clone(),
+                                NotifyPending { event, name, from: Some(from), to: Some(to), text: None, due: now + wait },
+                            );
+                        }
+                    }
+                    NotifyMsg::Note { name, text } => notes.push(NotifyPending {
+                        event: "notify",
+                        name: name.unwrap_or_default(),
+                        from: None,
+                        to: None,
+                        text: Some(text),
+                        due: now,
+                    }),
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        if held.is_empty() && notes.is_empty() && outbox.is_empty() {
+            continue;
+        }
+        let settings = crate::notify::Settings::load();
+        let now = Instant::now();
+        if settings.url.is_none() {
+            held.clear();
+            notes.clear();
+            outbox.clear();
+            continue;
+        }
+        // Due transitions and notes become POSTs, within the rate limits.
+        let mut due: Vec<NotifyPending> = Vec::new();
+        let names: Vec<String> = held.iter().filter(|(_, p)| p.due <= now).map(|(n, _)| n.clone()).collect();
+        for name in names {
+            if let Some(p) = held.remove(&name) {
+                due.push(p);
+            }
+        }
+        let (ready, later): (Vec<_>, Vec<_>) = notes.drain(..).partition(|p| p.due <= now);
+        notes = later;
+        due.extend(ready);
+        while hour.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(3600)) {
+            hour.pop_front();
+        }
+        for mut p in due {
+            if !settings.wants(p.event) {
+                continue;
+            }
+            if let Some(to) = p.to {
+                let current = lock_map(&server.panes)
+                    .get(&p.name)
+                    .map(|pane| bot_state(&lock_meta(&pane.meta)));
+                if current != Some(to) {
+                    continue; // it changed again before the hold ran out
+                }
+            }
+            if let Some(at) = last_sent.get(&p.name) {
+                let next = *at + settings.agent_gap;
+                if next > now {
+                    p.due = next;
+                    if p.to.is_some() {
+                        held.insert(p.name.clone(), p);
+                    } else {
+                        notes.push(p);
+                    }
+                    continue;
+                }
+            }
+            if hour.len() >= settings.max_per_hour {
+                server.log.event("notify_dropped", &[("event", p.event), ("name", &p.name), ("why", "rate")]);
+                continue;
+            }
+            let body = notify_body(&server, p.event, &p.name, p.from, p.to, p.text.as_deref());
+            last_sent.insert(p.name.clone(), now);
+            hour.push_back(now);
+            outbox.push(NotifyOut { event: p.event, name: p.name, body: body.to_string(), attempt: 0, next_at: now });
+        }
+        // Send what is due; retry network errors with backoff.
+        let mut keep = Vec::new();
+        for mut out in outbox.drain(..) {
+            if out.next_at > Instant::now() {
+                keep.push(out);
+                continue;
+            }
+            let secret = match crate::notify::read_secret(&settings.secret_file) {
+                Ok(secret) => {
+                    warned = None;
+                    secret
+                }
+                Err(problem) => {
+                    if warned != Some(problem.code()) {
+                        warned = Some(problem.code());
+                        server.log.event("notify_secret", &[("problem", problem.code())]);
+                    }
+                    server.log.event("notify_dropped", &[("event", out.event), ("name", &out.name), ("why", "secret")]);
+                    continue;
+                }
+            };
+            let url = settings.url.clone().unwrap_or_default();
+            match crate::notify::post(&url, &secret, &out.body) {
+                crate::notify::Outcome::Sent(code) => {
+                    server.log.event("notify_sent", &[("event", out.event), ("name", &out.name), ("status", &code.to_string())]);
+                }
+                crate::notify::Outcome::Retry(why) => {
+                    if let Some(wait) = NOTIFY_BACKOFF.get(out.attempt as usize) {
+                        out.attempt += 1;
+                        out.next_at = Instant::now() + *wait;
+                        server.log.event("notify_retry", &[("event", out.event), ("name", &out.name), ("why", &why)]);
+                        keep.push(out);
+                    } else {
+                        server.log.event("notify_dropped", &[("event", out.event), ("name", &out.name), ("why", &why)]);
+                    }
+                }
+                crate::notify::Outcome::Fail(why) => {
+                    server.log.event("notify_dropped", &[("event", out.event), ("name", &out.name), ("why", &why)]);
+                }
+            }
+        }
+        outbox = keep;
+    }
+}
+
+/// `{event, name, agent, from, to, question, reply_tail, cursor, ts}` (and
+/// `text` for a note). `reply_tail`: the end (500 chars) of the reply to the
+/// last prompt, or of the screen's text.
+fn notify_body(
+    server: &Arc<Server>,
+    event: &str,
+    name: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+    text: Option<&str>,
+) -> Value {
+    let pane = lock_map(&server.panes).get(name).cloned();
+    let mut body = json!({
+        "event": event,
+        "name": if name.is_empty() { Value::Null } else { json!(name) },
+        "agent": Value::Null,
+        "from": from,
+        "to": to,
+        "question": Value::Null,
+        "reply_tail": "",
+        "cursor": Value::Null,
+        "ts": unix_ms(),
+    });
+    if let Some(text) = text {
+        body["text"] = json!(text);
+    }
+    if let Some(pane) = pane {
+        body["agent"] = json!(pane_agent(&lock_meta(&pane.meta)));
+        let (screen, top) = {
+            let vt = lock_vt(&pane.vt);
+            (vt.screen_lines(), vt.top_line())
+        };
+        let content = vt::trim_trailing_empty(screen.clone());
+        let edge = agentapi::chrome_start(&content);
+        body["cursor"] = json!(top + edge as u64);
+        if to == Some("waiting") {
+            if let Some(q) = agentapi::question(&screen) {
+                body["question"] = question_json(&q);
+            }
+        }
+        let reply = reply_of(&pane).unwrap_or_else(|| content[..edge].join("\n"));
+        let reply = match body["question"]["text"].as_str() {
+            Some(q) => agentapi::before_question(&reply, q),
+            None => reply,
+        };
+        // Cut at the question, the box around it may leave an edge behind.
+        let lines: Vec<String> = reply.lines().map(str::to_string).collect();
+        let reply = lines[..agentapi::chrome_start(&lines)].join("\n");
+        body["reply_tail"] = json!(crate::notify::tail(reply.trim(), 500));
+    }
+    body
+}
+
+fn notify_ready() -> Result<(crate::notify::Settings, String, String), BirdError> {
+    let settings = crate::notify::Settings::load();
+    let url = settings.url.clone().ok_or_else(|| {
+        BirdError::new(code::UNAVAILABLE, "notifications are off: bird config notify.url URL")
+    })?;
+    if !crate::notify::url_ok(&url) {
+        return Err(BirdError::new(code::INVALID_REQUEST, "notify.url must be https (or http to 127.0.0.1)"));
+    }
+    let secret = crate::notify::read_secret(&settings.secret_file)
+        .map_err(|problem| BirdError::new(code::UNAVAILABLE, problem.message()))?;
+    Ok((settings, url, secret))
+}
+
+/// `notify.send {text, agent?}`: queue a note (event `notify`). The pane name
+/// is `agent`, or the pane the caller runs in.
+fn notify_send(server: &Arc<Server>, params: &Value, peer: Option<i32>) -> Result<Value, BirdError> {
+    let text = required_str(params, "text")?;
+    if text.trim().is_empty() || text.chars().count() > 2000 {
+        return Err(BirdError::new(code::INVALID_REQUEST, "text must be 1 to 2000 characters"));
+    }
+    let (settings, _, _) = notify_ready()?;
+    if !settings.wants("notify") {
+        return Err(BirdError::new(code::UNAVAILABLE, "the notify event is filtered out (notify.events)"));
+    }
+    let name = match params.get("agent").and_then(|v| v.as_str()).filter(|a| !a.is_empty()) {
+        Some(agent) => Some(agent.to_string()),
+        None => {
+            let ancestors = peer.map(ancestry::ancestors).unwrap_or_default();
+            find_live(server, &ancestors, "").map(|pane| pane.name())
+        }
+    };
+    let sent = server
+        .notifier
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|tx| tx.send(NotifyMsg::Note { name: name.clone(), text: text.to_string() }).is_ok());
+    if !sent {
+        return Err(BirdError::new(code::UNAVAILABLE, "the notifier is not running"));
+    }
+    Ok(json!({"queued": true, "name": name}))
+}
+
+/// `notify.test`: one POST now (event `test`), and its HTTP status.
+fn notify_test() -> Result<Value, BirdError> {
+    let (_, url, secret) = notify_ready()?;
+    let body = json!({
+        "event": "test",
+        "name": Value::Null,
+        "agent": Value::Null,
+        "from": Value::Null,
+        "to": Value::Null,
+        "question": Value::Null,
+        "reply_tail": "",
+        "cursor": Value::Null,
+        "ts": unix_ms(),
+        "text": "birdd test notification",
+    });
+    match crate::notify::post(&url, &secret, &body.to_string()) {
+        crate::notify::Outcome::Sent(code) => Ok(json!({"sent": true, "status": code})),
+        crate::notify::Outcome::Retry(why) | crate::notify::Outcome::Fail(why) => Err(BirdError::new(
+            code::UNAVAILABLE,
+            format!("the webhook did not take the test: {why}"),
+        )),
     }
 }
 

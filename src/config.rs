@@ -106,6 +106,28 @@ fn show_last_screen_from(value: &Value) -> bool {
     value.get("show_last_screen").and_then(Value::as_bool) != Some(false)
 }
 
+/// The `notify` object of the config file (webhook settings; see
+/// `notify.rs`). Null when absent.
+pub fn notify_object() -> Value {
+    config_file()
+        .and_then(|path| read_object(&path))
+        .and_then(|value| value.get("notify").cloned())
+        .unwrap_or(Value::Null)
+}
+
+/// Set one key of the `notify` object (`Value::Null` removes it), keeping
+/// every other key.
+pub fn set_notify_key(key: &str, value: Value) -> Result<(), BirdError> {
+    let dir = config_dir()?;
+    let mut object = notify_object().as_object().cloned().unwrap_or_default();
+    if value.is_null() {
+        object.remove(key);
+    } else {
+        object.insert(key.to_string(), value);
+    }
+    write_key(&dir, "notify", Value::Object(object))
+}
+
 /// Every setting, as `bird config --json` and `config.get` report them.
 pub fn settings_json() -> Value {
     let alerts = alerts();
@@ -116,6 +138,7 @@ pub fn settings_json() -> Value {
         "sound_events": {"done": alerts.sound_done, "blocked": alerts.sound_blocked},
         "notification_events": {"done": alerts.notify_done, "blocked": alerts.notify_blocked},
         "show_last_screen": show_last_screen(),
+        "notify": crate::notify::Settings::load().describe(),
     })
 }
 

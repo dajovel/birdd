@@ -25,6 +25,7 @@ pub mod error;
 pub mod keys;
 pub mod logbuf;
 pub mod name;
+pub mod notify;
 pub mod persist;
 pub mod protocol;
 pub mod pty;
