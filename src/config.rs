@@ -7,6 +7,8 @@
 //! - `sounds`, `notifications` (default false, independent of `enabled`)
 //! - `sound_events`, `notification_events`: `{ "done": bool, "blocked": bool }`,
 //!   each event defaulting to true once its master flag is on.
+//! - `show_last_screen` (default true): clients show an exited agent's last
+//!   screen in its preview. Only a real boolean `false` turns it off.
 //!
 //! Writing one key keeps the others.
 //!
@@ -62,9 +64,12 @@ pub fn set_enabled(enabled: bool) -> Result<(), BirdError> {
     write_flag(&dir, enabled)
 }
 
-/// Set `sounds` or `notifications`, keeping every other key.
+/// The settings `bird config KEY on|off` and `config.set` may change.
+pub const SETTINGS: &[&str] = &["sounds", "notifications", "show_last_screen"];
+
+/// Set `sounds`, `notifications`, or `show_last_screen`, keeping every other key.
 pub fn set_flag(key: &str, on: bool) -> Result<(), BirdError> {
-    if key != "sounds" && key != "notifications" {
+    if !SETTINGS.contains(&key) {
         return Err(BirdError::new(code::INVALID_REQUEST, "unknown config key"));
     }
     let dir = config_dir()?;
@@ -87,6 +92,31 @@ pub fn alerts() -> Alerts {
         .and_then(|path| read_object(&path))
         .map(|value| alerts_from(&value))
         .unwrap_or_default()
+}
+
+/// Show an exited agent's last screen in previews (default true).
+pub fn show_last_screen() -> bool {
+    config_file()
+        .and_then(|path| read_object(&path))
+        .map(|value| show_last_screen_from(&value))
+        .unwrap_or(true)
+}
+
+fn show_last_screen_from(value: &Value) -> bool {
+    value.get("show_last_screen").and_then(Value::as_bool) != Some(false)
+}
+
+/// Every setting, as `bird config --json` and `config.get` report them.
+pub fn settings_json() -> Value {
+    let alerts = alerts();
+    serde_json::json!({
+        "enabled": is_enabled(),
+        "sounds": alerts.sounds,
+        "notifications": alerts.notifications,
+        "sound_events": {"done": alerts.sound_done, "blocked": alerts.sound_blocked},
+        "notification_events": {"done": alerts.notify_done, "blocked": alerts.notify_blocked},
+        "show_last_screen": show_last_screen(),
+    })
 }
 
 fn alerts_from(value: &Value) -> Alerts {
@@ -438,6 +468,9 @@ mod tests {
         let dir = parent.join("bird");
         let file = dir.join(FILE_NAME);
         assert_eq!(alerts_from(&serde_json::json!({})), Alerts::default());
+        assert!(show_last_screen_from(&serde_json::json!({})), "on by default");
+        assert!(show_last_screen_from(&serde_json::json!({"show_last_screen": "no"})));
+        assert!(!show_last_screen_from(&serde_json::json!({"show_last_screen": false})));
         assert_eq!(
             alerts_from(&serde_json::json!({"enabled": true})),
             Alerts::default(),

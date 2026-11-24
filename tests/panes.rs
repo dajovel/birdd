@@ -667,3 +667,49 @@ fn the_old_herd_config_is_read_and_its_agents_move_over() {
     wait_screen(&guard, "mig", "MIG-UP");
     must(guard.run(&["stop", "mig"]));
 }
+
+#[test]
+fn show_last_screen_is_a_setting_for_the_cli_and_the_socket() {
+    use std::io::{BufRead, BufReader, Write};
+    let guard = Guard::new(None);
+    let get = |guard: &Guard| -> Value {
+        let out = must(guard.run(&["config", "--json"]));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert_eq!(get(&guard)["show_last_screen"], true, "on by default");
+    let text = must(guard.run(&["config"]));
+    assert!(String::from_utf8_lossy(&text.stdout).contains("show_last_screen: on"));
+
+    let off = must(guard.run(&["config", "show_last_screen", "off", "--json"]));
+    let body: Value = serde_json::from_slice(&off.stdout).unwrap();
+    assert_eq!(body["show_last_screen"], false, "{body}");
+    assert_eq!(body["enabled"], true, "other keys are kept: {body}");
+    let file = fs::read_to_string(guard.base.join("cfg/bird/config.json")).unwrap();
+    assert!(file.contains("\"show_last_screen\":false"), "{file}");
+    assert!(!guard.run(&["config", "show_last_screen", "maybe"]).status.success());
+    assert!(!guard.run(&["config", "bogus", "on"]).status.success());
+
+    // The JSON API: config.get and config.set.
+    must(guard.run(&["daemon", "start"]));
+    let out = must(guard.run(&["socket-path"]));
+    let socket = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let call = |line: &str| -> Value {
+        let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        stream.write_all(line.as_bytes()).unwrap();
+        stream.write_all(b"\n").unwrap();
+        let mut reply = String::new();
+        BufReader::new(stream).read_line(&mut reply).unwrap();
+        serde_json::from_str(&reply).unwrap()
+    };
+    let got = call(r#"{"id":1,"method":"config.get","params":{}}"#);
+    assert_eq!(got["result"]["show_last_screen"], false, "{got}");
+    let set = call(r#"{"id":2,"method":"config.set","params":{"key":"show_last_screen","value":true}}"#);
+    assert_eq!(set["result"]["show_last_screen"], true, "{set}");
+    assert_eq!(get(&guard)["show_last_screen"], true);
+    let bad = call(r#"{"id":3,"method":"config.set","params":{"key":"enabled","value":false}}"#);
+    assert!(bad.get("error").is_some(), "enabled is not set this way: {bad}");
+    let bad = call(r#"{"id":4,"method":"config.set","params":{"key":"show_last_screen","value":"no"}}"#);
+    assert!(bad.get("error").is_some(), "{bad}");
+    must(guard.run(&["daemon", "stop"]));
+}

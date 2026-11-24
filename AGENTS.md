@@ -131,6 +131,7 @@ bird config sounds on
 bird config notifications on
 bird config sounds off
 bird config notifications off
+bird config show_last_screen off   # previews of exited agents skip the last screen
 ```
 
 Sounds and notifications are off until you turn them on, even after `bird enable`. When a live pane becomes `done` or `blocked`, Bird can play a system sound with `/usr/bin/afplay` (`Glass` for done, `Sosumi` for blocked) and show a notification with `/usr/bin/osascript`. The notification says only the pane name and the state, for example `agent: done`. It never includes prompt text, screen text, or hook payloads. Both run as argv lists, not through a shell, and Bird does not wait for them. `working`, `idle`, and `unknown` never alert.

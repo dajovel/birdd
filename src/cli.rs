@@ -539,6 +539,9 @@ fn cmd_rename(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     Ok(ok(format!("renamed: {old} -> {new}\n{}", format_state_or_bytes(&result))))
 }
 
+const CONFIG_USAGE: &str =
+    "usage: bird config [sounds|notifications|show_last_screen on|off] [--json]";
+
 fn cmd_config(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     match args {
         [] => {}
@@ -546,38 +549,30 @@ fn cmd_config(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
             let on = match *value {
                 "on" | "true" => true,
                 "off" | "false" => false,
-                _ => return Err(usage("usage: bird config [sounds|notifications on|off]")),
+                _ => return Err(usage(CONFIG_USAGE)),
             };
-            let key = match *key {
-                "sounds" => "sounds",
-                "notifications" => "notifications",
-                _ => return Err(usage("usage: bird config [sounds|notifications on|off]")),
-            };
+            if !config::SETTINGS.contains(key) {
+                return Err(usage(CONFIG_USAGE));
+            }
             config::set_flag(key, on)?;
         }
-        _ => return Err(usage("usage: bird config [sounds|notifications on|off]")),
+        _ => return Err(usage(CONFIG_USAGE)),
+    }
+    if json_out {
+        return Ok(ok(config::settings_json().to_string()));
     }
     let alerts = config::alerts();
     let enabled = config::is_enabled();
-    if json_out {
-        return Ok(ok(json!({
-            "enabled": enabled,
-            "sounds": alerts.sounds,
-            "notifications": alerts.notifications,
-            "sound_events": {"done": alerts.sound_done, "blocked": alerts.sound_blocked},
-            "notification_events": {"done": alerts.notify_done, "blocked": alerts.notify_blocked},
-        })
-        .to_string()));
-    }
     let word = |b: bool| if b { "on" } else { "off" };
     Ok(ok(format!(
-        "enabled: {enabled}\nsounds: {}\nnotifications: {}\nsound_events: done={} blocked={}\nnotification_events: done={} blocked={}",
+        "enabled: {enabled}\nsounds: {}\nnotifications: {}\nsound_events: done={} blocked={}\nnotification_events: done={} blocked={}\nshow_last_screen: {}",
         word(alerts.sounds),
         word(alerts.notifications),
         word(alerts.sound_done),
         word(alerts.sound_blocked),
         word(alerts.notify_done),
         word(alerts.notify_blocked),
+        word(config::show_last_screen()),
     )))
 }
 
@@ -1337,6 +1332,7 @@ Bird is off until `bird enable`.
   bird config
   bird config sounds on|off
   bird config notifications on|off
+  bird config show_last_screen on|off
   bird hook <claude|codex>
   bird hooks print|install|uninstall <claude|codex> [--dir PATH]
   bird stop <id|name>                 (alias: exit)
