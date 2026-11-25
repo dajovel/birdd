@@ -504,14 +504,24 @@ fn cmd_wait(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
 /// <text>` sends a note (event `notify`), named after the pane it runs in
 /// unless `--agent` says otherwise.
 fn cmd_notify(args: &[&str], right: &[String], has_dd: bool, json_out: bool) -> Result<Outcome, BirdError> {
-    let notify_usage = "usage: bird notify <text> [--agent NAME] | bird notify test";
+    let notify_usage = "usage: bird notify <text> [--agent NAME] | bird notify on|off|status|test";
+    if !has_dd {
+        match args {
+            ["on"] | ["off"] | ["status"] => return notify_switch(args[0], json_out),
+            _ => {}
+        }
+    }
     if args == ["test"] && !has_dd {
         let runtime_dir = prepared_runtime()?;
         let result = call(&runtime_dir, "notify.test", json!({}), Duration::from_secs(25))?;
         if json_out {
             return Ok(ok(result.to_string()));
         }
-        return Ok(ok(format!("sent: http {}", result["status"])));
+        let mut line = format!("sent: http {}", result["status"]);
+        if result["enabled"] == false {
+            line.push_str("\nnotify is off: events are not sent until bird notify on");
+        }
+        return Ok(ok(line));
     }
     let mut agent = None;
     let mut words: Vec<String> = Vec::new();
@@ -544,6 +554,32 @@ fn cmd_notify(args: &[&str], right: &[String], has_dd: bool, json_out: bool) -> 
         return Ok(ok(result.to_string()));
     }
     Ok(ok("queued".to_string()))
+}
+
+/// `bird notify on|off|status`. The switch lives in the config file; birdd
+/// reads it on every event, so no restart is needed. `on` refuses unless the
+/// url and the secret are usable. Status never shows the url or the secret.
+fn notify_switch(action: &str, json_out: bool) -> Result<Outcome, BirdError> {
+    match action {
+        "on" => {
+            crate::notify::Settings::load()
+                .ready()
+                .map_err(|why| BirdError::new(code::UNAVAILABLE, format!("notify stays off: {why}")))?;
+            config::set_notify_key("enabled", json!(true))?;
+        }
+        "off" => config::set_notify_key("enabled", json!(false))?,
+        _ => {}
+    }
+    let status = crate::notify::Settings::load().status();
+    if json_out {
+        return Ok(ok(status.to_string()));
+    }
+    Ok(ok(format!(
+        "notify: {}\nurl: {}\nsecret: {}",
+        if status["enabled"] == true { "on" } else { "off" },
+        status["url"].as_str().unwrap_or(""),
+        status["secret"].as_str().unwrap_or(""),
+    )))
 }
 
 // Bot commands: one-shot, compact JSON, safe to poll. See AGENTS.md. --------
@@ -1010,7 +1046,7 @@ fn cmd_config(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     let word = |b: bool| if b { "on" } else { "off" };
     let notify = crate::notify::Settings::load().describe();
     Ok(ok(format!(
-        "enabled: {enabled}\nsounds: {}\nnotifications: {}\nsound_events: done={} blocked={}\nnotification_events: done={} blocked={}\nshow_last_screen: {}\nnotify.url: {}\nnotify.secret_file: {} ({})\nnotify.events: {}",
+        "enabled: {enabled}\nsounds: {}\nnotifications: {}\nsound_events: done={} blocked={}\nnotification_events: done={} blocked={}\nshow_last_screen: {}\nnotify: {}\nnotify.url: {}\nnotify.secret_file: {} ({})\nnotify.events: {}",
         word(alerts.sounds),
         word(alerts.notifications),
         word(alerts.sound_done),
@@ -1018,6 +1054,7 @@ fn cmd_config(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
         word(alerts.notify_done),
         word(alerts.notify_blocked),
         word(config::show_last_screen()),
+        word(notify["enabled"] == true),
         notify["url"].as_str().unwrap_or("off"),
         notify["secret_file"].as_str().unwrap_or(""),
         notify["secret"].as_str().unwrap_or(""),
@@ -1554,9 +1591,11 @@ fn cmd_feature_status(args: &[&str], json_out: bool) -> Result<Outcome, BirdErro
         }
         Err(_) => false,
     };
+    let notify_on = crate::notify::Settings::load().enabled;
     if json_out {
         let mut body = json!({
             "enabled": enabled,
+            "notify": notify_on,
             "daemon": if running { "running" } else { "stopped" },
             "socket": socket,
         });
@@ -1576,6 +1615,7 @@ fn cmd_feature_status(args: &[&str], json_out: bool) -> Result<Outcome, BirdErro
     }
     let mut lines = vec![
         format!("enabled: {}", if enabled { "true" } else { "false" }),
+        format!("notify: {}", if notify_on { "on" } else { "off" }),
         format!(
             "daemon: {}",
             if running { "running" } else { "stopped" }
@@ -1835,6 +1875,7 @@ Bird is off until `bird enable`.
   bird config notify.url URL|off
   bird config notify.secret_file PATH
   bird config notify.events waiting,done,exited,notify
+  bird notify on|off|status [--json]
   bird notify <text> [--agent NAME]
   bird notify test
   bird hook <claude|codex>
@@ -1871,6 +1912,8 @@ install and uninstall require --dir.
 Sounds and notifications are off until `bird config sounds on` or
 `bird config notifications on`, even after `bird enable`. They fire when a
 live pane becomes done or blocked, and show only the pane name and state.
+Webhook notify is off until `bird notify on`, which needs notify.url and a
+0600 secret file. `bird notify off` keeps both. `notify test` works while off.
 attach streams the pane's live screen, with color, on this terminal and
 forwards your keys to it. One writable attach per pane; --observe watches
 without writing. Closing attach detaches; the pane keeps running.

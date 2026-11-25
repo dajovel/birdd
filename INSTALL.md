@@ -217,7 +217,8 @@ plist.
 ## 8b. Optional: webhook notifications
 
 birdd can POST to a webhook when an agent waits for an answer, finishes, or
-exits (see "Notifications" in AGENTS.md). It needs a URL and a secret. The
+exits (see "Notifications" in AGENTS.md). It is off by default and stays off
+until the last step, `bird notify on`. It needs a URL and a secret. The
 secret is the user's: **ask the user to run the next block themselves** (it
 prompts for the secret without echoing it and keeps it out of shell history).
 Never ask for the secret in chat and never print it.
@@ -238,17 +239,27 @@ bird config notify.url 'https://<the webhook URL>'
 
 ```sh
 stat -f '%Lp' "$HOME/.config/birdd/webhook-secret"
-bird config --json | grep -o '"secret":"[a-z_]*"'
+bird notify status
 bird notify test --json
 ```
 
-Prints `600`, `"secret":"ok"`, and `{"sent":true,"status":200}` (any 2xx).
+Prints `600`, then `url: set` and `secret: ok` (with `notify: off`), then
+`{"sent":true,"status":200,"enabled":false}` (any 2xx). The test is sent even
+while notify is off.
 `secret` other than `ok` (`missing`, `too_open`, `not_owned`, `empty`) means
 nothing will be sent: fix the file (`chmod 600`). birdd reads the settings at
 send time, but a running birdd from before this version must be restarted
 (`bird daemon restart`, ask first) to send at all.
 
-To turn it off: `bird config notify.url off`.
+**Turn it on** (the last step):
+
+```sh
+bird notify on
+```
+
+Prints `notify: on`. It refuses, and stays off, if the URL is not set or the
+secret is not `ok`. `bird status` now shows `notify: on`. To turn it off
+again, keeping the URL and the secret file: `bird notify off`.
 
 ## 9. Neovim integration (optional)
 
@@ -310,7 +321,7 @@ rm -f "$HOME/.local/bin/bird" "$HOME/.local/bin/birdd"
 | `bird status` says `enabled: false` | Bird is off by default. Run `bird enable` (with the user's OK). |
 | `bird status` says `daemon: stopped` | Run `bird daemon start`, then `bird status` again. |
 | `bird status` shows an `update:` line | The running birdd is older than the one on disk. `bird daemon restart` (ask first: agents restart). |
-| `bird notify test` fails: secret file | `bird config --json` shows `notify.secret`. Create it (step 8b) or `chmod 600` it. |
+| `bird notify on` refused, or `bird notify test` fails: secret file | `bird notify status` shows `secret`. Create it (step 8b) or `chmod 600` it. |
 | `bird notify test` fails: http 4xx | The URL or the secret is wrong; the webhook refused it. |
 | `bird status` shows a `legacy:` line | A daemon from before the rename (herdd) is still running. `bird daemon restart` moves its agents to birdd. |
 | `command not found: bird` | `$HOME/.local/bin` is not on PATH (step 6). |

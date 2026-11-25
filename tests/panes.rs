@@ -1039,7 +1039,63 @@ fn webhook_setup(guard: &Guard, mock: &Mock) -> PathBuf {
     let url = format!("http://127.0.0.1:{}/hook", mock.port);
     must(guard.run(&["config", "notify.url", &url]));
     must(guard.run(&["config", "notify.secret_file", secret.to_str().unwrap()]));
+    must(guard.run(&["notify", "on"]));
     secret
+}
+
+#[test]
+fn webhook_notify_is_a_switch_that_starts_off() {
+    use std::os::unix::fs::PermissionsExt;
+    let guard = Guard::new(None);
+    let mock = Mock::start();
+    let secret = guard.base.join("webhook-secret");
+    must(guard.run(&["config", "notify.secret_file", secret.to_str().unwrap()]));
+    let off = guard.zsh_json("notify status --json");
+    assert_eq!(off, serde_json::json!({"enabled": false, "url": "unset", "secret": "missing"}));
+
+    // Refused without a url, then without a usable secret; it stays off.
+    let refused = guard.zsh("notify on");
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("notify.url"), "{refused:?}");
+    let url = format!("http://127.0.0.1:{}/hook", mock.port);
+    must(guard.run(&["config", "notify.url", &url]));
+    let refused = guard.zsh("notify on");
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("missing"), "{refused:?}");
+    fs::write(&secret, format!("{SECRET}\n")).unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!guard.zsh("notify on").status.success());
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Off, with everything ready: status never shows the url or the secret,
+    // a test is still sent (and says notify is off), a note is refused.
+    let shown = guard.zsh("notify status");
+    let text = String::from_utf8_lossy(&shown.stdout).to_string();
+    assert!(text.contains("notify: off") && text.contains("url: set") && text.contains("secret: ok"), "{text}");
+    assert!(!text.contains("127.0.0.1") && !text.contains(SECRET), "{text}");
+    let status = String::from_utf8_lossy(&guard.zsh("status").stdout).to_string();
+    assert!(status.contains("notify: off"), "{status}");
+    let test = guard.zsh_json("notify test --json");
+    assert_eq!((test["sent"].clone(), test["enabled"].clone()), (Value::Bool(true), Value::Bool(false)), "{test}");
+    let human = String::from_utf8_lossy(&guard.zsh("notify test").stdout).to_string();
+    assert!(human.contains("notify is off"), "{human}");
+    assert_eq!(mock.events("test").len(), 2);
+    let note = guard.zsh("notify 'not while off' --agent a --json");
+    assert!(!note.status.success());
+    assert!(String::from_utf8_lossy(&[note.stdout.clone(), note.stderr.clone()].concat()).contains("notify is off"), "{note:?}");
+
+    // On, then a note goes out; off again keeps the url and the secret file.
+    let on = guard.zsh_json("notify on --json");
+    assert_eq!(on["enabled"], true, "{on}");
+    assert!(String::from_utf8_lossy(&guard.zsh("status").stdout).contains("notify: on"));
+    guard.zsh_json("notify 'now on' --agent a --json");
+    mock.wait_event("notify", 1, Duration::from_secs(5));
+    let off = guard.zsh_json("notify off --json");
+    assert_eq!(off, serde_json::json!({"enabled": false, "url": "set", "secret": "ok"}));
+    assert!(secret.exists());
+    let cfg: Value = serde_json::from_slice(&guard.zsh("config --json").stdout).unwrap();
+    assert_eq!(cfg["notify"]["url"], url.as_str(), "{cfg}");
+    assert_eq!(cfg["notify"]["enabled"], false, "{cfg}");
 }
 
 #[test]

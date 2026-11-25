@@ -75,16 +75,27 @@ Errors are `{"error":{"code","message"}}` with exit status 1. Codes: `busy`,
 So a remote assistant is woken without polling, birdd can POST to a webhook
 when an agent starts waiting for an answer (`waiting`), finishes a turn
 (`done`: working to idle), or exits (`exited`), and when anyone runs
-`bird notify` (`notify`). It is off until `notify.url` is set.
+`bird notify` (`notify`). It is an on/off switch and is **off by default**:
+a config with no `notify.enabled` field is off. While off birdd sends
+nothing, neither events nor `bird notify` notes, and keeps `notify.url` and
+the secret file as they are. `bird notify on` refuses, and says why, unless
+the URL is set and the secret file is `ok`. birdd reads the switch at send
+time; no restart is needed.
 
 ```
+bird notify status [--json]       # notify: on|off, url: set|unset|invalid, secret: ok|missing|too_open|...
+bird notify on [--json]           # needs a valid url and secret; otherwise refused, stays off
+bird notify off [--json]          # url and secret file are kept
 bird config notify.url https://example.invalid/webhook/ID    # or: off
 bird config notify.secret_file '$HOME/.config/birdd/webhook-secret'   # the default
 bird config notify.events waiting,done,exited,notify          # the default
 bird config --json                                            # "notify": {..., "secret": "ok"}
-bird notify test --json                                       # one test POST now: {"sent":true,"status":200}
-bird notify "build is green" [--agent NAME] --json            # a note; inside a pane it is named after that pane
+bird notify test --json                                       # one test POST now, even while off: {"sent":true,"status":200,"enabled":false}
+bird notify "build is green" [--agent NAME] --json            # a note; inside a pane it is named after that pane (refused while off)
 ```
+
+`bird notify status` never prints the URL or the secret. `bird status`
+shows `notify: on|off` (`"notify": true|false` with `--json`).
 
 Each POST is `Content-Type: application/json` with
 `Authorization: Bearer <secret>` and one compact object:

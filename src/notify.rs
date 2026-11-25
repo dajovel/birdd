@@ -4,6 +4,9 @@
 //!
 //! Settings live in the config file under `notify`:
 //!
+//! - `enabled` (false): the on/off switch (`bird notify on|off`). Missing
+//!   means off. While off nothing is sent, except `bird notify test`; the
+//!   url and the secret file are kept as they are.
 //! - `url`: https (or http to 127.0.0.1 / localhost, for tests). Unset means off.
 //! - `secret_file`: default `$HOME/.config/birdd/webhook-secret`. It must be a
 //!   regular file owned by this user with mode 0600 (no group or other bits);
@@ -31,6 +34,7 @@ const CURL: &str = "/usr/bin/curl";
 
 #[derive(Clone, Debug)]
 pub struct Settings {
+    pub enabled: bool,
     pub url: Option<String>,
     pub secret_file: PathBuf,
     pub events: Vec<String>,
@@ -83,6 +87,7 @@ impl Settings {
             .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
             .unwrap_or_else(|| DEFAULT_EVENTS.iter().map(|e| e.to_string()).collect());
         Self {
+            enabled: v.get("enabled").and_then(Value::as_bool) == Some(true),
             url,
             secret_file,
             events,
@@ -96,15 +101,36 @@ impl Settings {
         event == "test" || self.events.iter().any(|e| e == event)
     }
 
+    /// Whether the url and the secret are usable: `Err` says what is not.
+    pub fn ready(&self) -> Result<(String, String), String> {
+        let url = self.url.clone().ok_or("notify.url is not set: bird config notify.url URL")?;
+        if !url_ok(&url) {
+            return Err("notify.url must be https (or http to 127.0.0.1)".into());
+        }
+        let secret = read_secret(&self.secret_file).map_err(|p| p.message().to_string())?;
+        Ok((url, secret))
+    }
+
+    /// For `bird notify status`: never the url or the secret themselves.
+    pub fn status(&self) -> Value {
+        json!({
+            "enabled": self.enabled,
+            "url": match &self.url {
+                None => "unset",
+                Some(url) if url_ok(url) => "set",
+                Some(_) => "invalid",
+            },
+            "secret": secret_state(&self.secret_file),
+        })
+    }
+
     /// For `bird config`: everything but the secret itself.
     pub fn describe(&self) -> Value {
         json!({
+            "enabled": self.enabled,
             "url": self.url,
             "secret_file": self.secret_file.display().to_string(),
-            "secret": match read_secret(&self.secret_file) {
-                Ok(_) => "ok",
-                Err(problem) => problem.code(),
-            },
+            "secret": secret_state(&self.secret_file),
             "events": self.events,
             "hold_s": self.hold.as_secs_f64(),
             "agent_gap_s": self.agent_gap.as_secs_f64(),
@@ -141,6 +167,14 @@ impl SecretProblem {
             Self::TooOpen => "the webhook secret file must be mode 0600 (chmod 600 it); nothing is sent",
             Self::Empty => "the webhook secret file is empty; nothing is sent",
         }
+    }
+}
+
+/// `ok`, or the problem's code (`missing`, `too_open`, ...).
+pub fn secret_state(path: &std::path::Path) -> &'static str {
+    match read_secret(path) {
+        Ok(_) => "ok",
+        Err(problem) => problem.code(),
     }
 }
 
@@ -272,6 +306,7 @@ mod tests {
     #[test]
     fn settings_default_and_parse() {
         let s = Settings::from_value(&Value::Null);
+        assert!(!s.enabled, "no enabled field means off");
         assert_eq!(s.url, None);
         assert!(s.secret_file.ends_with(".config/birdd/webhook-secret"));
         assert!(s.wants("waiting") && s.wants("done") && s.wants("exited") && s.wants("notify"));
@@ -281,6 +316,20 @@ mod tests {
         assert_eq!(s.url.as_deref(), Some("https://x/y"));
         assert!(s.wants("waiting") && !s.wants("done") && s.wants("test"));
         assert_eq!(s.hold, Duration::from_millis(500));
+        assert!(!s.enabled, "a url alone does not turn notify on");
+        assert!(Settings::from_value(&json!({"enabled": true})).enabled);
+        assert!(!Settings::from_value(&json!({"enabled": "yes"})).enabled);
+    }
+
+    #[test]
+    fn status_never_shows_the_url_or_the_secret() {
+        let s = Settings::from_value(&json!({"url": "https://h/secret-path", "secret_file": "/nonexistent/x"}));
+        let st = s.status();
+        assert_eq!(st, json!({"enabled": false, "url": "set", "secret": "missing"}));
+        assert!(s.ready().unwrap_err().contains("missing"));
+        let s = Settings::from_value(&json!({"secret_file": "/nonexistent/x"}));
+        assert_eq!(s.status()["url"], "unset");
+        assert!(s.ready().unwrap_err().contains("notify.url"));
     }
 
     #[test]
