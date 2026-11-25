@@ -2523,7 +2523,7 @@ fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
         }
         let settings = crate::notify::Settings::load();
         let now = Instant::now();
-        if settings.url.is_none() {
+        if !settings.enabled || settings.url.is_none() {
             held.clear();
             notes.clear();
             outbox.clear();
@@ -2676,14 +2676,7 @@ fn notify_body(
 
 fn notify_ready() -> Result<(crate::notify::Settings, String, String), BirdError> {
     let settings = crate::notify::Settings::load();
-    let url = settings.url.clone().ok_or_else(|| {
-        BirdError::new(code::UNAVAILABLE, "notifications are off: bird config notify.url URL")
-    })?;
-    if !crate::notify::url_ok(&url) {
-        return Err(BirdError::new(code::INVALID_REQUEST, "notify.url must be https (or http to 127.0.0.1)"));
-    }
-    let secret = crate::notify::read_secret(&settings.secret_file)
-        .map_err(|problem| BirdError::new(code::UNAVAILABLE, problem.message()))?;
+    let (url, secret) = settings.ready().map_err(|why| BirdError::new(code::UNAVAILABLE, why))?;
     Ok((settings, url, secret))
 }
 
@@ -2695,6 +2688,9 @@ fn notify_send(server: &Arc<Server>, params: &Value, peer: Option<i32>) -> Resul
         return Err(BirdError::new(code::INVALID_REQUEST, "text must be 1 to 2000 characters"));
     }
     let (settings, _, _) = notify_ready()?;
+    if !settings.enabled {
+        return Err(BirdError::new(code::UNAVAILABLE, "notify is off; nothing is sent: bird notify on"));
+    }
     if !settings.wants("notify") {
         return Err(BirdError::new(code::UNAVAILABLE, "the notify event is filtered out (notify.events)"));
     }
@@ -2717,9 +2713,10 @@ fn notify_send(server: &Arc<Server>, params: &Value, peer: Option<i32>) -> Resul
     Ok(json!({"queued": true, "name": name}))
 }
 
-/// `notify.test`: one POST now (event `test`), and its HTTP status.
+/// `notify.test`: one POST now (event `test`), and its HTTP status. It
+/// works while notify is off, and says so in `enabled`.
 fn notify_test() -> Result<Value, BirdError> {
-    let (_, url, secret) = notify_ready()?;
+    let (settings, url, secret) = notify_ready()?;
     let body = json!({
         "event": "test",
         "name": Value::Null,
@@ -2733,7 +2730,7 @@ fn notify_test() -> Result<Value, BirdError> {
         "text": "birdd test notification",
     });
     match crate::notify::post(&url, &secret, &body.to_string()) {
-        crate::notify::Outcome::Sent(code) => Ok(json!({"sent": true, "status": code})),
+        crate::notify::Outcome::Sent(code) => Ok(json!({"sent": true, "status": code, "enabled": settings.enabled})),
         crate::notify::Outcome::Retry(why) | crate::notify::Outcome::Fail(why) => Err(BirdError::new(
             code::UNAVAILABLE,
             format!("the webhook did not take the test: {why}"),
