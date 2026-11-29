@@ -284,7 +284,8 @@ ls -ld "${XDG_DATA_HOME:-$HOME/.local/share}/bird/inbox" 2>/dev/null
 Prints `inbox: on`, then `{"enabled":true,...}`. The directory appears with
 the first entry, mode `drwx------`. A running birdd from before this version
 records nothing until it is restarted (`bird daemon restart`, ask first).
-To stop recording, keeping what is there: `bird inbox off`.
+To stop recording, keeping what is there: `bird inbox off`. `bird remove NAME` deletes that
+agent's entries; `bird inbox clear` deletes them all (ask first).
 
 ## 9. Neovim integration (optional)
 

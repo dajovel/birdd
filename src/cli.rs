@@ -558,7 +558,7 @@ fn notify_switch(action: &str, json_out: bool) -> Result<Outcome, BirdError> {
 
 // Inbox: what birdd recorded, read from its files. See inbox.rs. ------------
 
-const INBOX_USAGE: &str = "usage: bird inbox [--since N | --unread] [--limit N] | bird inbox ack N | bird inbox on|off|status";
+const INBOX_USAGE: &str = "usage: bird inbox [--since N | --unread] [--limit N] | bird inbox ack N | bird inbox clear [<agent>] | bird inbox on|off|status";
 
 /// `bird inbox on|off|status`, `bird inbox ack N`, and the read: entries
 /// after `--since N` (or after the acknowledged number with `--unread`; the
@@ -596,6 +596,15 @@ fn cmd_inbox(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
             return Ok(ok(format!("acked: {acked}")));
         }
         ["ack", ..] => return Err(usage(INBOX_USAGE)),
+        ["clear"] | ["clear", _] => {
+            let agents = args.get(1).map(|agent| inbox_agent_keys(agent));
+            let (cleared, latest) = crate::inbox::clear(&dir, agents.as_deref())?;
+            if json_out {
+                return Ok(ok(json!({"cleared": cleared, "latest": latest}).to_string()));
+            }
+            return Ok(ok(format!("cleared: {cleared}")));
+        }
+        ["clear", ..] => return Err(usage(INBOX_USAGE)),
         _ => {}
     }
     let mut since = None;
@@ -642,6 +651,25 @@ fn cmd_inbox(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
         return Ok(ok(result.to_string()));
     }
     Ok(ok(format_inbox(&result)))
+}
+
+/// What `bird inbox clear <agent>` matches: the word itself (a pane name
+/// or id), plus the pane's id and current name when a running birdd knows
+/// it, so entries recorded before a rename go too. Never starts birdd.
+fn inbox_agent_keys(agent: &str) -> Vec<String> {
+    let mut keys = vec![agent.to_string()];
+    if let Ok(runtime_dir) = runtime::runtime_dir() {
+        if client::try_hello(&runtime_dir).is_ok() {
+            if let Ok(pane) = call(&runtime_dir, "pane.get", json!({"name": agent}), Duration::from_secs(5)) {
+                for key in ["id", "name"] {
+                    if let Some(v) = pane[key].as_str().filter(|v| !v.is_empty()) {
+                        keys.push(v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    keys
 }
 
 fn format_inbox(result: &Value) -> String {
@@ -2038,6 +2066,7 @@ Bird is off until `bird enable`.
   bird inbox on|off|status [--json]
   bird inbox [--since N | --unread] [--limit N] [--json]
   bird inbox ack N
+  bird inbox clear [<agent>]
   bird hook <claude|codex>
   bird hooks print|install|uninstall <claude|codex> [--dir PATH]
   bird stop <id|name>                 (alias: exit)
@@ -2080,6 +2109,8 @@ Webhook notify is off until `bird notify on`, which needs notify.url and a
 The inbox is off until `bird inbox on`. While on, birdd records each waiting,
 done, exited, and notify event on disk, numbered; `bird inbox --since N`
 reads them and `bird inbox ack N` marks them read. Off keeps the entries.
+remove deletes that agent's entries; exit, stop, and daemon restart keep
+them. `bird inbox clear [<agent>]` deletes by hand.
 attach streams the pane's live screen, with color, on this terminal and
 forwards your keys to it. One writable attach per pane; --observe watches
 without writing. Closing attach detaches; the pane keeps running.

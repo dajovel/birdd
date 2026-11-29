@@ -266,6 +266,7 @@ pub fn run() -> Result<(), BirdError> {
         .as_ref()
         .map(|dir| persist::load(dir))
         .unwrap_or_default();
+    prune_inbox(&log, data_dir.as_deref(), &memory);
     let server = Arc::new(Server {
         pid: std::process::id(),
         instance: random_hex(16),
@@ -1877,18 +1878,24 @@ fn remove_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError>
         let mut memory = lock_memory(&server.memory);
         // The same pane only: a new pane may have taken the name meanwhile.
         let mut found = false;
+        let mut id = None;
         if let Some(pane) = &live {
             if map.get(name).is_some_and(|p| Arc::ptr_eq(p, pane)) {
                 map.remove(name);
                 lock_attach(&pane.attach).list.clear();
                 found = true;
+                id = Some(pane.id.clone());
             }
         }
-        if !map.contains_key(name) && memory.remove(name).is_some() {
-            found = true;
+        if !map.contains_key(name) {
+            if let Some(rec) = memory.remove(name) {
+                found = true;
+                id = id.or(Some(rec.id));
+            }
         }
-        (found, memory.clone())
+        (found, (memory.clone(), id))
     };
+    let (snapshot, removed_id) = snapshot;
     if !found {
         return Err(BirdError::new(code::NOT_FOUND, "no such pane"));
     }
@@ -1896,7 +1903,18 @@ fn remove_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError>
         let _ = persist::store(dir, &snapshot);
     }
     server.log.event("pane_remove", &[("name", name)]);
-    Ok(json!({"name": name, "removed": true, "stopped": stopped}))
+    // Removed for good: its inbox entries go too (a stop or exit keeps them).
+    let mut forgotten = 0;
+    if let Ok(dir) = crate::inbox::dir() {
+        match crate::inbox::forget_pane(&dir, removed_id.as_deref().unwrap_or(""), name) {
+            Ok(n) => forgotten = n,
+            Err(_) => server.log.event("inbox_forget_failed", &[("name", name)]),
+        }
+    }
+    if forgotten > 0 {
+        server.log.event("inbox_forget", &[("name", name), ("entries", &forgotten.to_string())]);
+    }
+    Ok(json!({"name": name, "removed": true, "stopped": stopped, "inbox_deleted": forgotten}))
 }
 
 /// `pane.restart` (`resume` false) and `pane.resume` (`resume` true): start
@@ -2691,6 +2709,24 @@ fn notify_body(
     body
 }
 
+/// On start: drop inbox entries of panes this daemon no longer remembers
+/// (removed while no daemon ran, or with an older one). Skipped when the
+/// state file exists but held no panes, so an unreadable state file never
+/// empties the inbox.
+fn prune_inbox(log: &Logger, data_dir: Option<&Path>, memory: &BTreeMap<String, persist::Record>) {
+    let Some(data_dir) = data_dir else { return };
+    if memory.is_empty() && persist::state_file_exists(data_dir) {
+        return;
+    }
+    let Ok(dir) = crate::inbox::dir() else { return };
+    let known: std::collections::HashSet<String> = memory.values().map(|rec| rec.id.clone()).collect();
+    match crate::inbox::prune(&dir, &known) {
+        Ok(0) => {}
+        Ok(n) => log.event("inbox_prune", &[("entries", &n.to_string())]),
+        Err(_) => log.event("inbox_prune_failed", &[]),
+    }
+}
+
 /// Append the inbox entry for one due event: `{seq, ts, name, agent, kind,
 /// from, to, text, question, cursor}`. `text` is the note, the question, or
 /// the end of the reply. Failures are logged, never fatal.
@@ -2711,7 +2747,14 @@ fn inbox_record(
             None => body["reply_tail"].as_str().unwrap_or("").to_string(),
         },
     };
+    // The pane id ties the entry to the pane through renames, so removing
+    // the pane (and pruning on start) finds it.
+    let live_id = lock_map(&server.panes).get(&p.name).map(|pane| pane.id.clone());
+    let id = live_id.or_else(|| {
+        lock_memory(&server.memory).get(&p.name).map(|rec| rec.id.clone()).filter(|id| !id.is_empty())
+    });
     let fields = json!({
+        "id": id,
         "name": body["name"],
         "agent": body["agent"],
         "kind": p.event,

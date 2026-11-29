@@ -51,6 +51,7 @@ bird events [--since CURSOR] [--wait 25s] --json
 bird inbox on|off|status [--json]
 bird inbox [--since N | --unread] [--limit N] --json
 bird inbox ack N
+bird inbox clear [<agent>]
 bird help [<command>] --json
 ```
 
