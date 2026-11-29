@@ -165,18 +165,39 @@ bird inbox --since N [--limit 100] --json    # entries numbered above N, oldest 
 bird inbox --unread --json        # entries above the acknowledged number
 bird inbox [--limit 20]           # the newest entries, for a person
 bird inbox ack N [--json]         # read up to N: {"acked"}
+bird inbox clear [<agent>] [--json]          # delete all, or one agent's: {"cleared","latest"}
 bird config inbox.max_entries 1000           # keep the newest N (10 to 100000)
 ```
 
 The read returns `{"latest","acked","enabled","gap","more","entries":[...]}`.
 Each entry is
-`{"seq","ts","name","agent","kind","from","to","text","question","cursor"}`:
-`seq` rises by one per entry and keeps rising across daemon restarts, `ts` is
+`{"seq","ts","id","name","agent","kind","from","to","text","question","cursor"}`
+(`id` is the pane id, null for a note to a name that is no pane):
+`seq` rises by one per entry and keeps rising across daemon restarts and
+clears, `latest` is the highest number given so far (kept or not), `ts` is
 Unix milliseconds, and `text` is the note, the question, or the end of the
-reply (at most 500 characters). `gap: true` means entries after `N` were
-already trimmed; `more: true` means `--limit` cut the list (page with
+reply (at most 500 characters). `gap: true` means entries after `N` are
+gone (trimmed or cleared); `more: true` means `--limit` cut the list (page with
 `--since` the last `seq`). `ack` never moves backwards and never past
 `latest`.
+
+Cleanup:
+
+- `bird remove NAME` removes an agent for good, and deletes its entries
+  (matched by pane id, so entries from before a rename go too). The reply
+  says how many: `"inbox_deleted": N`. Only run it when the user asked.
+- A plain exit, `bird stop`, `resume`, `restart`, and a daemon restart keep
+  the entries.
+- When birdd starts it deletes entries whose pane id it no longer remembers
+  (a pane removed while another birdd ran, for example). Entries without a
+  pane id stay.
+- `bird inbox clear` deletes every entry; `bird inbox clear NAME` deletes
+  one agent's (pane name or id; with birdd running, also the pane's
+  entries under an earlier name). Numbers keep rising afterwards, and the
+  acknowledged number stays.
+- birdd sees a pane being removed, not an agent's own conversation files:
+  deleting a conversation outside Bird does not touch the inbox until the
+  pane is removed (or `bird inbox clear NAME`).
 
 An event is recorded once its state has lasted `notify.hold_s` (2 s), like
 the webhook, but the webhook's event filter and rate limits do not apply to
@@ -184,7 +205,8 @@ the inbox. With the inbox on, `bird notify TEXT` is accepted even while
 notify is off (it goes to the inbox only; the reply says `"notify": false`).
 
 The files are in `${XDG_DATA_HOME:-$HOME/.local/share}/bird/inbox/` (mode
-0700): `entries.jsonl` and `ack`, mode 0600. `bird inbox` reads them
+0700): `entries.jsonl`, `ack`, `seq` (the highest number given), and
+`.lock` (writers take it), all mode 0600. `bird inbox` reads them
 directly, so it works while birdd is stopped and while the inbox is off.
 `bird status` shows `inbox: on|off` (`"inbox": true|false` with `--json`).
 
@@ -256,7 +278,7 @@ bird remove NAME
 
 `bird seen NAME --id N` acknowledges completion `N`, the `completion_id` you read from `list`, `get`, `wait`, or `prompt --wait`. Prefer it: a newer completion that arrived after you looked stays `done`. `bird seen NAME` without `--id` acknowledges whatever completion is current. `bird seen --all` acknowledges each current completion. A new user prompt clears `done`. A late seen of an older completion does not clear a newer one.
 
-`bird remove` drops an exited pane from `bird list`; it refuses a live pane unless `--stop` is given. Exited panes stay listed, with their last screen, until removed. Run `bird stop` only when the user asked you to stop that pane. Stopping a pane that already exited sends no signal. Leave panes you were not asked to stop, including someone else's pane.
+`bird remove` drops an exited pane from `bird list` for good, with its inbox entries; it refuses a live pane unless `--stop` is given. Exited panes stay listed, with their last screen, until removed. Run `bird stop` only when the user asked you to stop that pane. Stopping a pane that already exited sends no signal. Leave panes you were not asked to stop, including someone else's pane.
 
 ## Hooks
 

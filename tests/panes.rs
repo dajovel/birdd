@@ -1187,6 +1187,12 @@ fn webhooks_wake_a_bot_on_waiting_done_and_notes() {
     let notes = mock.wait_event("notify", 2, Duration::from_secs(8));
     assert_eq!(notes[1].body["text"], "hello from inside", "{}", screen_text(&guard, "inner"));
     assert_eq!(notes[1].body["name"], "inner", "{}", notes[1].body);
+    // birdd samples states every 500 ms: let it see the pane alive first,
+    // or its exit is its first state and there is no transition to send.
+    wait_for("birdd to see inner", Duration::from_secs(5), || {
+        let ev = guard.zsh_json("events --since 0 --json");
+        (!ev["events"].as_array().unwrap().iter().any(|e| e["name"] == "inner")).then(|| ev.to_string())
+    });
     must(guard.run(&["stop", "inner"]));
 
     // Exited.
@@ -1320,4 +1326,72 @@ fn help_json_describes_every_command() {
     let human = String::from_utf8_lossy(&guard.zsh("help").stdout).to_string();
     assert!(human.starts_with("bird — headless agent panes"), "{human}");
     assert!(!guard.zsh("help nosuch").status.success());
+}
+
+#[test]
+fn inbox_entries_go_with_a_removed_agent_and_stay_through_exit_and_restart() {
+    let guard = Guard::new(None);
+    let entries = || guard.zsh_json("inbox --since 0 --limit 1000 --json")["entries"].as_array().unwrap().clone();
+    let of = |name: &str| entries().into_iter().filter(|e| e["name"] == name).count();
+    let wait_count = |name: &str, n: usize| {
+        wait_for(&format!("{n} entries for {name}"), Duration::from_secs(8), || {
+            let got = of(name);
+            (got != n).then(|| format!("{got}: {:?}", entries()))
+        })
+    };
+    must(guard.run(&["inbox", "on"]));
+    for name in ["keep", "gone"] {
+        must(guard.run(&["run", name, "--", "/bin/sh", "-c", "exec sleep 60"]));
+    }
+    guard.zsh_json("notify 'for keep' --agent keep --json");
+    guard.zsh_json("notify 'for gone' --agent gone --json");
+    guard.zsh_json("notify 'no pane' --agent free --json");
+    wait_count("keep", 1);
+    wait_count("gone", 1);
+    wait_count("free", 1);
+    let id = guard.pane("keep")["id"].as_str().unwrap().to_string();
+    assert!(entries().iter().any(|e| e["name"] == "keep" && e["id"] == id.as_str()), "{:?}", entries());
+    assert!(entries().iter().any(|e| e["name"] == "free" && e["id"].is_null()), "{:?}", entries());
+
+    // A plain stop (exit) keeps the entries.
+    must(guard.run(&["stop", "keep"]));
+    must(guard.run(&["stop", "gone"]));
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!((of("keep"), of("gone")), (1, 1));
+
+    // Remove is for good: that agent's entries are deleted, nobody else's.
+    let removed = guard.zsh_json("remove gone --json");
+    assert_eq!(removed["inbox_deleted"], 1, "{removed}");
+    assert_eq!((of("gone"), of("keep"), of("free")), (0, 1, 1));
+
+    // A daemon restart keeps them; entries of a pane it no longer
+    // remembers are pruned on start, entries without a pane id stay.
+    let latest = guard.zsh_json("inbox status --json")["latest"].as_u64().unwrap();
+    must(guard.run(&["daemon", "stop"]));
+    let file = guard.base.join("data/bird/inbox/entries.jsonl");
+    let mut text = fs::read_to_string(&file).unwrap();
+    text.push_str(&format!("{{\"seq\":{},\"ts\":1,\"id\":\"no-such-pane\",\"name\":\"ghost\",\"kind\":\"done\"}}\n", latest + 1));
+    fs::write(&file, text).unwrap();
+    assert_eq!(of("ghost"), 1);
+    must(guard.run(&["daemon", "start"]));
+    wait_count("ghost", 0);
+    assert_eq!((of("keep"), of("free")), (1, 1));
+    let log = fs::read_to_string(guard.base.join("rt/birdd.log")).unwrap_or_default();
+    assert!(log.contains("inbox_prune") && log.contains("inbox_forget"), "{log}");
+
+    // Clear by hand: by the pane's new name after a rename (its id
+    // matches), then everything. Numbers keep rising.
+    must(guard.run(&["rename", "keep", "kept"]));
+    let cleared = guard.zsh_json("inbox clear kept --json");
+    assert_eq!(cleared["cleared"], 1, "{cleared}");
+    assert_eq!((of("keep"), of("free")), (0, 1));
+    let cleared = guard.zsh_json("inbox clear --json");
+    assert_eq!(cleared["cleared"], 1, "{cleared}");
+    assert_eq!(cleared["latest"], latest + 1, "latest never goes back: {cleared}");
+    assert!(entries().is_empty());
+    guard.zsh_json("notify after --agent free --json");
+    wait_count("free", 1);
+    assert_eq!(entries()[0]["seq"], latest + 2, "{:?}", entries());
+    let text = String::from_utf8_lossy(&guard.zsh("inbox clear free").stdout).to_string();
+    assert_eq!(text.trim(), "cleared: 1");
 }

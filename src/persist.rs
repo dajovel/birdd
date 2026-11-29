@@ -163,6 +163,11 @@ pub fn load(dir: &Path) -> BTreeMap<String, Record> {
     out
 }
 
+/// Whether the state file is there (it may still fail to parse).
+pub fn state_file_exists(dir: &Path) -> bool {
+    fs::symlink_metadata(dir.join(FILE_NAME)).is_ok()
+}
+
 pub fn store(dir: &Path, records: &BTreeMap<String, Record>) -> Result<(), BirdError> {
     ensure_data_dir(dir)?;
     let dest = dir.join(FILE_NAME);
