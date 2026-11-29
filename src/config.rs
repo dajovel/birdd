@@ -257,7 +257,24 @@ fn write_key(dir: &Path, key: &str, value: Value) -> Result<(), BirdError> {
 }
 
 fn write_body(dir: &Path, body: &[u8]) -> Result<(), BirdError> {
-    let dest = dir.join(FILE_NAME);
+    write_named(dir, FILE_NAME, body)
+}
+
+/// Bird's config directory: `$XDG_CONFIG_HOME/bird`, else `~/.config/bird`.
+pub fn dir() -> Result<PathBuf, BirdError> {
+    config_dir()
+}
+
+/// Atomically write `file` in the config directory (mode 0700) as an
+/// owner-only (0600) regular file. Used for files next to `config.json`.
+pub fn write_private_file(file: &str, body: &[u8]) -> Result<(), BirdError> {
+    let dir = config_dir()?;
+    ensure_config_dir(&dir)?;
+    write_named(&dir, file, body)
+}
+
+fn write_named(dir: &Path, file: &str, body: &[u8]) -> Result<(), BirdError> {
+    let dest = dir.join(file);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())

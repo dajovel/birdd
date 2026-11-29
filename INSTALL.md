@@ -287,6 +287,22 @@ records nothing until it is restarted (`bird daemon restart`, ask first).
 To stop recording, keeping what is there: `bird inbox off`. `bird remove NAME` deletes that
 agent's entries; `bird inbox clear` deletes them all (ask first).
 
+## 8d. Optional: harnesses (which agents the new-agent menu offers)
+
+The new-agent menu and `bird new` offer grok, claude, and codex by default.
+To add or hide one, see "Harnesses" in AGENTS.md, for example:
+
+```sh
+bird harness add cursor --command agent --shell bash --label Cursor
+bird harness disable codex
+bird harness list
+```
+
+**Verify**: `bird harness list --enabled --json` lists what the menu will
+show; `stat -f '%Lp' "${XDG_CONFIG_HOME:-$HOME/.config}/bird/harnesses.json"`
+prints `600` once anything was changed. Only change the list when the user
+asks.
+
 ## 9. Neovim integration (optional)
 
 The Neovim front end (the birdd float, `:BirdEnable`, `:BirdStatus`) lives in

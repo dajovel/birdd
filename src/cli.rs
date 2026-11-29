@@ -13,6 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 mod commands;
+mod harness_cmd;
 use commands::{find_command, Ctx};
 
 struct Outcome {
@@ -2049,6 +2050,11 @@ Bird is off until `bird enable`.
   bird status
   bird run <name> [--cwd PATH] -- <cmd> [args...]
   bird run --name <name> [--cwd PATH] -- <cmd> [args...]
+  bird new <harness> [--name NAME] [--cwd PATH]
+  bird harness list [--enabled]
+  bird harness add <name> --command CMD [--label L] [--shell SH] [--args ARG...]
+  bird harness edit <name> [--command CMD] [--shell SH|none] [--args ARG...]
+  bird harness remove|enable|disable <name>
   bird rename <old> <new>
   bird list
   bird get <name>

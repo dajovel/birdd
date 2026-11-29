@@ -1179,6 +1179,8 @@ fn add_relaunch_fields(body: &mut Value, argv: &[String], session_id: &str) {
     body["agent"] = json!(relaunch::agent_of(argv).map(|a| a.as_str()));
     body["resumable"] = json!(relaunch::resume_argv(argv, session_id).is_some());
     body["restartable"] = json!(!argv.is_empty());
+    // The harness (`harnesses.json`) this argv came from, or null.
+    body["harness"] = json!(crate::harness::hints_for(argv).map(|(name, _)| name));
 }
 
 fn get_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
@@ -1219,6 +1221,7 @@ fn get_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
         "agent": relaunch::agent_of(&meta.argv).map(|a| a.as_str()),
         "resumable": relaunch::resume_argv(&meta.argv, &meta.status.session_id).is_some(),
         "restartable": !meta.argv.is_empty(),
+        "harness": crate::harness::hints_for(&meta.argv).map(|(name, _)| name),
         "screen_kept": true,
         "background": meta.background && meta.lifecycle != Lifecycle::Exited,
     }))
@@ -1823,6 +1826,13 @@ fn judge_screen(meta: &mut Meta, lines: &[String], hash: u64, now: Instant) -> O
         return None;
     }
     meta.background = activity::background_screen(lines);
+    // A harness's own waiting/permission hints mark a question, like the
+    // built-in waiting markers.
+    if let Some((_, hints)) = crate::harness::hints_for(&meta.argv) {
+        if activity::screen_has_hint(lines, &hints) {
+            return Some(Activity::Blocked);
+        }
+    }
     if let Some(marked) = activity::classify_screen(lines) {
         return Some(marked);
     }

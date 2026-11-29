@@ -43,4 +43,6 @@ pub mod code {
     pub const WAITING: &str = "waiting";
     /// `bird answer` on an agent that is not waiting for one.
     pub const NOT_WAITING: &str = "not_waiting";
+    /// `bird new` with a harness that is disabled.
+    pub const HARNESS_DISABLED: &str = "harness_disabled";
 }

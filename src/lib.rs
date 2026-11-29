@@ -23,6 +23,7 @@ pub mod hookcfg;
 pub mod hooks;
 pub mod inbox;
 pub mod error;
+pub mod harness;
 pub mod keys;
 pub mod logbuf;
 pub mod name;

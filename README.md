@@ -20,6 +20,8 @@ bird enable
 bird disable
 bird status
 bird run <name> [--cwd PATH] -- <cmd> [args...]
+bird new <harness> [--name NAME] [--cwd PATH]
+bird harness list|add|edit|remove|enable|disable ...
 bird list
 bird get <name>
 bird read <name> [--lines N] [--history] [--screen]
