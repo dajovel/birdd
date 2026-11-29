@@ -261,6 +261,31 @@ Prints `notify: on`. It refuses, and stays off, if the URL is not set or the
 secret is not `ok`. `bird status` now shows `notify: on`. To turn it off
 again, keeping the URL and the secret file: `bird notify off`.
 
+## 8c. Optional: the inbox
+
+birdd can keep a local, numbered record of what happened (agents waiting
+with their question, done, exited, `bird notify` notes), so a bot reads it
+with `bird inbox --since N --json` after a wake-up (see "Inbox" in
+AGENTS.md). It is off by default and independent of webhook notify. Turn it
+on only when the user asks:
+
+```sh
+bird inbox on
+```
+
+**Verify**
+
+```sh
+bird status | grep inbox
+bird inbox status --json
+ls -ld "${XDG_DATA_HOME:-$HOME/.local/share}/bird/inbox" 2>/dev/null
+```
+
+Prints `inbox: on`, then `{"enabled":true,...}`. The directory appears with
+the first entry, mode `drwx------`. A running birdd from before this version
+records nothing until it is restarted (`bird daemon restart`, ask first).
+To stop recording, keeping what is there: `bird inbox off`.
+
 ## 9. Neovim integration (optional)
 
 The Neovim front end (the birdd float, `:BirdEnable`, `:BirdStatus`) lives in

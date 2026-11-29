@@ -29,7 +29,34 @@ bird pending --json                      # [{"name","agent","question":{"text","
 bird answer NAME 1 --wait --until idle --json     # or a label: yes, no, allow, deny, Red
 bird events --since CURSOR --json        # {"cursor","events":[{"seq","t","name","from","to"}]}
 bird events --since CURSOR --wait 25s --json    # returns as soon as something changes
+bird inbox --since N --json              # {"latest","acked","entries":[...]}: what happened, kept on disk
+bird inbox ack N --json                  # mark entries up to N as read
+bird help --json                         # every command: usage, purpose, args, output, example
+bird help NAME --json                    # one command
 ```
+
+`bird help --json` is generated from the same table the CLI dispatches on,
+so it lists exactly the commands `bird` has. Each entry has `name`,
+`aliases`, `usage`, `purpose`, `args` (`[{"name","about"}]`), `output`
+(the `--json` shape), `example`, and `ask_first` (true for commands that
+change or end something the user cares about: ask before running them).
+
+### How a bot uses birdd
+
+1. Wake up. The webhook POST (see "Notifications") wakes you; with the inbox
+   on, its body has `"inbox": N`. Without a webhook, poll
+   `bird inbox --unread --json` or `bird events --wait 25s --json`.
+2. Read what happened: `bird inbox --since LAST --json`, where `LAST` is the
+   highest `seq` you handled (or `--unread`). Each entry has `kind`
+   (`waiting`, `done`, `exited`, `notify`), `name` (the pane), `agent`,
+   `text`, `question` (`{"text","options"}` while waiting, else null), and
+   `cursor` (for `bird read NAME --since CURSOR`).
+3. Act: for `waiting`, check `bird state NAME --json` is still `waiting`,
+   then `bird answer NAME <number|label> --wait --until idle --json`. For
+   `done`, read `bird reply NAME --json`, then send the next task with
+   `bird prompt NAME "text" --wait --until idle --timeout 25s --json`.
+4. Acknowledge: `bird inbox ack N` with the highest `seq` you handled. A
+   newer entry that arrived meanwhile stays unread.
 
 The loop for one task:
 
@@ -100,7 +127,9 @@ shows `notify: on|off` (`"notify": true|false` with `--json`).
 Each POST is `Content-Type: application/json` with
 `Authorization: Bearer <secret>` and one compact object:
 `{"event","name","agent","from","to","question":{"text","options"}|null,"reply_tail","cursor","ts"}`
-(`text` too for `notify` and `test`). `reply_tail` is the last 500
+(`text` too for `notify` and `test`). While the inbox is on, the body also
+has `"inbox": N`, the number of the matching inbox entry, so a bot can fetch
+it with `bird inbox --since N-1 --json`. `reply_tail` is the last 500
 characters of the reply (or the screen's text), `cursor` works with
 `bird read --since`, `ts` is Unix milliseconds.
 
@@ -116,6 +145,48 @@ characters of the reply (or the screen's text), `cursor` works with
   logged. Network errors, 429, and 5xx are retried after 2, 8, and 30 s.
   Sending never blocks the daemon.
 - The URL must be https (plain http only to 127.0.0.1 or localhost).
+
+## Inbox
+
+So nothing is missed between wake-ups, birdd can keep a local inbox: one
+numbered entry per event it sees, the same events the webhook sends (an
+agent `waiting` with its question and options, `done`, `exited`, and
+`bird notify` notes). It is an on/off switch, **off by default**: a config
+without `inbox.enabled` is off. Off records nothing and keeps the entries
+already there. It is independent of `bird notify on|off`. birdd reads the
+switch at each event; no restart is needed (a birdd from before this version
+must be restarted once to record at all).
+
+```
+bird inbox status [--json]        # inbox: on|off, latest, acked, unread, kept (max)
+bird inbox on [--json]
+bird inbox off [--json]           # entries are kept
+bird inbox --since N [--limit 100] --json    # entries numbered above N, oldest first
+bird inbox --unread --json        # entries above the acknowledged number
+bird inbox [--limit 20]           # the newest entries, for a person
+bird inbox ack N [--json]         # read up to N: {"acked"}
+bird config inbox.max_entries 1000           # keep the newest N (10 to 100000)
+```
+
+The read returns `{"latest","acked","enabled","gap","more","entries":[...]}`.
+Each entry is
+`{"seq","ts","name","agent","kind","from","to","text","question","cursor"}`:
+`seq` rises by one per entry and keeps rising across daemon restarts, `ts` is
+Unix milliseconds, and `text` is the note, the question, or the end of the
+reply (at most 500 characters). `gap: true` means entries after `N` were
+already trimmed; `more: true` means `--limit` cut the list (page with
+`--since` the last `seq`). `ack` never moves backwards and never past
+`latest`.
+
+An event is recorded once its state has lasted `notify.hold_s` (2 s), like
+the webhook, but the webhook's event filter and rate limits do not apply to
+the inbox. With the inbox on, `bird notify TEXT` is accepted even while
+notify is off (it goes to the inbox only; the reply says `"notify": false`).
+
+The files are in `${XDG_DATA_HOME:-$HOME/.local/share}/bird/inbox/` (mode
+0700): `entries.jsonl` and `ack`, mode 0600. `bird inbox` reads them
+directly, so it works while birdd is stopped and while the inbox is off.
+`bird status` shows `inbox: on|off` (`"inbox": true|false` with `--json`).
 
 ## Discover
 

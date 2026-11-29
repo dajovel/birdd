@@ -1106,6 +1106,7 @@ fn webhooks_wake_a_bot_on_waiting_done_and_notes() {
     let secret = webhook_setup(&guard, &mock);
     must(guard.run(&["config", "notify.hold_s", "0.5"]));
     must(guard.run(&["config", "notify.agent_gap_s", "0"]));
+    must(guard.run(&["inbox", "on"]));
 
     // The test event: bearer secret, JSON, and the secret shown nowhere.
     let test = guard.zsh_json("notify test --json");
@@ -1143,6 +1144,12 @@ fn webhooks_wake_a_bot_on_waiting_done_and_notes() {
     assert_eq!(body["question"]["options"], serde_json::json!([[1, "Yes"], [2, "No"]]), "{body}");
     assert_eq!(body["reply_tail"], "❯ deploy it\n\n⏺ Bash(make deploy)", "no box edge left over: {body}");
     assert!(body["ts"].as_u64().is_some() && body["cursor"].as_u64().is_some(), "{body}");
+    // The inbox has the same event, question included; the body names it.
+    let seq = body["inbox"].as_u64().expect("an inbox number");
+    let entry = guard.zsh_json(&format!("inbox --since {} --json", seq - 1))["entries"][0].clone();
+    assert_eq!((entry["kind"].clone(), entry["name"].clone()), ("waiting".into(), "cl".into()), "{entry}");
+    assert_eq!(entry["question"]["options"], body["question"]["options"], "{entry}");
+    assert_eq!(entry["agent"], "claude", "{entry}");
 
     // Flapping: waiting for less than the hold sends nothing.
     must(guard.run(&["config", "notify.hold_s", "5"]));
@@ -1218,4 +1225,99 @@ fn webhooks_retry_network_errors_and_respect_rate_limits() {
     assert_eq!(mock.events("notify").len(), 3, "over the hourly limit nothing more is sent");
     let log = fs::read_to_string(guard.base.join("rt/birdd.log")).unwrap_or_default();
     assert!(log.contains("notify_retry") && log.contains("why=rate"), "{log}");
+}
+
+// The inbox (see inbox.rs). ---------------------------------------------------
+
+#[test]
+fn inbox_is_a_switch_that_starts_off_and_keeps_numbered_entries() {
+    use std::os::unix::fs::PermissionsExt;
+    let guard = Guard::new(None);
+    let inbox = |args: &str| guard.zsh_json(&format!("inbox {args} --json"));
+    let wait_latest = |n: u64| {
+        wait_for(&format!("inbox entry {n}"), Duration::from_secs(5), || {
+            let q = guard.zsh_json("inbox --since 0 --json");
+            (q["latest"].as_u64() != Some(n)).then(|| q.to_string())
+        })
+    };
+
+    // Off by default: nothing kept, status and config say off, a note is refused.
+    let st = inbox("status");
+    assert_eq!(st["enabled"], false, "{st}");
+    assert_eq!((st["latest"].clone(), st["unread"].clone()), (Value::from(0), Value::from(0)), "{st}");
+    assert!(String::from_utf8_lossy(&guard.zsh("status").stdout).contains("inbox: off"));
+    assert_eq!(guard.zsh_json("status --json")["inbox"], false);
+    let cfg = guard.zsh_json("config --json");
+    assert_eq!(cfg["inbox"], serde_json::json!({"enabled": false, "max_entries": 1000}), "{cfg}");
+    assert!(!guard.zsh("notify 'nobody hears this' --agent a --json").status.success());
+
+    // On (notify stays off): a note is recorded in the inbox only.
+    assert_eq!(inbox("on")["enabled"], true);
+    assert!(String::from_utf8_lossy(&guard.zsh("status").stdout).contains("inbox: on"));
+    let note = guard.zsh_json("notify 'build is green' --agent a --json");
+    assert_eq!((note["inbox"].clone(), note["notify"].clone()), (Value::Bool(true), Value::Bool(false)), "{note}");
+    wait_latest(1);
+    let q = inbox("--since 0");
+    let e = &q["entries"][0];
+    assert_eq!((e["seq"].clone(), e["kind"].clone(), e["name"].clone()), (Value::from(1), "notify".into(), "a".into()), "{q}");
+    assert_eq!(e["text"], "build is green");
+    assert!(e["ts"].as_u64().is_some(), "{e}");
+    let dir = guard.base.join("data/bird/inbox");
+    let mode = |p: &std::path::Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&dir), mode(&dir.join("entries.jsonl"))), (0o700, 0o600));
+
+    // Unread, ack, and the human view.
+    assert_eq!(inbox("--unread")["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(inbox("ack 1")["acked"], 1);
+    assert_eq!(mode(&dir.join("ack")), 0o600);
+    assert_eq!(inbox("--unread")["entries"], serde_json::json!([]));
+    assert_eq!(inbox("status")["unread"], 0);
+    let text = String::from_utf8_lossy(&guard.zsh("inbox").stdout).to_string();
+    assert!(text.contains("#1 ") && text.contains("a notify: build is green"), "{text}");
+
+    // Numbers keep rising across a daemon restart.
+    must(guard.run(&["daemon", "stop"]));
+    must(guard.run(&["daemon", "start"]));
+    guard.zsh_json("notify again --agent a --json");
+    wait_latest(2);
+    assert_eq!(inbox("--since 1")["entries"][0]["text"], "again");
+
+    // Off: nothing more is recorded, entries are kept.
+    assert_eq!(inbox("off")["enabled"], false);
+    assert!(!guard.zsh("notify 'not recorded' --agent a --json").status.success());
+    std::thread::sleep(Duration::from_millis(500));
+    let q = inbox("--since 0");
+    assert_eq!((q["latest"].clone(), q["enabled"].clone()), (Value::from(2), Value::Bool(false)), "{q}");
+
+    // Size: a bounded setting.
+    must(guard.run(&["config", "inbox.max_entries", "50"]));
+    assert_eq!(inbox("status")["max_entries"], 50);
+    assert!(!guard.zsh("config inbox.max_entries 3").status.success());
+
+    // With notify on too: the webhook body carries the inbox number.
+    let mock = Mock::start();
+    webhook_setup(&guard, &mock);
+    inbox("on");
+    guard.zsh_json("notify 'for the bot' --agent a --json");
+    let hits = mock.wait_event("notify", 1, Duration::from_secs(5));
+    assert_eq!(hits[0].body["inbox"], 3, "{}", hits[0].body);
+    assert_eq!(inbox("--since 2")["entries"][0]["text"], "for the bot");
+}
+
+#[test]
+fn help_json_describes_every_command() {
+    let guard = Guard::new(None);
+    let help = guard.zsh_json("help --json");
+    let names: Vec<&str> = help["commands"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+    for want in ["inbox", "answer", "prompt", "notify", "agents", "help"] {
+        assert!(names.contains(&want), "{want}: {names:?}");
+    }
+    let one = guard.zsh_json("help inbox --json");
+    assert_eq!(one["name"], "inbox");
+    assert!(one["example"].as_str().unwrap().starts_with("bird inbox"), "{one}");
+    let text = String::from_utf8_lossy(&guard.zsh("help answer").stdout).to_string();
+    assert!(text.starts_with("bird answer <name>"), "{text}");
+    let human = String::from_utf8_lossy(&guard.zsh("help").stdout).to_string();
+    assert!(human.starts_with("bird — headless agent panes"), "{human}");
+    assert!(!guard.zsh("help nosuch").status.success());
 }
