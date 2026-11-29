@@ -641,8 +641,15 @@ fn cmd_inbox(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
         (Some(n), _) => n,
         (None, true) => crate::inbox::acked(&dir),
         (None, false) => {
-            let latest = crate::inbox::query(&dir, u64::MAX - 1, 1)["latest"].as_u64().unwrap_or(0);
-            latest.saturating_sub(limit.unwrap_or(20) as u64)
+            // The newest N kept entries, counted by entry, not by number:
+            // after a clear or prune `latest` can be far above the kept ones.
+            let entries = crate::inbox::read_entries(&dir);
+            let n = limit.unwrap_or(20).max(1);
+            entries
+                .len()
+                .checked_sub(n)
+                .and_then(|first| entries[first]["seq"].as_u64())
+                .map_or(0, |seq| seq.saturating_sub(1))
         }
     };
     let mut result = crate::inbox::query(&dir, since, limit.unwrap_or(100));
