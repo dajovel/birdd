@@ -315,6 +315,21 @@ pub fn classify_screen(lines: &[String]) -> Option<Activity> {
     }
 }
 
+/// True when one of `hints` (lowercase) appears in the bottom lines of the
+/// screen, where `classify_screen` looks for its own markers.
+pub fn screen_has_hint(lines: &[String], hints: &[String]) -> bool {
+    if hints.is_empty() {
+        return false;
+    }
+    lines
+        .iter()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(SCREEN_TAIL)
+        .map(|line| line.to_lowercase())
+        .any(|line| hints.iter().any(|h| !h.is_empty() && line.contains(h.as_str())))
+}
+
 /// Lines an agent shows while a shell it started keeps running in the
 /// background and the agent itself is free (Claude Code's "Running in the
 /// background" and "N background tasks", Codex's background terminals).
@@ -462,6 +477,14 @@ pub fn hint_from_cpu(prev_ns: u64, next_ns: u64, elapsed_ms: u64) -> Option<bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn harness_hints_match_the_bottom_lines_case_insensitively() {
+        let lines: Vec<String> = ["output", "", "Run this command? (y/n)"].iter().map(|s| s.to_string()).collect();
+        assert!(screen_has_hint(&lines, &["run this command?".to_string()]));
+        assert!(!screen_has_hint(&lines, &["allow edit".to_string()]));
+        assert!(!screen_has_hint(&lines, &[]));
+    }
 
     fn run(effects: &[Effect]) -> Status {
         let mut state = Status::new();

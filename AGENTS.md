@@ -318,6 +318,86 @@ bird run --name NAME --cwd /tmp -- /usr/bin/env
 
 Pass an argv list after `--`. Keep untrusted names out of `sh -c`. Give the name once, either positionally or with `--name`. Names match `[A-Za-z0-9._-]`, are 1 to 64 characters, and do not start with `-`.
 
+## Harnesses (which agents `bird new` and the Neovim menu offer)
+
+A harness is a named way to start an agent. `bird new HARNESS` starts one in
+a new pane, and the Neovim float's new-agent menu (`n`) lists the enabled
+ones (`bird harness list --enabled --json`). The default list is `grok`,
+`claude`, `codex`, all enabled. The list lives in `harnesses.json` next to
+`config.json` (directory 0700, file 0600); a missing file means the
+defaults, and a file that is not owner-only (0600) is refused, because its
+commands get run.
+
+```
+bird harness list [--enabled] --json
+bird harness add NAME --command CMD [--label L] [--shell SH] [--env K=V]... [--waiting TEXT]... [--permission TEXT]... [--disabled] [--args ARG...] --json
+bird harness edit NAME [--command CMD] [--label L] [--shell SH|none] [--env K=V]... [--clear-env] [--waiting TEXT]... [--permission TEXT]... [--clear-hints] [--args ARG...] --json
+bird harness remove NAME --json
+bird harness enable NAME --json
+bird harness disable NAME --json
+bird new NAME [--name PANE] [--cwd PATH] --json
+```
+
+Examples:
+
+```
+bird harness add cursor --command agent --shell bash --label Cursor   # Cursor CLI defined as a function or alias in ~/.bashrc
+bird harness add pi --command pi --label Pi                           # pi on PATH
+bird harness disable codex                                            # hide it from the menu; bird new codex is refused
+bird harness enable codex
+bird new cursor --cwd "$HOME/src/project" --json
+```
+
+- `--command` is a program name on PATH or a path. `--args` takes every
+  word after it, so put it last (`-- ARG...` works too). On `edit`, a field
+  you give replaces the old value; fields you leave out stay. An empty
+  `--args` clears the arguments.
+- `--shell SH` runs the command through an interactive login shell, so a
+  shell function or alias from the user's rc files works. `SH` is `bash`,
+  `zsh`, `sh`, `ksh`, `dash`, an absolute path to one of them, or `login`
+  (the user's `$SHELL`). Bird runs the argv
+  `SH -lic 'CMD "$@"' CMD ARG...`: the script is fixed text plus the
+  command word, which must be one plain word (`[A-Za-z0-9._+-]`), and every
+  argument is a positional parameter, never pasted into the script, so
+  nothing in an argument is run as shell code. `bash -lic` reads
+  `~/.bash_profile`; when the command is still not defined after that, bash
+  sources `~/.bashrc` once before running it. `--shell none` turns it off.
+- `--env K=V` sets environment for the agent (it runs as `env K=V ... CMD`).
+  The default `claude` harness uses this for its classic renderer.
+- `--waiting TEXT` and `--permission TEXT` are screen hints: when that text
+  (case-insensitive) shows near the bottom of a pane started from this
+  harness, the pane is `waiting` (activity `blocked`): a question or a
+  permission prompt needs an answer. They add to the built-in markers.
+  Hints follow the harness while the pane's launch argv still matches it.
+- A disabled harness is hidden from the menu (`--enabled`) and `bird new`
+  refuses it with `harness_disabled`. Agents already running from it keep
+  running. `bird run` with an explicit argv is not affected.
+- `list --json` returns
+  `[{"name","label","command","args","env","enabled","shell","waiting","permission","argv","available"}]`;
+  `argv` is what `bird new` would run, `available` says whether the program
+  (or, for `--shell`, the shell) is found on PATH. A pane started from a
+  harness shows `"harness": NAME` in `bird get --json` and `bird list --json`.
+- Errors: `invalid_name` (bad harness name), `name_taken` (`add` of an
+  existing name: use `edit`), `not_found`, `invalid_request` (a field
+  failed its check: the message says which), `unavailable`
+  (`harnesses.json` is not owner-only, `chmod 600` it), `harness_disabled`.
+
+### Adding a harness yourself (for agents)
+
+1. `bird harness list --json`. If the name exists, use `edit`, not `add`.
+2. Find how the user starts the agent. On PATH (`command -v CMD` prints a
+   path): no `--shell`. Defined only in an rc file (`type CMD` in the
+   user's shell says function or alias, or `command -v` finds nothing):
+   add `--shell bash` (or `zsh`, or `login`).
+3. `bird harness add NAME --command CMD --label "Label" [--shell SH] [--args ...] --json`.
+   Keep the command one plain word with `--shell`; put flags in `--args`.
+4. Check: `bird harness list --enabled --json` shows it with
+   `"available": true` and the `argv` you expect.
+5. Optional live check (ask first: it starts an agent):
+   `bird new NAME --name NAME-check --json`, `bird read NAME-check`, then
+   `bird stop NAME-check` and `bird remove NAME-check`.
+6. Do not disable or remove harnesses the user did not ask about.
+
 ## Names
 
 ```
