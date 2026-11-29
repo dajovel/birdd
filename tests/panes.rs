@@ -1376,6 +1376,10 @@ fn inbox_entries_go_with_a_removed_agent_and_stay_through_exit_and_restart() {
     must(guard.run(&["daemon", "start"]));
     wait_count("ghost", 0);
     assert_eq!((of("keep"), of("free")), (1, 1));
+    // The plain view counts kept entries, even though the pruned ghost
+    // left `latest` above every kept number.
+    let newest = guard.zsh_json("inbox --limit 1 --json");
+    assert_eq!(newest["entries"].as_array().map(Vec::len), Some(1), "{newest}");
     let log = fs::read_to_string(guard.base.join("rt/birdd.log")).unwrap_or_default();
     assert!(log.contains("inbox_prune") && log.contains("inbox_forget"), "{log}");
 
