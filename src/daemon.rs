@@ -2442,6 +2442,8 @@ struct NotifyPending {
     to: Option<&'static str>,
     text: Option<String>,
     due: Instant,
+    /// The inbox entry recorded for it, once its hold ran out.
+    inbox: Option<u64>,
 }
 
 struct NotifyOut {
@@ -2486,6 +2488,7 @@ fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
     let mut last_sent: HashMap<String, Instant> = HashMap::new();
     let mut hour: std::collections::VecDeque<Instant> = std::collections::VecDeque::new();
     let mut warned: Option<&'static str> = None;
+    let mut inbox_writer: Option<crate::inbox::Writer> = None;
     loop {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(msg) => {
@@ -2501,7 +2504,7 @@ fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
                             let wait = if event == "exited" { Duration::ZERO } else { settings.hold };
                             held.insert(
                                 name.clone(),
-                                NotifyPending { event, name, from: Some(from), to: Some(to), text: None, due: now + wait },
+                                NotifyPending { event, name, from: Some(from), to: Some(to), text: None, due: now + wait, inbox: None },
                             );
                         }
                     }
@@ -2512,6 +2515,7 @@ fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
                         to: None,
                         text: Some(text),
                         due: now,
+                        inbox: None,
                     }),
                 }
             }
@@ -2522,12 +2526,17 @@ fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
             continue;
         }
         let settings = crate::notify::Settings::load();
+        let inbox = crate::inbox::Settings::load();
         let now = Instant::now();
-        if !settings.enabled || settings.url.is_none() {
+        let notify_on = settings.enabled && settings.url.is_some();
+        if !notify_on && !inbox.enabled {
             held.clear();
             notes.clear();
             outbox.clear();
             continue;
+        }
+        if !notify_on {
+            outbox.clear();
         }
         // Due transitions and notes become POSTs, within the rate limits.
         let mut due: Vec<NotifyPending> = Vec::new();
@@ -2544,9 +2553,6 @@ fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
             hour.pop_front();
         }
         for mut p in due {
-            if !settings.wants(p.event) {
-                continue;
-            }
             if let Some(to) = p.to {
                 let current = lock_map(&server.panes)
                     .get(&p.name)
@@ -2554,6 +2560,14 @@ fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
                 if current != Some(to) {
                     continue; // it changed again before the hold ran out
                 }
+            }
+            // The inbox records every event once, before notify's filters
+            // and rate limits.
+            if inbox.enabled && p.inbox.is_none() {
+                p.inbox = inbox_record(&server, &mut inbox_writer, &p, inbox.max_entries);
+            }
+            if !notify_on || !settings.wants(p.event) {
+                continue;
             }
             if let Some(at) = last_sent.get(&p.name) {
                 let next = *at + settings.agent_gap;
@@ -2571,7 +2585,10 @@ fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
                 server.log.event("notify_dropped", &[("event", p.event), ("name", &p.name), ("why", "rate")]);
                 continue;
             }
-            let body = notify_body(&server, p.event, &p.name, p.from, p.to, p.text.as_deref());
+            let mut body = notify_body(&server, p.event, &p.name, p.from, p.to, p.text.as_deref());
+            if inbox.enabled {
+                body["inbox"] = json!(p.inbox);
+            }
             last_sent.insert(p.name.clone(), now);
             hour.push_back(now);
             outbox.push(NotifyOut { event: p.event, name: p.name, body: body.to_string(), attempt: 0, next_at: now });
@@ -2674,6 +2691,46 @@ fn notify_body(
     body
 }
 
+/// Append the inbox entry for one due event: `{seq, ts, name, agent, kind,
+/// from, to, text, question, cursor}`. `text` is the note, the question, or
+/// the end of the reply. Failures are logged, never fatal.
+fn inbox_record(
+    server: &Arc<Server>,
+    writer: &mut Option<crate::inbox::Writer>,
+    p: &NotifyPending,
+    max_entries: usize,
+) -> Option<u64> {
+    if writer.is_none() {
+        *writer = crate::inbox::dir().ok().map(crate::inbox::Writer::open);
+    }
+    let body = notify_body(server, p.event, &p.name, p.from, p.to, p.text.as_deref());
+    let text = match p.text.as_deref() {
+        Some(note) => note.to_string(),
+        None => match body["question"]["text"].as_str() {
+            Some(q) => q.to_string(),
+            None => body["reply_tail"].as_str().unwrap_or("").to_string(),
+        },
+    };
+    let fields = json!({
+        "name": body["name"],
+        "agent": body["agent"],
+        "kind": p.event,
+        "from": p.from,
+        "to": p.to,
+        "text": text,
+        "question": body["question"],
+        "cursor": body["cursor"],
+    });
+    let result = writer.as_mut()?.append(fields, unix_ms(), max_entries);
+    match result {
+        Ok(seq) => Some(seq),
+        Err(_) => {
+            server.log.event("inbox_dropped", &[("event", p.event), ("name", &p.name)]);
+            None
+        }
+    }
+}
+
 fn notify_ready() -> Result<(crate::notify::Settings, String, String), BirdError> {
     let settings = crate::notify::Settings::load();
     let (url, secret) = settings.ready().map_err(|why| BirdError::new(code::UNAVAILABLE, why))?;
@@ -2687,12 +2744,21 @@ fn notify_send(server: &Arc<Server>, params: &Value, peer: Option<i32>) -> Resul
     if text.trim().is_empty() || text.chars().count() > 2000 {
         return Err(BirdError::new(code::INVALID_REQUEST, "text must be 1 to 2000 characters"));
     }
-    let (settings, _, _) = notify_ready()?;
-    if !settings.enabled {
-        return Err(BirdError::new(code::UNAVAILABLE, "notify is off; nothing is sent: bird notify on"));
-    }
-    if !settings.wants("notify") {
-        return Err(BirdError::new(code::UNAVAILABLE, "the notify event is filtered out (notify.events)"));
+    // With the inbox on, a note is always recorded there; the webhook gets
+    // it only when notify is on. With the inbox off, notify must take it.
+    let inbox_on = crate::inbox::Settings::load().enabled;
+    let webhook = (|| {
+        let (settings, _, _) = notify_ready()?;
+        if !settings.enabled {
+            return Err(BirdError::new(code::UNAVAILABLE, "notify is off; nothing is sent: bird notify on"));
+        }
+        if !settings.wants("notify") {
+            return Err(BirdError::new(code::UNAVAILABLE, "the notify event is filtered out (notify.events)"));
+        }
+        Ok(())
+    })();
+    if let (Err(err), false) = (&webhook, inbox_on) {
+        return Err(BirdError::new(err.code, err.message.clone()));
     }
     let name = match params.get("agent").and_then(|v| v.as_str()).filter(|a| !a.is_empty()) {
         Some(agent) => Some(agent.to_string()),
@@ -2709,6 +2775,9 @@ fn notify_send(server: &Arc<Server>, params: &Value, peer: Option<i32>) -> Resul
         .is_some_and(|tx| tx.send(NotifyMsg::Note { name: name.clone(), text: text.to_string() }).is_ok());
     if !sent {
         return Err(BirdError::new(code::UNAVAILABLE, "the notifier is not running"));
+    }
+    if inbox_on {
+        return Ok(json!({"queued": true, "name": name, "inbox": true, "notify": webhook.is_ok()}));
     }
     Ok(json!({"queued": true, "name": name}))
 }

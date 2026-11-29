@@ -12,6 +12,9 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
+mod commands;
+use commands::{find_command, Ctx};
+
 struct Outcome {
     text: String,
     exit: i32,
@@ -69,39 +72,10 @@ fn dispatch(args: &[String]) -> Result<Outcome, BirdError> {
         .map(String::as_str)
         .collect();
     let cmd = left.first().copied().unwrap_or("");
-    match cmd {
-        "run" => cmd_run(&left[1..], right, has_dd, json),
-        "list" => cmd_list(&left[1..], json),
-        "get" => cmd_get(&left[1..], json),
-        "read" => cmd_read(&left[1..], json),
-        "attach" => cmd_attach(&left[1..]),
-        "send" => cmd_send(&left[1..], right, has_dd, json),
-        "prompt" => cmd_prompt(&left[1..], right, has_dd, json),
-        "keys" => cmd_keys(&left[1..], json),
-        "wait" => cmd_wait(&left[1..], json),
-        "seen" => cmd_seen(&left[1..], json),
-        "rename" => cmd_rename(&left[1..], json),
-        "config" => cmd_config(&left[1..], json),
-        "hooks" => cmd_hooks(&left[1..]),
-        "stop" | "exit" => cmd_stop(&left[1..], json),
-        "remove" | "rm" => cmd_remove(&left[1..], json),
-        "reattach" => cmd_reattach(&left[1..], json),
-        "resume" => cmd_relaunch(&left[1..], json, true),
-        "restart" => cmd_relaunch(&left[1..], json, false),
-        "enable" => cmd_enable(&left[1..], json),
-        "disable" => cmd_disable(&left[1..], json),
-        "status" => cmd_feature_status(&left[1..], json),
-        "daemon" => cmd_daemon(&left[1..], json),
-        "socket-path" => cmd_socket_path(&left[1..]),
-        "help" => cmd_help(&left[1..]),
-        "agents" => cmd_agents(&left[1..], json),
-        "state" => cmd_state(&left[1..], json),
-        "reply" => cmd_reply(&left[1..], json),
-        "pending" => cmd_pending(&left[1..], json),
-        "answer" => cmd_answer(&left[1..], json),
-        "events" => cmd_events(&left[1..], json),
-        "notify" => cmd_notify(&left[1..], right, has_dd, json),
-        _ => Err(usage("unknown command")),
+    let ctx = Ctx { args: &left[1..], right, has_dd, json };
+    match find_command(cmd) {
+        Some(def) => (def.run)(&ctx),
+        None => Err(usage("unknown command")),
     }
 }
 
@@ -582,6 +556,149 @@ fn notify_switch(action: &str, json_out: bool) -> Result<Outcome, BirdError> {
     )))
 }
 
+// Inbox: what birdd recorded, read from its files. See inbox.rs. ------------
+
+const INBOX_USAGE: &str = "usage: bird inbox [--since N | --unread] [--limit N] | bird inbox ack N | bird inbox on|off|status";
+
+/// `bird inbox on|off|status`, `bird inbox ack N`, and the read: entries
+/// after `--since N` (or after the acknowledged number with `--unread`; the
+/// newest `--limit` with neither). Reads the files, so it works whether or
+/// not birdd runs, and while the inbox is off.
+fn cmd_inbox(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
+    let dir = crate::inbox::dir()?;
+    match args {
+        ["on"] | ["off"] | ["status"] => {
+            match args[0] {
+                "on" => config::set_inbox_key("enabled", json!(true))?,
+                "off" => config::set_inbox_key("enabled", json!(false))?,
+                _ => {}
+            }
+            let st = crate::inbox::status(&dir, &crate::inbox::Settings::load());
+            if json_out {
+                return Ok(ok(st.to_string()));
+            }
+            return Ok(ok(format!(
+                "inbox: {}\nlatest: {}\nacked: {}\nunread: {}\nkept: {} (max {})",
+                if st["enabled"] == true { "on" } else { "off" },
+                st["latest"],
+                st["acked"],
+                st["unread"],
+                st["kept"],
+                st["max_entries"],
+            )));
+        }
+        ["ack", n] => {
+            let n = parse_u64(n, "the number")?;
+            let acked = crate::inbox::ack(&dir, n)?;
+            if json_out {
+                return Ok(ok(json!({"acked": acked}).to_string()));
+            }
+            return Ok(ok(format!("acked: {acked}")));
+        }
+        ["ack", ..] => return Err(usage(INBOX_USAGE)),
+        _ => {}
+    }
+    let mut since = None;
+    let mut unread = false;
+    let mut limit = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index] {
+            "--since" => {
+                let v = args.get(index + 1).ok_or_else(|| usage(INBOX_USAGE))?;
+                since = Some(parse_u64(v, "--since")?);
+                index += 2;
+            }
+            "--limit" => {
+                let v = args.get(index + 1).ok_or_else(|| usage(INBOX_USAGE))?;
+                let n = parse_u64(v, "--limit")?;
+                if n == 0 {
+                    return Err(usage("--limit must be at least 1"));
+                }
+                limit = Some(n.min(1000) as usize);
+                index += 2;
+            }
+            "--unread" => {
+                unread = true;
+                index += 1;
+            }
+            _ => return Err(usage(INBOX_USAGE)),
+        }
+    }
+    if unread && since.is_some() {
+        return Err(usage("give --since or --unread, not both"));
+    }
+    let since = match (since, unread) {
+        (Some(n), _) => n,
+        (None, true) => crate::inbox::acked(&dir),
+        (None, false) => {
+            let latest = crate::inbox::query(&dir, u64::MAX - 1, 1)["latest"].as_u64().unwrap_or(0);
+            latest.saturating_sub(limit.unwrap_or(20) as u64)
+        }
+    };
+    let mut result = crate::inbox::query(&dir, since, limit.unwrap_or(100));
+    result["enabled"] = json!(crate::inbox::Settings::load().enabled);
+    if json_out {
+        return Ok(ok(result.to_string()));
+    }
+    Ok(ok(format_inbox(&result)))
+}
+
+fn format_inbox(result: &Value) -> String {
+    let mut lines = vec![format!(
+        "inbox: {}  latest: {}  acked: {}",
+        if result["enabled"] == true { "on" } else { "off" },
+        result["latest"],
+        result["acked"]
+    )];
+    if result["gap"] == true {
+        lines.push("(older entries were trimmed)".to_string());
+    }
+    for entry in result["entries"].as_array().into_iter().flatten() {
+        let name = entry["name"].as_str().unwrap_or("-");
+        let agent = entry["agent"].as_str().map(|a| format!(" ({a})")).unwrap_or_default();
+        let text = entry["text"].as_str().unwrap_or("").replace('\n', " ");
+        lines.push(format!(
+            "#{} {} {name}{agent} {}: {}",
+            entry["seq"],
+            clock(entry["ts"].as_u64().unwrap_or(0)),
+            entry["kind"].as_str().unwrap_or(""),
+            text.trim()
+        ));
+        if let Some(options) = entry["question"]["options"].as_array() {
+            let opts: Vec<String> = options
+                .iter()
+                .map(|o| format!("{}) {}", o[0], o[1].as_str().unwrap_or("")))
+                .collect();
+            if !opts.is_empty() {
+                lines.push(format!("    {}", opts.join("  ")));
+            }
+        }
+    }
+    if result["more"] == true {
+        lines.push("(more: page with --since)".to_string());
+    }
+    lines.join("\n")
+}
+
+/// Local `YYYY-MM-DD HH:MM:SS` for Unix milliseconds.
+fn clock(ms: u64) -> String {
+    let secs = (ms / 1000) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+        return ms.to_string();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
+
 // Bot commands: one-shot, compact JSON, safe to poll. See AGENTS.md. --------
 
 /// `--until` values awaited by polling `pane.state`: `idle` (also returns
@@ -1018,6 +1135,27 @@ fn set_notify(key: &str, value: &str) -> Result<(), BirdError> {
     config::set_notify_key(key, value)
 }
 
+/// `bird config inbox.max_entries N` (the switch is `bird inbox on|off`).
+fn set_inbox(key: &str, value: &str) -> Result<(), BirdError> {
+    let bad = || {
+        usage(&format!(
+            "usage: bird config inbox.max_entries N ({} to {}); the switch is bird inbox on|off",
+            crate::inbox::MIN_MAX_ENTRIES,
+            crate::inbox::MAX_MAX_ENTRIES
+        ))
+    };
+    match key {
+        "max_entries" => {
+            let n: usize = value.parse().map_err(|_| bad())?;
+            if !(crate::inbox::MIN_MAX_ENTRIES..=crate::inbox::MAX_MAX_ENTRIES).contains(&n) {
+                return Err(bad());
+            }
+            config::set_inbox_key("max_entries", json!(n))
+        }
+        _ => Err(bad()),
+    }
+}
+
 const CONFIG_USAGE: &str =
     "usage: bird config [sounds|notifications|show_last_screen on|off] [--json]";
 
@@ -1025,6 +1163,7 @@ fn cmd_config(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     match args {
         [] => {}
         [key, value] if key.starts_with("notify.") => set_notify(&key["notify.".len()..], value)?,
+        [key, value] if key.starts_with("inbox.") => set_inbox(&key["inbox.".len()..], value)?,
         [key, value] => {
             let on = match *value {
                 "on" | "true" => true,
@@ -1045,8 +1184,9 @@ fn cmd_config(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     let enabled = config::is_enabled();
     let word = |b: bool| if b { "on" } else { "off" };
     let notify = crate::notify::Settings::load().describe();
+    let inbox = crate::inbox::Settings::load();
     Ok(ok(format!(
-        "enabled: {enabled}\nsounds: {}\nnotifications: {}\nsound_events: done={} blocked={}\nnotification_events: done={} blocked={}\nshow_last_screen: {}\nnotify: {}\nnotify.url: {}\nnotify.secret_file: {} ({})\nnotify.events: {}",
+        "enabled: {enabled}\nsounds: {}\nnotifications: {}\nsound_events: done={} blocked={}\nnotification_events: done={} blocked={}\nshow_last_screen: {}\nnotify: {}\nnotify.url: {}\nnotify.secret_file: {} ({})\nnotify.events: {}\ninbox: {}\ninbox.max_entries: {}",
         word(alerts.sounds),
         word(alerts.notifications),
         word(alerts.sound_done),
@@ -1062,6 +1202,8 @@ fn cmd_config(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
             .as_array()
             .map(|e| e.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(","))
             .unwrap_or_default(),
+        word(inbox.enabled),
+        inbox.max_entries,
     )))
 }
 
@@ -1592,10 +1734,12 @@ fn cmd_feature_status(args: &[&str], json_out: bool) -> Result<Outcome, BirdErro
         Err(_) => false,
     };
     let notify_on = crate::notify::Settings::load().enabled;
+    let inbox_on = crate::inbox::Settings::load().enabled;
     if json_out {
         let mut body = json!({
             "enabled": enabled,
             "notify": notify_on,
+            "inbox": inbox_on,
             "daemon": if running { "running" } else { "stopped" },
             "socket": socket,
         });
@@ -1616,6 +1760,7 @@ fn cmd_feature_status(args: &[&str], json_out: bool) -> Result<Outcome, BirdErro
     let mut lines = vec![
         format!("enabled: {}", if enabled { "true" } else { "false" }),
         format!("notify: {}", if notify_on { "on" } else { "off" }),
+        format!("inbox: {}", if inbox_on { "on" } else { "off" }),
         format!(
             "daemon: {}",
             if running { "running" } else { "stopped" }
@@ -1646,11 +1791,23 @@ fn daemon_label() -> &'static str {
     }
 }
 
-fn cmd_help(args: &[&str]) -> Result<Outcome, BirdError> {
+/// `bird help` (human), `bird help --json` (every command, from the same
+/// table `dispatch` runs), `bird help <command> [--json]`, `bird help --agent`.
+fn cmd_help(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     match args {
+        [] if json_out => Ok(ok(commands::help_json().to_string())),
         [] => Ok(ok(help_text())),
         ["--agent"] => Ok(ok(include_str!("../AGENTS.md").to_string())),
-        _ => Err(usage("usage: bird help [--agent]")),
+        [name] if !name.starts_with('-') => {
+            let def = find_command(name).ok_or_else(|| {
+                usage(&format!("unknown command: {name} (bird help --json lists them all)"))
+            })?;
+            if json_out {
+                return Ok(ok(commands::command_json(def).to_string()));
+            }
+            Ok(ok(commands::command_text(def)))
+        }
+        _ => Err(usage("usage: bird help [<command>] [--json] | bird help --agent")),
     }
 }
 
@@ -1878,6 +2035,9 @@ Bird is off until `bird enable`.
   bird notify on|off|status [--json]
   bird notify <text> [--agent NAME]
   bird notify test
+  bird inbox on|off|status [--json]
+  bird inbox [--since N | --unread] [--limit N] [--json]
+  bird inbox ack N
   bird hook <claude|codex>
   bird hooks print|install|uninstall <claude|codex> [--dir PATH]
   bird stop <id|name>                 (alias: exit)
@@ -1887,6 +2047,7 @@ Bird is off until `bird enable`.
   bird remove <id|name> [--stop]
   bird daemon start|stop|restart|status
   bird socket-path
+  bird help [<command>] [--json]
   bird help --agent
 
 For bots (one-shot calls, compact JSON; see AGENTS.md \"For bots\"):
@@ -1898,6 +2059,8 @@ For bots (one-shot calls, compact JSON; see AGENTS.md \"For bots\"):
   bird pending --json
   bird answer <name> <number|label> [--wait --until idle] --json
   bird events [--since CURSOR] [--wait 25s] --json
+  bird inbox --since N --json
+  bird help --json                    (every command: purpose, args, output, example)
 
 Commands accept --json. Bird stays off until `bird enable`.
 Activity comes from hooks at high confidence. Without hooks it comes from
@@ -1914,6 +2077,9 @@ Sounds and notifications are off until `bird config sounds on` or
 live pane becomes done or blocked, and show only the pane name and state.
 Webhook notify is off until `bird notify on`, which needs notify.url and a
 0600 secret file. `bird notify off` keeps both. `notify test` works while off.
+The inbox is off until `bird inbox on`. While on, birdd records each waiting,
+done, exited, and notify event on disk, numbered; `bird inbox --since N`
+reads them and `bird inbox ack N` marks them read. Off keeps the entries.
 attach streams the pane's live screen, with color, on this terminal and
 forwards your keys to it. One writable attach per pane; --observe watches
 without writing. Closing attach detaches; the pane keeps running.

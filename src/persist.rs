@@ -226,7 +226,8 @@ fn encode(records: &BTreeMap<String, Record>) -> Vec<u8> {
     body
 }
 
-fn ensure_data_dir(path: &Path) -> Result<(), BirdError> {
+/// A private directory (0700, owned by this user, not a symlink); created if missing.
+pub fn ensure_data_dir(path: &Path) -> Result<(), BirdError> {
     match lstat_kind(path) {
         Ok(NodeKind::Symlink) => Err(BirdError::new(
             code::UNAVAILABLE,

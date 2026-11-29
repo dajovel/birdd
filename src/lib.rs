@@ -21,6 +21,7 @@ pub mod daemon;
 pub mod hook;
 pub mod hookcfg;
 pub mod hooks;
+pub mod inbox;
 pub mod error;
 pub mod keys;
 pub mod logbuf;

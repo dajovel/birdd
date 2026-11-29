@@ -10,6 +10,9 @@
 //! - `show_last_screen` (default true): clients show an exited agent's last
 //!   screen in its preview. Only a real boolean `false` turns it off.
 //!
+//! - `notify`: webhook settings (see `notify.rs`).
+//! - `inbox`: `{ "enabled": bool, "max_entries": N }` (see `inbox.rs`), off by default.
+//!
 //! Writing one key keeps the others.
 //!
 //! Bird was called Herd. While `bird/config.json` does not exist, the old
@@ -128,6 +131,22 @@ pub fn set_notify_key(key: &str, value: Value) -> Result<(), BirdError> {
     write_key(&dir, "notify", Value::Object(object))
 }
 
+/// The `inbox` object of the config file (see `inbox.rs`). Null when absent.
+pub fn inbox_object() -> Value {
+    config_file()
+        .and_then(|path| read_object(&path))
+        .and_then(|value| value.get("inbox").cloned())
+        .unwrap_or(Value::Null)
+}
+
+/// Set one key of the `inbox` object, keeping every other key.
+pub fn set_inbox_key(key: &str, value: Value) -> Result<(), BirdError> {
+    let dir = config_dir()?;
+    let mut object = inbox_object().as_object().cloned().unwrap_or_default();
+    object.insert(key.to_string(), value);
+    write_key(&dir, "inbox", Value::Object(object))
+}
+
 /// Every setting, as `bird config --json` and `config.get` report them.
 pub fn settings_json() -> Value {
     let alerts = alerts();
@@ -139,6 +158,7 @@ pub fn settings_json() -> Value {
         "notification_events": {"done": alerts.notify_done, "blocked": alerts.notify_blocked},
         "show_last_screen": show_last_screen(),
         "notify": crate::notify::Settings::load().describe(),
+        "inbox": crate::inbox::Settings::load().describe(),
     })
 }
 
