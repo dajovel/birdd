@@ -1146,6 +1146,8 @@ fn webhooks_wake_a_bot_on_waiting_done_and_notes() {
         let s = guard.zsh_json("state cl --json");
         (s["state"] != "idle").then(|| s.to_string())
     });
+    // The person's prompt starts the turn its `done` ends.
+    guard.zsh_json("prompt cl 'deploy it' --json");
     let menu = "❯ deploy it\n\n⏺ Bash(make deploy)\n╭──────────────────────────╮\n│ Do you want to proceed?  │\n│ ❯ 1. Yes                 │\n│   2. No                  │\n╰──────────────────────────╯\n  Enter to select · ↑/↓ to navigate";
     fs::write(&ctl, menu).unwrap();
     let waiting = mock.wait_event("waiting", 1, Duration::from_secs(10));
@@ -1154,7 +1156,8 @@ fn webhooks_wake_a_bot_on_waiting_done_and_notes() {
     assert_eq!(body["agent"], "claude", "{body}");
     assert_eq!(body["to"], "waiting", "{body}");
     assert_eq!(body["question"]["options"], serde_json::json!([[1, "Yes"], [2, "No"]]), "{body}");
-    assert_eq!(body["reply_tail"], "❯ deploy it\n\n⏺ Bash(make deploy)", "no box edge left over: {body}");
+    // The reply to the prompt, cut before the question's box.
+    assert_eq!(body["reply_tail"], "Bash(make deploy)", "no box edge left over: {body}");
     assert!(body["ts"].as_u64().is_some() && body["cursor"].as_u64().is_some(), "{body}");
     // The inbox has the same event, question included; the body names it.
     let seq = body["inbox"].as_u64().expect("an inbox number");
@@ -1699,6 +1702,97 @@ fn questions_are_queued_on_disk_and_survive_a_restart() {
     let waited = guard.zsh_json(&format!("inbox --since {latest} --wait 600ms --json"));
     assert_eq!(waited["timed_out"], true, "{waited}");
     assert_eq!(waited["entries"], serde_json::json!([]));
+}
+
+/// `done` is one per finished turn: a screen that moves and goes still
+/// after a start, a resume, a redraw, or a daemon restart is no turn, and
+/// panes Bird stops to relaunch them do not report `exited`.
+#[test]
+fn done_only_ends_a_real_turn_once_and_restarts_stay_quiet() {
+    let guard = Guard::new(None);
+    let mock = Mock::start();
+    webhook_setup(&guard, &mock);
+    must(guard.run(&["inbox", "on"]));
+    must(guard.run(&["config", "notify.hold_s", "0.3"]));
+    must(guard.run(&["config", "notify.agent_gap_s", "0"]));
+    let (ctl, inbox) = scripted_claude(&guard, "cl");
+    wait_state(&guard, "cl", "idle");
+    let spin = |n: usize| {
+        for tick in 0..n {
+            fs::write(&ctl, format!("❯ old task\n\n✶ Redrawing… {tick}")).unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        fs::write(&ctl, CLAUDE_IDLE).unwrap();
+    };
+    let still = |guard: &Guard| {
+        wait_state(guard, "cl", "idle");
+        std::thread::sleep(Duration::from_millis(1500));
+    };
+    // A redraw with no prompt: working, then idle, but no `done`.
+    spin(12);
+    still(&guard);
+    // An attach (the app opening its preview) resizes the pane, and the
+    // agent redraws for the new size: no `working`, no `done`.
+    let cursor = guard.zsh_json("events --json")["cursor"].as_str().unwrap().to_string();
+    for (cols, rows) in [("100", "30"), ("140", "40")] {
+        let mut child = guard
+            .command()
+            .args(["attach", "cl", "--observe", "--cols", cols, "--rows", rows])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        fs::write(&ctl, format!("{CLAUDE_IDLE}\n redrawn for {cols}x{rows}")).unwrap();
+        std::thread::sleep(Duration::from_millis(1200));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    still(&guard);
+    let after = guard.zsh_json(&format!("events --since {cursor} --json"));
+    assert!(!after["events"].as_array().unwrap().iter().any(|e| e["to"] == "working"), "a resize redraw is not work: {after}");
+    let events = guard.zsh_json("events --since 0 --json");
+    assert!(events["events"].as_array().unwrap().iter().any(|e| e["to"] == "working"), "the redraw looked like work: {events}");
+    assert!(mock.events("done").is_empty(), "no turn, no done: {:?}", mock.hits().iter().map(|h| h.body.clone()).collect::<Vec<_>>());
+
+    // A prompt: exactly one `done`, for its turn.
+    let turn = guard.zsh_json("prompt cl 'count to ten' --json")["turn"].as_u64().unwrap();
+    wait_inbox(&inbox, "count to ten");
+    spin(8);
+    let done = mock.wait_event("done", 1, Duration::from_secs(10));
+    assert_eq!(done[0].body["turn"]["id"], turn, "{}", done[0].body);
+    // The same turn, redrawn later (an hour later in the field): not again.
+    spin(12);
+    still(&guard);
+    assert_eq!(mock.events("done").len(), 1, "one done per turn");
+
+    // Enter typed by a person counts as a turn too.
+    guard.zsh_json("send cl --json -- 'by hand'");
+    guard.zsh_json("keys cl Enter --json");
+    wait_inbox(&inbox, "by hand");
+    spin(8);
+    mock.wait_event("done", 2, Duration::from_secs(10));
+
+    // restart --stop: the old process's exit is not an event, the new one
+    // starting up is not a done.
+    must(guard.run(&["restart", "cl", "--stop"]));
+    wait_state(&guard, "cl", "idle");
+    spin(8);
+    still(&guard);
+    // A daemon restart: the same.
+    must(guard.run(&["daemon", "restart"]));
+    wait_state(&guard, "cl", "idle");
+    spin(8);
+    still(&guard);
+    assert!(mock.events("exited").is_empty(), "{:?}", mock.events("exited").iter().map(|h| h.body.clone()).collect::<Vec<_>>());
+    assert_eq!(mock.events("done").len(), 2, "{:?}", mock.events("done").iter().map(|h| h.body.clone()).collect::<Vec<_>>());
+    let kinds: Vec<Value> = guard.zsh_json("inbox --since 0 --json")["entries"].as_array().unwrap().iter().map(|e| e["kind"].clone()).collect();
+    assert_eq!(kinds, vec![Value::from("done"), Value::from("done")], "the inbox too");
+
+    // A stop the person asked for still reports exited.
+    must(guard.run(&["stop", "cl"]));
+    mock.wait_event("exited", 1, Duration::from_secs(8));
 }
 
 /// Several bots: routes by pane name (the url as fallback), a read cursor
