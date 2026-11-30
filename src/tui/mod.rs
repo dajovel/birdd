@@ -3,13 +3,19 @@
 //! A client of the same socket as `bird`; every change runs the `bird`
 //! binary. See docs/TUI-DESIGN.md.
 
+pub mod agents;
+pub mod data;
+pub mod dialog;
 pub mod input;
 pub mod render;
 pub mod term;
 pub mod theme;
 pub mod ui;
 
+use dialog::Dialog;
 use input::{Decoder, Key};
+use serde_json::Value;
+use std::sync::mpsc::{channel, Receiver, Sender};
 use render::{Buffer, ColorMode, Rect, Renderer, Style};
 use std::time::{Duration, Instant};
 
@@ -57,6 +63,18 @@ pub struct Toast {
     pub until: Instant,
 }
 
+/// What a key asks the app to do.
+pub enum Action {
+    None,
+    Redraw,
+    Toast(String, bool),
+    Dialog(Dialog),
+    /// Run `bird ARGV` in the background; `tag` names it in the result.
+    Run { tag: String, argv: Vec<String> },
+    Attach { name: String, observe: bool },
+    NewAgent,
+}
+
 pub struct App {
     pub tab: Tab,
     pub w: u16,
@@ -66,11 +84,110 @@ pub struct App {
     pub help: bool,
     pub quit: bool,
     pub toast: Option<Toast>,
+    pub agents: agents::Agents,
+    pub dialog: Option<Dialog>,
+    pub settings: Value,
+    pub outdated: bool,
+    pub tx: Option<Sender<data::Msg>>,
+    pub refresh: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Commands still running: (tag, shown command line).
+    pub running: Vec<(String, String)>,
+    /// An attach the event loop should start.
+    pub attach: Option<(String, bool)>,
 }
 
 impl App {
     pub fn new(w: u16, h: u16) -> Self {
-        Self { tab: Tab::Agents, w, h, opts: Opts::default(), inbox_on: false, help: false, quit: false, toast: None }
+        Self {
+            tab: Tab::Agents,
+            w,
+            h,
+            opts: Opts::default(),
+            inbox_on: false,
+            help: false,
+            quit: false,
+            toast: None,
+            agents: agents::Agents::default(),
+            dialog: None,
+            settings: Value::Null,
+            outdated: false,
+            tx: None,
+            refresh: None,
+            running: Vec::new(),
+            attach: None,
+        }
+    }
+
+    /// Start reading from birdd. Returns the channel the loop drains.
+    pub fn connect(&mut self) -> Receiver<data::Msg> {
+        let (tx, rx) = channel();
+        let f = data::start(tx.clone());
+        self.refresh = Some(f.refresh);
+        self.tx = Some(tx);
+        rx
+    }
+
+    pub fn poke(&self) {
+        if let Some(r) = &self.refresh {
+            r.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    pub fn on_msg(&mut self, msg: data::Msg) {
+        match msg {
+            data::Msg::Snapshot(snap) => {
+                self.settings = snap.settings;
+                self.outdated = snap.outdated;
+                self.inbox_on = self.settings.pointer("/inbox/enabled") == Some(&Value::Bool(true));
+                if !self.tabs().contains(&self.tab) {
+                    self.tab = Tab::Agents;
+                }
+                self.agents.set(snap.panes, snap.pending);
+            }
+            data::Msg::Done(done) => {
+                self.running.retain(|(t, _)| t != &done.tag);
+                if done.ok {
+                    let what = if done.text.is_empty() { format!("done: {}", dialog::shown(&done.argv)) } else { done.text.clone() };
+                    self.toast(what, false);
+                } else {
+                    let msg = if done.text.is_empty() { format!("failed: {}", dialog::shown(&done.argv)) } else { done.text.clone() };
+                    self.toast(msg, true);
+                }
+                self.poke();
+            }
+        }
+    }
+
+    pub fn act(&mut self, action: Action) -> bool {
+        match action {
+            Action::None => return false,
+            Action::Redraw => {}
+            Action::Toast(t, e) => self.toast(t, e),
+            Action::Dialog(d) => self.dialog = Some(d),
+            Action::Run { tag, argv } => self.run(&tag, argv),
+            Action::Attach { name, observe } => self.attach = Some((name, observe)),
+            Action::NewAgent => {
+                let done = data::run_now(&["harness".into(), "list".into(), "--enabled".into()]);
+                if !done.ok {
+                    self.toast(format!("harness list: {}", done.text), true);
+                } else {
+                    let list = done.value.as_array().cloned().unwrap_or_default();
+                    self.dialog = Some(agents::Agents::new_agent_dialog(list));
+                }
+            }
+        }
+        true
+    }
+
+    pub fn run(&mut self, tag: &str, argv: Vec<String>) {
+        let shown = dialog::shown(&argv);
+        let Some(tx) = self.tx.clone() else {
+            self.toast(format!("not connected: {shown}"), true);
+            return;
+        };
+        self.toast(format!("runs: {shown}"), false);
+        self.running.push((tag.to_string(), shown));
+        data::run_bg(tx, tag, argv, true, Duration::from_secs(30));
     }
 
     pub fn tabs(&self) -> Vec<Tab> {
@@ -100,6 +217,21 @@ impl App {
             self.help = false;
             return true;
         }
+        if let Some(d) = self.dialog.as_mut() {
+            match d.key(&key) {
+                dialog::Outcome::Stay => {}
+                dialog::Outcome::Close => self.dialog = None,
+                dialog::Outcome::Next(next) => self.dialog = Some(*next),
+                dialog::Outcome::Run { tag, argv } => {
+                    self.dialog = None;
+                    self.run(&tag, argv);
+                }
+            }
+            return true;
+        }
+        if self.tab_typing() {
+            return self.tab_key(key);
+        }
         match key {
             Key::Tab => self.cycle(1),
             Key::BackTab => self.cycle(-1),
@@ -111,9 +243,29 @@ impl App {
             }
             Key::Char('?') => self.help = true,
             Key::Char('q') | Key::Ctrl('c') => self.quit = true,
-            _ => return false,
+            key => return self.tab_key(key),
         }
         true
+    }
+
+    fn tab_typing(&self) -> bool {
+        match self.tab {
+            Tab::Agents => self.agents.typing(),
+            _ => false,
+        }
+    }
+
+    fn page(&self) -> usize {
+        (self.h as usize).saturating_sub(12).max(1)
+    }
+
+    fn tab_key(&mut self, key: Key) -> bool {
+        let page = self.page();
+        let action = match self.tab {
+            Tab::Agents => self.agents.key(&key, page),
+            _ => Action::None,
+        };
+        self.act(action)
     }
 
     /// Draw the whole screen. Returns the buffer and the cursor, if shown.
@@ -130,8 +282,13 @@ impl App {
         let body = Rect::new(0, 1, self.w, self.h - 2);
         let cursor = self.draw_body(&mut buf, body);
         self.draw_footer(&mut buf);
+        let mut cursor = cursor;
+        if let Some(d) = &self.dialog {
+            cursor = d.draw(&mut buf, self.opts.ascii);
+        }
         if self.help {
             self.draw_help(&mut buf);
+            cursor = None;
         }
         (buf, cursor)
     }
@@ -144,25 +301,79 @@ impl App {
         x += buf.put(x, 0, if self.opts.ascii { "|" } else { "│" }, theme::bar_dim(), 1);
         x += 1;
         for tab in self.tabs() {
-            let label = tab.label();
+            let mut label = tab.label().to_string();
+            let mut badge = String::new();
+            if tab == Tab::Agents && self.agents.up {
+                label = format!("{label} {}", self.agents.panes.len());
+                let waiting = self.agents.waiting_count();
+                if waiting > 0 {
+                    badge = format!("{}{waiting}", theme::State::Waiting.glyph(self.opts.ascii));
+                }
+            }
             if tab == self.tab {
-                let text = format!(" {} {} ", if self.opts.ascii { '>' } else { '▸' }, label);
+                let text = format!(" {} {label}{}{badge} ", if self.opts.ascii { '>' } else { '▸' }, if badge.is_empty() { "" } else { " " });
                 x += buf.put(x, 0, &text, theme::focus_block(), self.w - x);
             } else {
-                x += buf.put(x, 0, &format!(" {label} "), theme::bar(), self.w - x);
+                x += buf.put(x, 0, &format!(" {label}"), theme::bar(), self.w - x);
+                if !badge.is_empty() {
+                    x += buf.put(x, 0, &format!(" {badge}"), Style::new(theme::WAITING, theme::BAR).bold(), self.w - x);
+                }
+                x += buf.put(x, 0, " ", theme::bar(), 1);
             }
             x += 1;
+        }
+        let (word, color) = if !self.agents.loaded {
+            ("connecting", theme::DIM)
+        } else if !self.agents.up {
+            ("stopped", theme::EXITED)
+        } else if self.outdated {
+            ("update ready", theme::WAITING)
+        } else {
+            ("running", theme::DONE)
+        };
+        let dot = if self.opts.ascii { "*" } else { "●" };
+        let sw = (7 + 1 + 1 + word.len() + 1) as u16;
+        if self.w > x + sw + 1 {
+            let mut sx = self.w - sw;
+            sx += buf.put(sx, 0, "daemon ", theme::bar_dim(), 7);
+            sx += buf.put(sx, 0, dot, Style::new(color, theme::BAR), 1);
+            buf.put(sx, 0, &format!(" {word} "), theme::bar(), sw);
         }
     }
 
     fn draw_body(&mut self, buf: &mut Buffer, body: Rect) -> Option<(u16, u16)> {
-        ui::draw_box(buf, body, &self.tab.label().to_uppercase(), true, self.opts.ascii);
-        buf.put(body.x + 2, body.y + 1, "nothing here yet", theme::dim(), body.w.saturating_sub(4));
-        None
+        let ascii = self.opts.ascii;
+        match self.tab {
+            Tab::Agents => {
+                let (l, r) = agents::Agents::layout(body);
+                self.agents.draw_list(buf, l, ascii);
+                self.draw_preview(buf, r);
+                None
+            }
+            _ => {
+                ui::draw_box(buf, body, &self.tab.label().to_uppercase(), true, ascii);
+                buf.put(body.x + 2, body.y + 1, "nothing here yet", theme::dim(), body.w.saturating_sub(4));
+                None
+            }
+        }
+    }
+
+    fn draw_preview(&self, buf: &mut Buffer, r: Rect) {
+        let focused = self.agents.focus_preview;
+        let Some(p) = self.agents.selected() else {
+            ui::draw_box(buf, r, "PREVIEW", focused, self.opts.ascii);
+            return;
+        };
+        let st = agents::state_of(p);
+        let title = format!("{} · {} · {}", agents::name_of(p), st.word(), dialog::tilde(p["cwd"].as_str().unwrap_or("")));
+        ui::draw_box(buf, r, &ui::clip(&title, r.w.saturating_sub(6) as usize), focused, self.opts.ascii);
     }
 
     fn footer_items(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("Tab", "next tab"), ("?", "keys")]
+        match self.tab {
+            Tab::Agents => self.agents.footer(),
+            _ => vec![("Tab", "next tab"), ("?", "keys")],
+        }
     }
 
     fn draw_footer(&self, buf: &mut Buffer) {
@@ -177,6 +388,12 @@ impl App {
     }
 
     fn help_lines(&self) -> Vec<(&'static str, &'static str)> {
+        if self.tab == Tab::Agents {
+            let mut v = agents::Agents::help();
+            v.push(("Tab / Shift-Tab", "next / previous tab"));
+            v.push(("q", "quit; agents keep running"));
+            return v;
+        }
         vec![
             ("Tab / Shift-Tab", "next / previous tab"),
             ("1 2 3 4", "jump to a tab"),
@@ -239,12 +456,13 @@ pub fn run_main() -> i32 {
         eprintln!("birdd: could not set up the terminal: {err}");
         return 1;
     }
-    let code = event_loop(&mut app, wake);
+    let rx = app.connect();
+    let code = event_loop(&mut app, wake, &rx);
     term::leave();
     code
 }
 
-fn event_loop(app: &mut App, wake: i32) -> i32 {
+fn event_loop(app: &mut App, wake: i32, rx: &Receiver<data::Msg>) -> i32 {
     let mut dec = Decoder::default();
     let mut renderer = Renderer::new(ColorMode::detect());
     let mut cursor_was = None;
@@ -259,6 +477,14 @@ fn event_loop(app: &mut App, wake: i32) -> i32 {
             app.w = w;
             app.h = h;
             renderer.invalidate();
+            dirty = true;
+        }
+        while let Ok(msg) = rx.try_recv() {
+            app.on_msg(msg);
+            dirty = true;
+        }
+        if let Some((name, observe)) = app.attach.take() {
+            app.toast(format!("attach {name}{}: not available yet", if observe { " (observe)" } else { "" }), false);
             dirty = true;
         }
         if dirty {
