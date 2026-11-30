@@ -329,7 +329,7 @@ impl Commands {
     }
 }
 
-fn wrap(text: &str, w: usize) -> Vec<String> {
+pub fn wrap(text: &str, w: usize) -> Vec<String> {
     if w == 0 {
         return vec![];
     }

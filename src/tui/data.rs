@@ -32,6 +32,30 @@ pub struct Snapshot {
     pub pending: Vec<Value>,
     pub settings: Value,
     pub outdated: bool,
+    /// `bird harness list --json` entries, with `available`.
+    pub harnesses: Vec<Value>,
+    /// Newest-first inbox entries, acked, latest, kept (when the inbox is on).
+    pub inbox: Option<(Vec<Value>, u64, u64, usize)>,
+}
+
+/// The harness list as `bird harness list --json` shows it.
+pub fn harnesses() -> Vec<Value> {
+    let path = std::env::var("PATH").ok();
+    let shell = std::env::var("SHELL").ok();
+    crate::harness::load()
+        .unwrap_or_else(|_| crate::harness::defaults())
+        .iter()
+        .map(|h| {
+            let mut v = h.to_json();
+            v["available"] = json!(h.available(path.as_deref(), shell.as_deref()));
+            v
+        })
+        .collect()
+}
+
+fn local(settings: Value) -> Snapshot {
+    let inbox = (settings.pointer("/inbox/enabled") == Some(&Value::Bool(true))).then(|| super::inboxtab::load(500));
+    Snapshot { settings, harnesses: harnesses(), inbox, ..Default::default() }
 }
 
 #[derive(Clone, Debug)]
@@ -101,7 +125,7 @@ pub fn start(tx: Sender<Msg>) -> Fetcher {
             let settings = settings();
             let enabled = settings["enabled"] == true;
             let Some(rt) = rt.clone() else {
-                send(&tx, Msg::Snapshot(Snapshot { settings, ..Default::default() }));
+                send(&tx, Msg::Snapshot(local(settings)));
                 std::thread::sleep(Duration::from_secs(2));
                 continue;
             };
@@ -112,7 +136,7 @@ pub fn start(tx: Sender<Msg>) -> Fetcher {
                 hello = client::try_hello(&rt);
             }
             let Ok(hello) = hello else {
-                send(&tx, Msg::Snapshot(Snapshot { settings, ..Default::default() }));
+                send(&tx, Msg::Snapshot(local(settings)));
                 cursor.clear();
                 wait(&r, &s, 1000);
                 continue;
@@ -136,7 +160,10 @@ pub fn start(tx: Sender<Msg>) -> Fetcher {
                     .ok()
                     .and_then(|v| v["pending"].as_array().cloned())
                     .unwrap_or_default();
-                let snap = Snapshot { panes, pending, settings, outdated: outdated(&hello) };
+                let mut snap = local(settings);
+                snap.panes = panes;
+                snap.pending = pending;
+                snap.outdated = outdated(&hello);
                 if !send(&tx, Msg::Snapshot(snap)) {
                     return;
                 }
