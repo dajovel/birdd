@@ -23,7 +23,9 @@ question or permission prompt needs an answer), `exited`, `starting`,
 bird agents --json                       # [{"name","agent","state","cwd"}]
 bird state NAME --json                   # {"name","agent","state","cursor"} + "question" while waiting
 bird prompt NAME "text" --wait --until idle --timeout 25s --json
-bird reply NAME --json                   # {"name","state","reply"}: answer to the last prompt
+bird prompt NAME "text" --json           # {"bytes","turn"}: the turn id this prompt started
+bird wait NAME --turn N --timeout 25s --json      # until turn N is over (or a question, or exit)
+bird reply NAME --json                   # {"name","state","reply","turn"}: answer to the last prompt
 bird read NAME --since LINE --json       # {"from","cursor","lines"}: only lines from LINE on
 bird pending --json                      # [{"name","agent","question":{"id","text","options":[[1,"Allow"],...],...}}]
 bird answer NAME 1 --question ID --wait --until idle --json   # or a label: yes, no, allow, deny, Red
@@ -85,6 +87,17 @@ only when `multi` is true. A free-text field is answered with
 dropped), never by its key. The answer reply has `advanced`: true when the
 question left the screen or changed; false (with `warning`) means it is
 still up, so read it again before answering again.
+
+Turns: every `bird prompt` starts a turn and returns its id (`"turn": N`);
+`bird answer` continues the open turn (or starts one) and returns it too.
+`bird state`, `bird reply`, `bird get`, `wait --turn N`, and the `done`
+inbox entry and webhook all carry
+`"turn": {"id","kind","done","done_by","started_ms","done_ms"}` (inbox
+entries: `"turn": N, "done_by"`). `done_by` says how the end was known:
+`hook` (the agent's own hook confirmed it: see `bird hooks`), `screen`
+(guessed from a screen that went still), or `exited`. `prompt --wait` and
+`answer --wait` wait for their own turn to end, so an early still screen
+before the agent starts is not taken for the answer.
 
 Rules the daemon enforces:
 
@@ -310,12 +323,31 @@ bird remove NAME
 ## Hooks
 
 ```
+bird hooks status [--json]       # per agent: on/off and health
+bird hooks on claude             # or codex, grok: ask the user first
+bird hooks off claude            # removes only Bird's entries
 bird hook claude
 bird hook codex
+bird hook grok
 bird hooks print claude
 bird hooks install claude --dir PATH
 bird hooks uninstall claude --dir PATH
 ```
+
+Hooks are off by default, per agent. `bird hooks on KIND` adds Bird's
+entries to the agent's own config, keeping a backup: Claude
+`$CLAUDE_CONFIG_DIR/settings.json` (`~/.claude`), Codex
+`$CODEX_HOME/hooks.json` (`~/.codex`), Grok `$GROK_HOME/hooks/bird.json`
+(`~/.grok`, a file of Bird's own). `bird hooks off KIND` removes only
+Bird's entries (from any Bird path) and keeps everything else; Grok's file
+is deleted when nothing else is in it. Only run `on` when the user asked:
+it edits the agent's settings. With hooks on, turns end `done_by: hook`.
+The app's Config tab has one switch per agent (it asks first).
+`bird hooks status` health: `off`, `ok` (this daemon heard a hook that
+matched a pane), `no_events_yet` (on, nothing heard since birdd started:
+start or prompt that agent; Codex may ask once to trust the hook, or need
+`features.hooks` on), `partial` (some events missing: off, then on),
+`no_pane_matched` (heard, but not from a Bird pane), `daemon_stopped`.
 
 `bird hook` reads one JSON payload from stdin. It keeps the event name, session id, cwd, notification type, and tool name. It exits 0 and prints nothing. It does not start `birdd`. If the socket is down it appends one spool line and still exits 0. Do not put secrets or prompt text in hook payloads. Bird drops those fields and does not log them.
 

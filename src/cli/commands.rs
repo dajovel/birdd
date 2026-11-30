@@ -455,13 +455,21 @@ pub(super) static COMMANDS: &[CommandDef] = &[
     CommandDef {
         name: "hooks",
         aliases: &[],
-        usage: &["hooks print|install|uninstall <claude|codex> [--dir PATH]"],
-        purpose: "Print, install, or uninstall the agent hook config. install and uninstall need --dir and write a backup.",
-        args: &[("print|install|uninstall", "what to do"), ("<claude|codex>", "which agent"), ("--dir PATH", "the directory to edit")],
-        output: "text",
-        example: "bird hooks print claude",
+        usage: &[
+            "hooks status [claude|codex|grok] [--json]",
+            "hooks on|off <claude|codex|grok> [--dir PATH] [--json]",
+            "hooks print|install|uninstall <claude|codex|grok> [--dir PATH]",
+        ],
+        purpose: "Agent hooks: off by default. on adds Bird's entries to the agent's own config (~/.claude/settings.json, ~/.codex/hooks.json, ~/.grok/hooks/bird.json) with a backup; off removes only Bird's entries. With hooks a finished turn is confirmed (done_by hook), not guessed from the screen. status shows health: off, ok, no_events_yet, partial, no_pane_matched, daemon_stopped.",
+        args: &[
+            ("status|on|off", "show, add, or remove Bird's hooks"),
+            ("<claude|codex|grok>", "which agent"),
+            ("--dir PATH", "the agent's config directory (default: $CLAUDE_CONFIG_DIR or ~/.claude, $CODEX_HOME or ~/.codex, $GROK_HOME or ~/.grok)"),
+        ],
+        output: "status: [{\"kind\",\"on\",\"health\",\"missing\",\"file\",\"last_event\",\"last_event_ms\"}]; on|off: {\"kind\",\"on\",\"changed\",\"file\",\"backup\"}",
+        example: "bird hooks status --json",
         ask_first: true,
-        run: |c| cmd_hooks(c.args),
+        run: |c| cmd_hooks(c.args, c.json),
     },
     CommandDef {
         name: "daemon",

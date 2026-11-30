@@ -45,6 +45,7 @@ impl Guard {
         // Agent records birdd reads for session ids: never the real ones.
         cmd.env("CLAUDE_CONFIG_DIR", self.base.join("claude-home"));
         cmd.env("GROK_HOME", self.base.join("grok-home"));
+        cmd.env("CODEX_HOME", self.base.join("codex-home"));
         if let Some(ms) = self.keep_ms {
             cmd.env("BIRD_EXITED_KEEP_MS", ms.to_string());
         }
@@ -730,6 +731,7 @@ impl Guard {
             .env("XDG_DATA_HOME", self.base.join("data"))
             .env("CLAUDE_CONFIG_DIR", self.base.join("claude-home"))
             .env("GROK_HOME", self.base.join("grok-home"))
+            .env("CODEX_HOME", self.base.join("codex-home"))
             .env_remove("BIRD_EXITED_KEEP_MS")
             .env_remove("HERD_RUNTIME_DIR");
         cmd.output().unwrap()
@@ -1523,4 +1525,104 @@ fn named_keys_cover_letters_digits_and_navigation() {
     assert!(!bad.status.success());
     let ok = guard.zsh_json("keys k a 7 Space PageUp S-Tab C-l --json");
     assert_eq!(ok["bytes"], 1 + 1 + 1 + 4 + 3 + 1, "{ok}");
+}
+
+/// Turns: a prompt returns a turn id; state, wait --turn, reply, and the
+/// done inbox entry all name it, and a screen-judged end says `screen`.
+#[test]
+fn a_prompt_returns_a_turn_that_wait_reply_and_done_reference() {
+    let guard = Guard::new(None);
+    must(guard.run(&["inbox", "on"]));
+    let (ctl, inbox) = scripted_claude(&guard, "tc");
+    wait_state(&guard, "tc", "idle");
+    let sent = guard.zsh_json("prompt tc 'count to 2' --json");
+    assert_eq!(sent["turn"], 1, "{sent}");
+    wait_inbox(&inbox, "count to 2");
+    let st = guard.zsh_json("state tc --json");
+    assert_eq!(st["turn"]["id"], 1, "{st}");
+    assert_eq!(st["turn"]["done"], false, "{st}");
+    let waiter = {
+        let (bird, base) = (guard.bird.clone(), guard.base.clone());
+        std::thread::spawn(move || {
+            let g = Guard { bird, base, keep_ms: None };
+            let out = g.zsh("wait tc --turn 1 --timeout 20s --json");
+            std::mem::forget(g);
+            out
+        })
+    };
+    for glyph in ["✶", "✻", "✽", "✶"] {
+        fs::write(&ctl, format!("❯ count to 2\n\n{glyph} Pondering…\n\n────────\n❯ \n────────")).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    fs::write(&ctl, "❯ count to 2\n\n⏺ 1, 2\n\n✻ Brewed for 2s · done 8:33 AM\n\n────────────────────────────────────────\n❯ \n────────────────────────────────────────\n  ? for shortcuts").unwrap();
+    let out = waiter.join().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", explain(&out)));
+    assert_eq!(v["state"], "idle", "{v}");
+    assert!(v.get("timed_out").is_none(), "{v}");
+    assert_eq!(v["turn"]["id"], 1, "{v}");
+    assert_eq!(v["turn"]["done"], true, "{v}");
+    assert_eq!(v["turn"]["done_by"], "screen", "no hook: a guess from the screen");
+    assert_eq!(v["reply"], "1, 2", "{v}");
+    let reply = guard.zsh_json("reply tc --json");
+    assert_eq!(reply["turn"]["id"], 1, "{reply}");
+    // The done inbox entry names the turn and how its end was known.
+    wait_for("done entry", Duration::from_secs(10), || {
+        let got = guard.zsh_json("inbox --since 0 --json");
+        let done = got["entries"].as_array().and_then(|e| e.iter().find(|x| x["kind"] == "done").cloned());
+        match done {
+            Some(d) if d["turn"] == 1 && d["done_by"] == "screen" => None,
+            other => Some(format!("{other:?}")),
+        }
+    });
+    let next = guard.zsh_json("prompt tc 'again' --json");
+    assert_eq!(next["turn"], 2, "{next}");
+}
+
+/// Hooks are off by default and switch per agent; off removes only Bird's
+/// entries; status reports health from the last hook the daemon heard.
+#[test]
+fn hooks_switch_per_agent_and_report_health() {
+    let guard = Guard::new(None);
+    must(guard.run(&["run", "h", "--", "/bin/sh", "-c", "sleep 30"]));
+    let st = guard.zsh_json("hooks status --json");
+    assert_eq!(st.as_array().unwrap().len(), 3, "{st}");
+    for item in st.as_array().unwrap() {
+        assert_eq!(item["on"], false, "off by default: {item}");
+        assert_eq!(item["health"], "off", "{item}");
+    }
+    // Someone else's settings survive on and off.
+    let claude = guard.base.join("claude-home");
+    fs::create_dir_all(&claude).unwrap();
+    fs::write(claude.join("settings.json"), r#"{"model":"keep-me","hooks":{"Stop":[{"hooks":[{"type":"command","command":"say done"}]}]}}"#).unwrap();
+    let on = guard.zsh_json("hooks on claude --json");
+    assert_eq!(on["on"], true, "{on}");
+    assert_eq!(on["changed"], true, "{on}");
+    assert!(on["backup"].is_string(), "{on}");
+    let on_grok = guard.zsh_json("hooks on grok --json");
+    assert_eq!(on_grok["on"], true, "{on_grok}");
+    assert!(guard.base.join("grok-home/hooks/bird.json").is_file());
+    let st = guard.zsh_json("hooks status claude --json");
+    assert_eq!(st[0]["health"], "no_events_yet", "{st}");
+    // A grok hook arrives (from outside any pane): health says so.
+    let mut hook = guard.command();
+    hook.args(["hook", "grok"]).stdin(Stdio::piped()).stdout(Stdio::null());
+    let mut child = hook.spawn().unwrap();
+    use std::io::Write as _;
+    child.stdin.take().unwrap().write_all(br#"{"hook_event_name":"SessionStart","session_id":"s1","cwd":"/tmp"}"#).unwrap();
+    child.wait().unwrap();
+    let st = guard.zsh_json("hooks status grok --json");
+    assert_eq!(st[0]["last_event"], "SessionStart", "{st}");
+    assert_eq!(st[0]["health"], "no_pane_matched", "{st}");
+    // Off: only Bird's entries go; grok's own file is removed.
+    let off = guard.zsh_json("hooks off claude --json");
+    assert_eq!(off["on"], false, "{off}");
+    let after: Value = serde_json::from_str(&fs::read_to_string(claude.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(after["model"], "keep-me");
+    assert_eq!(after["hooks"]["Stop"][0]["hooks"][0]["command"], "say done");
+    assert_eq!(after["hooks"].as_object().unwrap().len(), 1, "{after}");
+    guard.zsh_json("hooks off grok --json");
+    assert!(!guard.base.join("grok-home/hooks/bird.json").exists());
+    let again = guard.zsh_json("hooks off grok --json");
+    assert_eq!(again["changed"], false, "{again}");
+    assert!(!guard.base.join("codex-home/hooks.json").exists(), "codex untouched");
 }

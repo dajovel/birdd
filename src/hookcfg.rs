@@ -32,10 +32,26 @@ const CODEX_EVENTS: &[&str] = &[
     "SessionEnd",
 ];
 
+/// Grok reads Claude-style hook files from `$GROK_HOME/hooks/*.json`;
+/// Bird's is `hooks/bird.json`, a file of its own.
+const GROK_EVENTS: &[&str] = &[
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "Notification",
+    "Stop",
+    "SessionEnd",
+];
+
+/// The agents Bird can install hooks for.
+pub const KINDS: &[&str] = &["claude", "codex", "grok"];
+
 pub fn events_for(kind: &str) -> Option<&'static [&'static str]> {
     match kind {
         "claude" => Some(CLAUDE_EVENTS),
         "codex" => Some(CODEX_EVENTS),
+        "grok" => Some(GROK_EVENTS),
         _ => None,
     }
 }
@@ -44,7 +60,78 @@ pub fn config_file(dir: &Path, kind: &str) -> Option<PathBuf> {
     match kind {
         "claude" => Some(dir.join("settings.json")),
         "codex" => Some(dir.join("hooks.json")),
+        "grok" => Some(dir.join("hooks").join("bird.json")),
         _ => None,
+    }
+}
+
+/// The agent's own config directory: `$CLAUDE_CONFIG_DIR` or `~/.claude`,
+/// `$CODEX_HOME` or `~/.codex`, `$GROK_HOME` or `~/.grok`.
+pub fn default_dir(kind: &str) -> Option<PathBuf> {
+    let var = match kind {
+        "claude" => "CLAUDE_CONFIG_DIR",
+        "codex" => "CODEX_HOME",
+        "grok" => "GROK_HOME",
+        _ => return None,
+    };
+    if let Some(v) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(v));
+    }
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+    Some(PathBuf::from(home).join(format!(".{kind}")))
+}
+
+/// Which of Bird's hook events are in the agent's config: `{"on",
+/// "missing", "file"}`. `on` is true when any Bird entry for this agent is
+/// there; `missing` lists the events without one.
+pub fn status(dir: &Path, kind: &str) -> Value {
+    let Some(events) = events_for(kind) else {
+        return Value::Null;
+    };
+    let path = config_file(dir, kind).unwrap();
+    let root: Value = match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() => read_nofollow(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null),
+        _ => Value::Null,
+    };
+    let has = |event: &str| root.pointer(&format!("/hooks/{event}")).is_some_and(|v| has_bird(v, kind));
+    let missing: Vec<&str> = events.iter().copied().filter(|e| !has(e)).collect();
+    json!({
+        "on": missing.len() < events.len(),
+        "missing": missing,
+        "file": path.display().to_string(),
+    })
+}
+
+/// A Bird hook command for `kind`: a program named `bird` (any path,
+/// quoted or not) followed by `hook KIND`. Entries from an older Bird path
+/// count too, so `off` removes them and `on` replaces them.
+fn is_bird_command(command: &str, kind: &str) -> bool {
+    let command = command.trim();
+    let (program, rest) = if let Some(quoted) = command.strip_prefix('\'') {
+        match quoted.find('\'') {
+            Some(end) => (&quoted[..end], &quoted[end + 1..]),
+            None => return false,
+        }
+    } else {
+        match command.split_once(' ') {
+            Some((p, r)) => (p, r),
+            None => return false,
+        }
+    };
+    Path::new(program).file_name().is_some_and(|n| n == "bird") && rest.trim() == format!("hook {kind}")
+}
+
+fn has_bird(value: &Value, kind: &str) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(|item| has_bird(item, kind)),
+        Value::Object(map) => {
+            map.get("command").and_then(|v| v.as_str()).is_some_and(|c| is_bird_command(c, kind))
+                || map.values().any(|item| has_bird(item, kind))
+        }
+        _ => false,
     }
 }
 
@@ -54,7 +141,7 @@ pub fn command_line(exe: &Path, kind: &str) -> String {
 
 pub fn snippet(exe: &Path, kind: &str) -> Result<String, BirdError> {
     let events = events_for(kind).ok_or_else(|| {
-        BirdError::new(code::INVALID_REQUEST, "hook kind must be claude or codex")
+        BirdError::new(code::INVALID_REQUEST, "hook kind must be claude, codex or grok")
     })?;
     let command = command_line(exe, kind);
     let mut hooks = serde_json::Map::new();
@@ -82,9 +169,14 @@ pub fn uninstall(dir: &Path, exe: &Path, kind: &str) -> Result<String, BirdError
 
 fn mutate(dir: &Path, exe: &Path, kind: &str, add: bool) -> Result<String, BirdError> {
     let events = events_for(kind).ok_or_else(|| {
-        BirdError::new(code::INVALID_REQUEST, "hook kind must be claude or codex")
+        BirdError::new(code::INVALID_REQUEST, "hook kind must be claude, codex or grok")
     })?;
     let path = config_file(dir, kind).unwrap();
+    if add {
+        if let Some(parent) = path.parent().filter(|p| !p.exists()) {
+            fs::create_dir_all(parent).map_err(|_| BirdError::new(code::UNAVAILABLE, "could not create the hook config directory"))?;
+        }
+    }
     let existing = fs::symlink_metadata(&path).ok();
     if let Some(meta) = &existing {
         if meta.file_type().is_symlink() {
@@ -118,13 +210,22 @@ fn mutate(dir: &Path, exe: &Path, kind: &str, add: bool) -> Result<String, BirdE
             "hook config is not an object",
         ));
     }
-    let changed = if add {
-        merge_in(&mut root, events, &command)
-    } else {
-        merge_out(&mut root, &command)
-    };
-    if !changed {
+    let original = root.clone();
+    // Bird entries from another Bird path are replaced (on) or removed (off).
+    merge_out(&mut root, kind);
+    if add {
+        merge_in(&mut root, events, &command);
+    }
+    if root == original {
         return Ok(format!("unchanged: {}", path.display()));
+    }
+    // Grok's file is Bird's own: off with nothing else in it removes it.
+    if !add && kind == "grok" {
+        let empty = root.as_object().is_some_and(|o| o.iter().all(|(k, v)| k == "hooks" && v.as_object().is_some_and(|h| h.is_empty())));
+        if empty {
+            fs::remove_file(&path).map_err(|_| BirdError::new(code::UNAVAILABLE, "could not remove the hook file"))?;
+            return Ok(format!("removed: {}", path.display()));
+        }
     }
     // Keep an already-private mode; anything looser becomes 0600.
     let final_mode = existing
@@ -255,9 +356,10 @@ fn merge_in(root: &mut Value, events: &[&str], command: &str) -> bool {
     changed
 }
 
-/// Remove only Bird's own command entries. A group that held other hooks
-/// keeps them; a group (or event list) that ends up empty is dropped.
-fn merge_out(root: &mut Value, command: &str) -> bool {
+/// Remove only Bird's own command entries for `kind`. A group that held
+/// other hooks keeps them; a group (or event list) that ends up empty is
+/// dropped.
+fn merge_out(root: &mut Value, kind: &str) -> bool {
     let Some(hooks) = root.get_mut("hooks").and_then(|v| v.as_object_mut()) else {
         return false;
     };
@@ -270,12 +372,12 @@ fn merge_out(root: &mut Value, command: &str) -> bool {
         let before = groups.len();
         let mut inner_changed = false;
         groups.retain_mut(|group| {
-            if is_our_entry(group, command) {
+            if is_our_entry(group, kind) {
                 return false;
             }
             if let Some(inner) = group.get_mut("hooks").and_then(|v| v.as_array_mut()) {
                 let n = inner.len();
-                inner.retain(|entry| !is_our_entry(entry, command));
+                inner.retain(|entry| !is_our_entry(entry, kind));
                 if inner.len() != n {
                     inner_changed = true;
                     if inner.is_empty() {
@@ -298,8 +400,8 @@ fn merge_out(root: &mut Value, command: &str) -> bool {
     changed
 }
 
-fn is_our_entry(value: &Value, command: &str) -> bool {
-    value.get("command").and_then(|v| v.as_str()) == Some(command)
+fn is_our_entry(value: &Value, kind: &str) -> bool {
+    value.get("command").and_then(|v| v.as_str()).is_some_and(|c| is_bird_command(c, kind))
 }
 
 fn contains_command(value: &Value, command: &str) -> bool {
@@ -353,6 +455,52 @@ mod tests {
         let after = fs::read_to_string(dir.join("settings.json")).unwrap();
         assert!(!after.contains("hook claude"), "{after}");
         assert!(dir.join("settings.json.bird-bak").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grok_gets_its_own_file_and_off_removes_only_ours() {
+        let dir = scratch("grok");
+        let exe = Path::new("/opt/bird/bird");
+        // Another tool's grok hook file is never touched.
+        fs::create_dir_all(dir.join("hooks")).unwrap();
+        fs::write(dir.join("hooks/other.json"), "{\"hooks\":{}}").unwrap();
+        assert_eq!(status(&dir, "grok")["on"], false);
+        install(&dir, exe, "grok").unwrap();
+        let st = status(&dir, "grok");
+        assert_eq!(st["on"], true, "{st}");
+        assert_eq!(st["missing"], json!([]), "{st}");
+        assert!(fs::read_to_string(dir.join("hooks/bird.json")).unwrap().contains("hook grok"));
+        let off = uninstall(&dir, exe, "grok").unwrap();
+        assert!(off.starts_with("removed"), "{off}");
+        assert!(!dir.join("hooks/bird.json").exists());
+        assert!(dir.join("hooks/other.json").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn off_removes_bird_entries_from_any_path_and_keeps_the_rest() {
+        let dir = scratch("paths");
+        let settings = dir.join("settings.json");
+        fs::write(
+            &settings,
+            r#"{"model":"x","hooks":{"Stop":[{"hooks":[{"type":"command","command":"'/old place/bird' hook claude"},{"type":"command","command":"say done"}]}],"PreToolUse":[{"hooks":[{"type":"command","command":"/usr/local/bin/bird hook claude"}]}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(status(&dir, "claude")["on"], true);
+        assert_eq!(status(&dir, "codex")["on"], false, "a claude entry is not a codex one");
+        install(&dir, Path::new("/opt/bird/bird"), "claude").unwrap();
+        let text = fs::read_to_string(&settings).unwrap();
+        assert!(!text.contains("old place") && !text.contains("/usr/local/bin/bird"), "older paths replaced: {text}");
+        assert_eq!(status(&dir, "claude")["missing"], json!([]));
+        uninstall(&dir, Path::new("/somewhere/else/bird"), "claude").unwrap();
+        let after: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(after["model"], "x");
+        assert_eq!(after["hooks"]["Stop"][0]["hooks"], json!([{"type":"command","command":"say done"}]));
+        assert!(after["hooks"].get("PreToolUse").is_none());
+        assert_eq!(status(&dir, "claude")["on"], false);
+        assert!(!is_bird_command("notbird hook claude", "claude"));
+        assert!(!is_bird_command("/x/bird hook claude --more", "claude"));
         let _ = fs::remove_dir_all(&dir);
     }
 

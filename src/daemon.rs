@@ -149,6 +149,85 @@ struct Meta {
     /// kept in memory only) and the line it was typed on: `pane.reply`
     /// returns what came after it.
     last_prompt: Option<(String, u64)>,
+    /// The current turn: started by a prompt or an answer through Bird.
+    turn: Turn,
+}
+
+/// One turn of an agent: what started it, and how its end was known.
+#[derive(Clone, Debug, Default)]
+struct Turn {
+    /// 0 until the first prompt or answer; rises by one per turn.
+    id: u64,
+    kind: &'static str,
+    started_ms: u64,
+    /// The agent was seen working or waiting since the turn (re)started.
+    busy_seen: bool,
+    /// The hook completion count when the turn (re)started.
+    start_completion: u64,
+    /// How the end was known: `hook` (confirmed by the agent's own hook),
+    /// `screen` (guessed from a still screen), or `exited`; and when.
+    done: Option<(&'static str, u64)>,
+}
+
+fn turn_json(t: &Turn) -> Value {
+    if t.id == 0 {
+        return Value::Null;
+    }
+    json!({
+        "id": t.id,
+        "kind": t.kind,
+        "started_ms": t.started_ms,
+        "done": t.done.is_some(),
+        "done_by": t.done.map(|(by, _)| by),
+        "done_ms": t.done.map(|(_, ms)| ms),
+    })
+}
+
+/// A prompt starts a new turn. An answer continues the open turn (the
+/// agent asked mid-turn), or starts one when none is open.
+fn start_turn(meta: &mut Meta, kind: &'static str) -> u64 {
+    let open = meta.turn.id > 0 && meta.turn.done.is_none();
+    if !(kind == "answer" && open) {
+        meta.turn.id += 1;
+        meta.turn.kind = kind;
+        meta.turn.done = None;
+    }
+    meta.turn.started_ms = unix_ms();
+    meta.turn.busy_seen = false;
+    meta.turn.start_completion = meta.status.completion_id;
+    meta.turn.id
+}
+
+/// Settle the open turn from what the pane shows now: done once the agent
+/// is idle again after it was seen busy (or a hook completion arrived, or
+/// the screen changed and went still), labelled `hook` when the agent's
+/// own hook says so, else `screen`.
+fn update_turn(meta: &mut Meta) {
+    if meta.turn.id == 0 || meta.turn.done.is_some() {
+        return;
+    }
+    let state = bot_state(meta);
+    if matches!(state, "working" | "waiting") {
+        meta.turn.busy_seen = true;
+        return;
+    }
+    let now = unix_ms();
+    let hook_done = meta.status.completion_id > meta.turn.start_completion;
+    let moved = meta.last_change_ms > meta.turn.started_ms && now.saturating_sub(meta.turn.started_ms) > 3000;
+    if let Some(by) = turn_end(state, meta.turn.busy_seen, hook_done, moved, meta.status.source == Source::Hook) {
+        meta.turn.done = Some((by, now));
+    }
+}
+
+/// How a turn ended, if it has: `exited`; else idle after being seen busy
+/// (or after a hook completion, or a screen that changed and went still).
+/// `hook` only when the agent's own hook reported it.
+fn turn_end(state: &str, busy_seen: bool, hook_done: bool, moved: bool, hook_source: bool) -> Option<&'static str> {
+    match state {
+        "exited" => Some("exited"),
+        "idle" if hook_done || (busy_seen || moved) => Some(if hook_source || hook_done { "hook" } else { "screen" }),
+        _ => None,
+    }
 }
 
 /// Reap state. Signalling and reaping both happen under this lock, so a
@@ -213,6 +292,9 @@ struct Server {
     events: Mutex<Events>,
     /// Feeds the webhook notifier thread (see `notify.rs`).
     notifier: Mutex<Option<mpsc::Sender<NotifyMsg>>>,
+    /// The last hook report per agent kind (event name, unix ms, whether
+    /// it matched a pane): `hooks.health`.
+    hook_seen: Mutex<HashMap<String, (String, u64, bool)>>,
 }
 
 /// Up to EVENTS_KEPT state changes, numbered from 1, and the last state
@@ -286,6 +368,7 @@ pub fn run() -> Result<(), BirdError> {
             last: HashMap::new(),
         }),
         notifier: Mutex::new(None),
+        hook_seen: Mutex::new(HashMap::new()),
     });
     let tx = spawn_notifier(Arc::clone(&server));
     *server.notifier.lock().unwrap_or_else(|e| e.into_inner()) = tx;
@@ -590,6 +673,7 @@ fn dispatch(server: &Arc<Server>, line: &str, peer: Option<i32>) -> (Value, bool
         "pane.restart" => restart_method(server, &params, false),
         "pane.resume" => restart_method(server, &params, true),
         "hook.report" => hook_report(server, &params, peer),
+        "hooks.health" => Ok(hooks_health(server)),
         "config.get" => Ok(crate::config::settings_json()),
         "pane.state" => pane_state(server, &params),
         "pane.lines" => pane_lines(server, &params),
@@ -836,6 +920,7 @@ fn new_meta(cwd: &str, argv: &[String], status: Status, start_sec: u64) -> Meta 
         background: false,
         session_checked: None,
         last_prompt: None,
+        turn: Turn::default(),
     }
 }
 
@@ -1225,6 +1310,7 @@ fn get_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
         "evidence": meta.status.source.as_str(),
         "completion_id": meta.status.completion_id,
         "acked_id": meta.status.acked_id,
+        "turn": turn_json(&meta.turn),
         "session_id": meta.status.session_id,
         "last_change_unix_ms": meta.last_change_ms,
         "exit_code": meta.exit_code,
@@ -1311,10 +1397,12 @@ fn prompt(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     if params.get("if_ready").and_then(|v| v.as_bool()).unwrap_or(false) {
         ready_for_prompt(&pane)?;
     }
+    let turn;
     {
         let line = lock_vt(&pane.vt).cursor_line();
         let mut meta = lock_meta(&pane.meta);
         meta.last_prompt = Some((text.chars().take(200).collect(), line));
+        turn = start_turn(&mut meta, "prompt");
         // A safe prompt starts a turn: say so now, so a second prompt or a
         // poll right after this one does not see the old `idle`. The screen
         // sampler settles it again (idle after the screen goes still).
@@ -1340,12 +1428,15 @@ fn prompt(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
         &[
             ("name", &pane.name()),
             ("bytes", &bytes.to_string()),
+            ("turn", &turn.to_string()),
         ],
     );
     if params.get("wait").and_then(|v| v.as_bool()).unwrap_or(false) {
-        return wait_on(&pane, params, Some("quiet"), Some(written_at));
+        let mut out = wait_on(&pane, params, Some("quiet"), Some(written_at))?;
+        out["turn"] = json!(turn);
+        return Ok(out);
     }
-    Ok(json!({"bytes": bytes}))
+    Ok(json!({"bytes": bytes, "turn": turn}))
 }
 
 fn send_keys(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
@@ -2314,6 +2405,9 @@ fn pane_state(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> 
         "state": state,
         "cursor": cursor,
     });
+    if meta.turn.id > 0 {
+        body["turn"] = turn_json(&meta.turn);
+    }
     drop(meta);
     if state == "waiting" {
         if let Some(q) = agentapi::question(&screen) {
@@ -2383,8 +2477,8 @@ fn pane_reply(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> 
     let reply = reply_of(&pane).ok_or_else(|| {
         BirdError::new(code::INVALID_REQUEST, "no prompt was sent to this pane through bird")
     })?;
-    let state = bot_state(&lock_meta(&pane.meta));
-    Ok(json!({"name": pane.name(), "state": state, "reply": reply}))
+    let meta = lock_meta(&pane.meta);
+    Ok(json!({"name": pane.name(), "state": bot_state(&meta), "reply": reply, "turn": turn_json(&meta.turn)}))
 }
 
 /// `pane.pending`: every agent waiting for an answer, with its question.
@@ -2436,7 +2530,8 @@ fn pane_answer(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError>
         )
     })?;
     let qid = q.id();
-    if let Some(want) = params.get("question").and_then(Value::as_str) {
+    let check_stale = params.get("question").and_then(Value::as_str);
+    if let Some(want) = check_stale {
         if want != qid {
             return Err(BirdError::new(
                 code::STALE_QUESTION,
@@ -2444,6 +2539,7 @@ fn pane_answer(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError>
             ));
         }
     }
+    let turn = start_turn(&mut lock_meta(&pane.meta), "answer");
     let same = |now: &[String]| agentapi::question(now).is_some_and(|a| a.id() == qid);
     let selected = |now: &[String]| agentapi::question(now).and_then(|a| a.selected().map(str::to_string));
     let mut entered = false;
@@ -2546,7 +2642,7 @@ fn pane_answer(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError>
         }
     }
     server.log.event("pane_answer", &[("name", &pane.name()), ("option", &chose.to_string()), ("advanced", if advanced { "true" } else { "false" })]);
-    let mut out = json!({"name": pane.name(), "question": qid, "chose": chose, "label": label, "enter": entered, "advanced": advanced});
+    let mut out = json!({"name": pane.name(), "question": qid, "chose": chose, "label": label, "enter": entered, "advanced": advanced, "turn": turn});
     if text.is_some() {
         out["text"] = json!(true);
     }
@@ -2559,6 +2655,9 @@ fn pane_answer(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError>
 /// Record state changes: called from the accept loop every SAMPLE_EVERY.
 fn watch_states(server: &Arc<Server>) {
     let panes: Vec<Arc<Pane>> = lock_map(&server.panes).values().cloned().collect();
+    for p in &panes {
+        update_turn(&mut lock_meta(&p.meta));
+    }
     let now: Vec<(String, String, &'static str)> = panes
         .iter()
         .map(|p| (p.id.clone(), p.name(), bot_state(&lock_meta(&p.meta))))
@@ -2834,7 +2933,17 @@ fn notify_body(
         body["text"] = json!(text);
     }
     if let Some(pane) = pane {
-        body["agent"] = json!(pane_agent(&lock_meta(&pane.meta)));
+        {
+            let meta = lock_meta(&pane.meta);
+            body["agent"] = json!(pane_agent(&meta));
+            body["turn"] = turn_json(&meta.turn);
+            if event == "done" {
+                // Confirmed by the agent's hook, or guessed from the screen.
+                body["done_by"] = json!(meta.turn.done.map(|(by, _)| by).unwrap_or(
+                    if meta.status.source == Source::Hook { "hook" } else { "screen" },
+                ));
+            }
+        }
         let (screen, top) = {
             let vt = lock_vt(&pane.vt);
             (vt.screen_lines(), vt.top_line())
@@ -2914,6 +3023,8 @@ fn inbox_record(
         "text": text,
         "question": body["question"],
         "cursor": body["cursor"],
+        "turn": body["turn"]["id"],
+        "done_by": body["done_by"],
     });
     let result = writer.as_mut()?.append(fields, unix_ms(), max_entries);
     match result {
@@ -3062,9 +3173,33 @@ fn hook_report(server: &Arc<Server>, params: &Value, peer: Option<i32>) -> Resul
         return Ok(json!({"applied": false}));
     };
     let Some(effect) = hooks::effect(&report) else {
+        note_hook(server, &report, false);
         return Ok(json!({"applied": false}));
     };
-    apply_report(server, &report, effect, peer.map(ancestry::ancestors).unwrap_or_default())
+    let out = apply_report(server, &report, effect, peer.map(ancestry::ancestors).unwrap_or_default());
+    let applied = out.as_ref().is_ok_and(|v| v["applied"] == true);
+    note_hook(server, &report, applied);
+    out
+}
+
+/// Remember the last hook report per agent kind, for `bird hooks status`.
+fn note_hook(server: &Arc<Server>, report: &Report, applied: bool) {
+    server
+        .hook_seen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(report.kind.clone(), (report.event.clone(), unix_ms(), applied));
+}
+
+/// `hooks.health`: per agent kind, the last hook event this daemon got
+/// (`{"event","ms","applied"}`), and when the daemon started.
+fn hooks_health(server: &Arc<Server>) -> Value {
+    let seen = server.hook_seen.lock().unwrap_or_else(|e| e.into_inner());
+    let mut kinds = serde_json::Map::new();
+    for (kind, (event, ms, applied)) in seen.iter() {
+        kinds.insert(kind.clone(), json!({"event": event, "ms": ms, "applied": applied}));
+    }
+    json!({"since_ms": server.started_ms, "kinds": kinds})
 }
 
 fn apply_report(
@@ -3598,6 +3733,23 @@ mod tests {
         assert_eq!(all, vec!["a".to_string(), "b".to_string()]);
     }
 }
+#[cfg(test)]
+mod turn_tests {
+    use super::turn_end;
+
+    #[test]
+    fn a_turn_ends_confirmed_by_a_hook_or_guessed_from_the_screen() {
+        assert_eq!(turn_end("idle", true, false, false, false), Some("screen"));
+        assert_eq!(turn_end("idle", true, false, false, true), Some("hook"));
+        assert_eq!(turn_end("idle", false, true, false, false), Some("hook"), "a hook completion");
+        assert_eq!(turn_end("idle", false, false, true, false), Some("screen"), "changed and went still");
+        assert_eq!(turn_end("idle", false, false, false, false), None, "the old idle before it started");
+        assert_eq!(turn_end("working", true, false, false, true), None);
+        assert_eq!(turn_end("waiting", true, false, false, false), None);
+        assert_eq!(turn_end("exited", false, false, false, false), Some("exited"));
+    }
+}
+
 #[cfg(test)]
 mod answer_tests {
     #[test]
