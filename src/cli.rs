@@ -1665,6 +1665,11 @@ fn daemon_outdated(pid: u32) -> bool {
     binary_newer(mtime, info.start_sec)
 }
 
+/// For the app: the birdd on disk is newer than the running daemon `pid`.
+pub fn daemon_is_outdated(pid: u32) -> bool {
+    daemon_outdated(pid)
+}
+
 const OUTDATED_NOTE: &str = "birdd on disk is newer than the running daemon; run `bird daemon restart` to load it (agents restart and resume where possible)";
 
 fn daemon_status(json_out: bool) -> Result<Outcome, BirdError> {

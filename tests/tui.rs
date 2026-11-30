@@ -313,3 +313,70 @@ fn bird_tui_opens_the_same_app() {
     let help = env.bird(&["help", "ui", "--json"]);
     assert!(String::from_utf8_lossy(&help.stdout).contains("\"name\":\"tui\""));
 }
+
+fn ok(out: &Output) -> &Output {
+    assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    out
+}
+
+const ASKS: &str = "printf 'Do you want to proceed?\\n\\xe2\\x9d\\xaf 1. Yes\\n  2. No\\n'; read x; echo got-$x; sleep 600";
+
+#[test]
+fn agents_tab_lists_answers_stops_renames_and_removes() {
+    let env = Env::new(true);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    assert!(t.wait_for("no agents yet", 5), "{}", t.screen());
+    ok(&env.bird(&["run", "w1", "--", "/bin/sh", "-c", ASKS]));
+    assert!(t.wait_for("◆ w1", 10), "{}", t.screen());
+    assert!(t.wait_for("Do you want to proceed?", 5), "{}", t.screen());
+    assert!(t.screen().contains("Agents 1 ◆1"), "{}", t.screen());
+
+    // Answer through the dialog.
+    t.send(b"a");
+    assert!(t.wait_for("ANSWER W1", 3) || t.wait_for("ANSWER w1", 1), "{}", t.screen());
+    assert!(t.screen().contains("runs: bird answer w1 1"), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("done: bird answer w1 1", 8), "{}", t.screen());
+    let read = env.bird(&["read", "w1"]);
+    assert!(String::from_utf8_lossy(&read.stdout).contains('1'));
+
+    // Stop: Enter on the default button (Cancel) does nothing.
+    t.send(b"s");
+    assert!(t.wait_for("runs: bird stop w1", 3), "{}", t.screen());
+    t.send(b"\r");
+    t.pump(500);
+    assert!(!t.screen().contains("runs: bird stop w1"));
+    let get = env.bird(&["get", "w1", "--json"]);
+    assert!(String::from_utf8_lossy(&get.stdout).contains("\"lifecycle\":\"running\""));
+    t.send(b"s");
+    assert!(t.wait_for("runs: bird stop w1", 3));
+    t.send(b"\x1b[D");
+    t.pump(100);
+    t.send(b"\r");
+    assert!(t.wait_for("exited", 8), "{}", t.screen());
+
+    // New agent: the harness picker comes from bird harness list.
+    t.send(b"n");
+    assert!(t.wait_for("NEW AGENT", 3), "{}", t.screen());
+    assert!(t.screen().contains("not on PATH"), "{}", t.screen());
+    t.send(b"\x1b");
+    t.pump(200);
+    assert!(!t.screen().contains("NEW AGENT"));
+
+    // Rename.
+    t.send(b"e");
+    assert!(t.wait_for("RENAME W1", 3) || t.screen().contains("Rename"), "{}", t.screen());
+    t.send(b"\x15w2\r");
+    assert!(t.wait_for("✕ w2", 8), "{}", t.screen());
+
+    // Remove (exited: one confirm).
+    t.send(b"x");
+    assert!(t.wait_for("runs: bird remove w2", 3), "{}", t.screen());
+    t.send(b"\x1b[D\r");
+    assert!(t.wait_for("no agents yet", 8), "{}", t.screen());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+    // The daemon keeps running after the app quits.
+    assert!(env.socket().exists());
+}
