@@ -218,9 +218,226 @@ pub fn passthrough(rt: &Path, name: &str, observe: bool, leader: u8, wake: i32) 
     Ok(end)
 }
 
+/// Bytes for the pane, adjusted to the modes it asked for: the host
+/// terminal stays in its normal modes during a rendered attach, so cursor
+/// keys become SS3 when the pane wants application cursor keys, and paste
+/// markers are dropped when the pane has not turned bracketed paste on.
+pub fn translate(bytes: &[u8], app_cursor: bool, paste: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        if !paste && (rest.starts_with(PASTE_ON) || rest.starts_with(PASTE_OFF)) {
+            i += PASTE_ON.len();
+            continue;
+        }
+        if app_cursor && rest.len() >= 3 && rest[0] == 0x1b && rest[1] == b'[' && b"ABCDHF".contains(&rest[2]) {
+            out.extend_from_slice(&[0x1b, b'O', rest[2]]);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Attach drawn by the app: the pane fills the window under a one-line top
+/// bar that names it and says how to leave. The pane is resized to that
+/// area (write mode). The host terminal's own modes never change.
+pub fn rendered(rt: &Path, name: &str, observe: bool, leader: u8, wake: i32, mode: super::render::ColorMode, ascii: bool) -> Result<End, String> {
+    use super::render::{Buffer, Rect, Renderer, Style};
+    use super::theme;
+    let (mut w, mut h) = term::size();
+    let area_rows = h.saturating_sub(1).max(1);
+    let mode_word = if observe { "observe" } else { "write" };
+    let mut params = json!({"name": name, "mode": mode_word});
+    if !observe {
+        params["cols"] = json!(w);
+        params["rows"] = json!(area_rows);
+    }
+    let (mut stream, rest, reply) = super::preview::handshake(rt, params)?;
+    let cols = reply["cols"].as_u64().unwrap_or(w as u64) as usize;
+    let rows = reply["rows"].as_u64().unwrap_or(area_rows as u64) as usize;
+    let mut vt = crate::vt::Vt::new(cols.max(1), rows.max(1));
+    vt.feed(&rest);
+    let _ = stream.set_nonblocking(true);
+    let mouse_was = term::mouse_on();
+    term::set_mouse(false);
+    let lname = leader_name(leader);
+    let mut renderer = Renderer::new(mode);
+    let mut cursor_was = None;
+    let mut filter = LeaderFilter::new(leader);
+    let mut note: Option<String> = None;
+    let mut pending = false;
+    let mut dirty = true;
+    let mut last = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    let mut buf = vec![0u8; 32 * 1024];
+    let end = loop {
+        if term::QUIT.load(Ordering::SeqCst) {
+            break End::Quit;
+        }
+        if term::WINCH.swap(false, Ordering::SeqCst) {
+            let (nw, nh) = term::size();
+            if (nw, nh) != (w, h) {
+                w = nw;
+                h = nh;
+                renderer.invalidate();
+                if !observe {
+                    let r = nh.saturating_sub(1).max(1);
+                    if stream.write_all(&resize_frame(nw, r)).is_err() {
+                        break End::Ended;
+                    }
+                    vt.resize(nw as usize, r as usize);
+                }
+                dirty = true;
+            }
+        }
+        let since = last.elapsed();
+        if dirty && since >= std::time::Duration::from_millis(33) {
+            let mut frame = Buffer::new(w, h, theme::base());
+            frame.fill(Rect::new(0, 0, w, 1), theme::bar());
+            let mut x = 0;
+            let tag = if observe { " OBSERVING " } else { " ATTACHED " };
+            x += frame.put(x, 0, tag, theme::focus_block(), w);
+            let text = if pending {
+                format!(" LEADER: d detach · n/p next/prev agent · {lname} sends {lname} · ? keys")
+            } else if let Some(n) = &note {
+                format!(" {name} · {n}")
+            } else if observe {
+                format!(" {name} · input is ignored · {lname} d detach")
+            } else {
+                format!(" {name} · {lname} d detach · {lname} ? keys")
+            };
+            let st = if pending { Style::new(theme::WAITING, theme::BAR).bold() } else { theme::bar() };
+            frame.put(x, 0, &text, st, w - x);
+            let area = Rect::new(0, 1, w, h.saturating_sub(1));
+            super::preview::draw_vt(&vt, &mut frame, area, ascii, false);
+            let cursor = if vt.cursor_visible() && !pending {
+                let (r, c) = vt.cursor();
+                (c < w && r + 1 < h).then_some((c, r + 1))
+            } else {
+                None
+            };
+            let bytes = renderer.frame(&frame, cursor, &mut cursor_was);
+            if !bytes.is_empty() && term::write_all(&bytes).is_err() {
+                break End::Ended;
+            }
+            dirty = false;
+            last = std::time::Instant::now();
+        }
+        let timeout = if dirty { (33u128.saturating_sub(since.as_millis())) as i32 + 1 } else { 1000 };
+        let mut fds = [
+            libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: wake, events: libc::POLLIN, revents: 0 },
+        ];
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 3, timeout) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break End::Ended;
+        }
+        if fds[2].revents != 0 {
+            term::drain(wake);
+        }
+        if fds[1].revents != 0 {
+            let mut ended = false;
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => {
+                        ended = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        vt.feed(&buf[..n]);
+                        dirty = true;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        ended = true;
+                        break;
+                    }
+                }
+            }
+            if ended {
+                break End::Ended;
+            }
+        }
+        if fds[0].revents & libc::POLLIN != 0 {
+            let n = match term::read_stdin(&mut buf) {
+                Ok(0) => break End::Quit,
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            let mut result = None;
+            pending = false;
+            for item in filter.feed(&buf[..n]) {
+                match item {
+                    Leader::Send(bytes) => {
+                        note = None;
+                        if observe {
+                            note = Some("input is ignored while observing".into());
+                        } else {
+                            let out = translate(&bytes, vt.mode(1), vt.mode(2004));
+                            if !out.is_empty() && write_blocking(&mut stream, &input_frames(&out)).is_err() {
+                                result = Some(End::Ended);
+                            }
+                        }
+                    }
+                    Leader::Detach => result = Some(End::Detached),
+                    Leader::Switch(d) => result = Some(End::Switch(d)),
+                    Leader::Pending => pending = true,
+                    Leader::Help => note = Some(format!("{lname} d detach · {lname} n / p next / previous agent · {lname} {lname} sends {lname}")),
+                    Leader::Unknown => note = Some(format!("{lname} d detaches")),
+                }
+                if result.is_some() {
+                    break;
+                }
+            }
+            dirty = true;
+            if let Some(r) = result {
+                break r;
+            }
+        } else if fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            break End::Quit;
+        }
+    };
+    let _ = write_blocking(&mut stream, &frame(FRAME_DETACH, &[]));
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    term::set_mouse(mouse_was);
+    Ok(end)
+}
+
+/// Write on a non-blocking stream, waiting while it is full.
+fn write_blocking(stream: &mut std::os::unix::net::UnixStream, mut bytes: &[u8]) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        match stream.write(bytes) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(2)),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translate_follows_the_panes_modes() {
+        assert_eq!(translate(b"\x1b[Ax\x1b[D", true, true), b"\x1bOAx\x1bOD".to_vec());
+        assert_eq!(translate(b"\x1b[A", false, true), b"\x1b[A".to_vec());
+        assert_eq!(translate(b"\x1b[1;5A", true, true), b"\x1b[1;5A".to_vec(), "modified keys stay CSI");
+        assert_eq!(translate(b"\x1b[200~hi\x1b[201~", false, false), b"hi".to_vec());
+        assert_eq!(translate(b"\x1b[200~hi\x1b[201~", false, true), b"\x1b[200~hi\x1b[201~".to_vec());
+        assert_eq!(translate(b"\x1b\t\x1b[Z", true, false), b"\x1b\t\x1b[Z".to_vec(), "Escape, Tab, Shift-Tab unchanged");
+    }
 
     #[test]
     fn leader_commands() {

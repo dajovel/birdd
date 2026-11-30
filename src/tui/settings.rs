@@ -133,6 +133,15 @@ pub fn rows(s: &Value, harnesses: &[Value]) -> Vec<Row> {
     out.push(toggle("  Mouse", t["mouse"] == true, false, &["config", "tui.mouse", "on"], &["config", "tui.mouse", "off"], &["Click tabs and rows, scroll lists.", "Off keeps the terminal's own text selection."]));
     out.push(toggle("  ASCII glyphs", t["ascii"] == true, false, &["config", "tui.ascii", "on"], &["config", "tui.ascii", "off"], &["* ! + o x instead of ● ◆ ✓ ○ ✕, and ASCII boxes."]));
     out.push(toggle("  Motion", t["motion"] == true, false, &["config", "tui.motion", "on"], &["config", "tui.motion", "off"], &["Off: nothing moves by itself. On: the working dot dims and brightens once a second."]));
+    let rendered = t["attach"] != "passthrough";
+    out.push(toggle(
+        "  Attach inside the app",
+        rendered,
+        false,
+        &["config", "tui.attach", "rendered"],
+        &["config", "tui.attach", "passthrough"],
+        &["On: the attached agent is drawn under a top bar that names it.", "Off: the whole terminal goes to the agent, exactly like bird attach."],
+    ));
     let leader = t["leader"].as_str().unwrap_or("C-]").to_string();
     out.push(value("  attach leader", leader.clone(), "tui.leader", leader, "C-] or C-^ or C-_", &["The key that starts leader commands while attached: leader d detaches."]));
     out

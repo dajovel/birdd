@@ -427,6 +427,7 @@ pub(super) static COMMANDS: &[CommandDef] = &[
             "config sound_events.done|sound_events.blocked|notification_events.done|notification_events.blocked on|off",
             "config tui.mouse|tui.ascii|tui.motion on|off",
             "config tui.leader C-]|C-^|C-_",
+            "config tui.attach rendered|passthrough",
         ],
         purpose: "Show or change settings. Never prints the webhook secret.",
         args: &[("KEY VALUE", "one setting to change; with none, show all")],
