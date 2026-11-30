@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="932" height="492" viewBox="0 0 932 492" xml:space="preserve">
+<title>bird tui mockup: Commands tab</title>
+<!-- Grid: one cell is 9 x 20 px. Column c starts at x = 16 + 9c; row r has its baseline at y = 31 + 20r. -->
+<style>
+text{font-family:Menlo,"SF Mono",Monaco,Consolas,monospace;font-size:15px;fill:#c8c8c8;white-space:pre}
+.fd{fill:#b2b2b2}.dim{fill:#51597d}.teal{fill:#73daca}.blue{fill:#7aa2f7}.yel{fill:#e0af68}
+.grn{fill:#9ece6a}.dark{fill:#0e0e0e}.cy{fill:#0db9d7}.b{font-weight:bold}
+</style>
+<rect x="0" y="0" width="932" height="492" rx="10" fill="#171717"/>
+
+<!-- tab bar -->
+<rect x="16" y="16" width="900" height="20" fill="#0e0e0e"/>
+<text x="34" y="31"><tspan class="fd">Agents 6 </tspan><tspan class="yel b">◆1</tspan></text>
+<text x="151" y="31" class="fd">Inbox 3</text>
+<rect x="223" y="16" width="108" height="20" fill="#73daca"/>
+<text x="232" y="31" class="dark b">▸ Commands</text>
+<text x="349" y="31" class="fd">Config</text>
+<text x="772" y="31"><tspan class="dim">birdd </tspan><tspan class="grn">●</tspan><tspan class="fd"> running</tspan></text>
+
+<!-- left pane: command list with search (focused) -->
+<rect x="20.5" y="46" width="261" height="400" rx="6" fill="none" stroke="#73daca" stroke-width="1.5"/>
+<rect x="34" y="36" width="90" height="20" fill="#73daca"/>
+<text x="34" y="51" class="dark b"> COMMANDS </text>
+<rect x="124" y="36" width="54" height="20" fill="#171717"/>
+<text x="124" y="51"> <tspan class="b">/re</tspan><tspan class="teal">▏</tspan></text>
+
+<text x="34" y="71"><tspan class="cy b">re</tspan>ad</text>
+<rect x="25" y="76" width="252" height="20" fill="#383838"/>
+<rect x="25" y="76" width="4" height="20" fill="#73daca"/>
+<text x="34" y="91" class="b"><tspan class="cy">re</tspan>name</text>
+<text x="34" y="111"><tspan class="cy b">re</tspan>attach</text>
+<text x="34" y="131"><tspan class="cy b">re</tspan>move</text><text x="232" y="131" class="dim">ask</text>
+<text x="34" y="151"><tspan class="cy b">re</tspan>start</text><text x="232" y="151" class="dim">ask</text>
+<text x="34" y="171"><tspan class="cy b">re</tspan>sume</text><text x="232" y="171" class="dim">ask</text>
+<text x="34" y="191"><tspan class="cy b">re</tspan>ply</text>
+<text x="34" y="431" class="dim">7 of 36 commands</text>
+
+<!-- right pane: detail (not focused) -->
+<rect x="290.5" y="46" width="621" height="400" rx="6" fill="none" stroke="#525252" stroke-width="1"/>
+<rect x="304" y="36" width="72" height="20" fill="#171717"/>
+<text x="304" y="51" class="fd"> rename </text>
+
+<text x="304" y="71"><tspan class="dim">bird </tspan><tspan class="b">rename</tspan> <tspan class="blue">&lt;old&gt; &lt;new&gt;</tspan></text>
+<text x="304" y="91"><tspan class="dim">bird </tspan><tspan class="b">rename</tspan> <tspan class="blue">--self &lt;new&gt;</tspan></text>
+<text x="304" y="131">Rename a live or remembered pane in one step.</text>
+<text x="304" y="171" class="fd b">Arguments</text>
+<text x="304" y="191">  <tspan class="blue">&lt;old&gt;</tspan>      current name</text>
+<text x="304" y="211">  <tspan class="blue">&lt;new&gt;</tspan>      new name</text>
+<text x="304" y="231">  <tspan class="blue">--self</tspan>     the pane this command runs in</text>
+<text x="304" y="271"><tspan class="fd">Output   </tspan><tspan class="grn">{"name","old_name","id"}</tspan></text>
+<text x="304" y="291"><tspan class="fd">Example  </tspan>bird rename claude-a claude-tui-design</text>
+<text x="304" y="311"><tspan class="fd">Ask first</tspan> <tspan class="yel">yes</tspan><tspan class="dim"> · --self: no</tspan></text>
+
+<rect x="718" y="400" width="81" height="20" rx="3" fill="#242424" stroke="#525252"/>
+<text x="727" y="415" class="b"> Run… </text>
+<text x="817" y="415" class="dim">Enter</text>
+
+<!-- key footer -->
+<rect x="16" y="456" width="900" height="20" fill="#0e0e0e"/>
+<text x="25" y="471"><tspan class="b">/</tspan><tspan class="dim"> search  </tspan><tspan class="b">Enter</tspan><tspan class="dim"> run…  </tspan><tspan class="b">y</tspan><tspan class="dim"> copy example  </tspan><tspan class="b">Tab</tspan><tspan class="dim"> next tab  </tspan><tspan class="b">?</tspan><tspan class="dim"> keys</tspan></text>
+<text x="844" y="471"><tspan class="b">q</tspan><tspan class="dim"> quit</tspan></text>
+</svg>
