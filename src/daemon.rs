@@ -64,8 +64,12 @@ const MOVING_FOR: Duration = Duration::from_millis(1_500);
 const STILL_FOR: Duration = Duration::from_secs(3);
 /// Screen changes this soon after input are the echo of that input.
 const ECHO_FOR: Duration = Duration::from_millis(1_200);
-/// Screen changes this soon after a resize are the redraw for it.
-const REDRAW_FOR: Duration = Duration::from_millis(2_000);
+/// After a resize the agent redraws for the new size (Codex can take
+/// seconds). Until the screen has been still this long, nothing on it is
+/// taken for work: the state stays as it was (a question still shows).
+const REDRAW_SETTLE: Duration = Duration::from_millis(1_000);
+/// A redraw that never settles stops being one after this long.
+const REDRAW_MAX: Duration = Duration::from_secs(10);
 /// Screens are not judged this soon after spawn: the first draw is not work.
 const SAMPLE_GRACE: Duration = Duration::from_secs(2);
 
@@ -153,6 +157,8 @@ struct Meta {
     last_prompt: Option<(String, u64)>,
     /// When the PTY was last resized: the redraw that follows is no work.
     resized: Option<Instant>,
+    /// The resize whose redraw has settled (the screen went still after it).
+    redraw_settled: Option<Instant>,
     /// The current turn: started by a prompt or an answer through Bird,
     /// or by Enter typed in an attach.
     turn: Turn,
@@ -1107,6 +1113,7 @@ fn new_meta(cwd: &str, argv: &[String], status: Status, start_sec: u64) -> Meta 
         session_checked: None,
         last_prompt: None,
         resized: None,
+        redraw_settled: None,
         turn: Turn::default(),
         done_reported: 0,
         completion_reported: None,
@@ -2161,6 +2168,23 @@ fn sample_screens(server: &Arc<Server>) {
     }
 }
 
+/// Whether the screen is still the redraw for the last resize: from the
+/// resize until the screen has been still for `REDRAW_SETTLE` (at most
+/// `REDRAW_MAX`). Once settled, it stays settled until the next resize.
+fn redrawing(meta: &mut Meta, now: Instant) -> bool {
+    let Some(at) = meta.resized else { return false };
+    if meta.redraw_settled == Some(at) {
+        return false;
+    }
+    let since = now.saturating_duration_since(at);
+    let quiet = now.saturating_duration_since(meta.screen_changed) >= REDRAW_SETTLE;
+    if since >= REDRAW_MAX || (since >= REDRAW_SETTLE && quiet) {
+        meta.redraw_settled = Some(at);
+        return false;
+    }
+    true
+}
+
 /// What a pane is doing, from its screen. Markers win (an approval prompt is
 /// waiting, an "esc to interrupt" line is working). Otherwise a screen the
 /// agent keeps changing, or a terminal title that keeps flipping (a spinner),
@@ -2169,17 +2193,25 @@ fn sample_screens(server: &Arc<Server>) {
 /// new size (an app opening, a window resized): neither counts. `None` keeps
 /// the current state.
 fn judge_screen(meta: &mut Meta, lines: &[String], hash: u64, now: Instant) -> Option<Activity> {
-    let typed = meta.last_input.is_some_and(|at| now.saturating_duration_since(at) < ECHO_FOR)
-        || meta.resized.is_some_and(|at| now.saturating_duration_since(at) < REDRAW_FOR);
-    if hash != meta.screen_hash {
+    let typed = meta.last_input.is_some_and(|at| now.saturating_duration_since(at) < ECHO_FOR);
+    let changed = hash != meta.screen_hash;
+    if changed {
         meta.screen_hash = hash;
         meta.screen_changed = now;
-        if !typed {
-            meta.agent_moved = Some(now);
-        }
+    }
+    let redrawing = redrawing(meta, now);
+    if changed && !typed && !redrawing {
+        meta.agent_moved = Some(now);
     }
     if now.saturating_duration_since(meta.started_at) < SAMPLE_GRACE {
         return None;
+    }
+    if redrawing {
+        // Whatever the redraw shows (old spinner lines, a reflowed footer,
+        // a title set again) is not work; only a question counts.
+        let hinted = crate::harness::hints_for(&meta.argv).is_some_and(|(_, hints)| activity::screen_has_hint(lines, &hints));
+        let blocked = hinted || activity::classify_screen(lines) == Some(Activity::Blocked);
+        return blocked.then_some(Activity::Blocked);
     }
     meta.background = activity::background_screen(lines);
     // A harness's own waiting/permission hints mark a question, like the
@@ -3898,7 +3930,7 @@ mod tests {
     }
 
     #[test]
-    fn a_resize_redraw_is_not_work() {
+    fn a_resize_redraw_is_not_work_however_long_until_it_settles() {
         let t0 = Instant::now();
         let mut meta = new_meta("/", &[], Status::new(), 0);
         meta.started_at = t0;
@@ -3906,15 +3938,37 @@ mod tests {
         judge_screen(&mut meta, &plain, 1, t0);
         let at = t0 + SAMPLE_GRACE + STILL_FOR;
         assert_eq!(judge_screen(&mut meta, &plain, 1, at), Some(Activity::Idle));
-        // Resized, and the agent redraws (several frames): never working.
+        // Resized: a Codex-like redraw that keeps changing for 4 s, an old
+        // spinner line among its frames. Nothing in it is work.
         meta.resized = Some(at);
-        for (i, ms) in [100u64, 600, 1200, 1800].iter().enumerate() {
-            let got = judge_screen(&mut meta, &plain, 10 + i as u64, at + Duration::from_millis(*ms));
-            assert_ne!(got, Some(Activity::Working), "frame {i}");
+        let old_spinner = vec!["• Working (3s • esc to interrupt)".to_string(), "> ".to_string()];
+        for i in 0..8u64 {
+            let frame = if i == 3 { &old_spinner } else { &plain };
+            let got = judge_screen(&mut meta, frame, 10 + i, at + Duration::from_millis(500 * i));
+            assert_eq!(got, None, "frame {i}: the state stays as it was");
         }
-        // Long after the resize, a change is work again.
-        let later = at + Duration::from_secs(10);
-        assert_eq!(judge_screen(&mut meta, &plain, 99, later), Some(Activity::Working));
+        // A question during the redraw still shows.
+        let ask = vec!["Do you want to proceed?".to_string(), "❯ 1. Yes".to_string(), "  2. No".to_string()];
+        let t = at + Duration::from_millis(4000);
+        assert_eq!(judge_screen(&mut meta, &ask, 30, t), Some(Activity::Blocked));
+        assert_eq!(judge_screen(&mut meta, &plain, 31, t + Duration::from_millis(500)), None);
+        // Still for REDRAW_SETTLE: settled, idle; the next change is work.
+        let t = t + Duration::from_millis(500) + REDRAW_SETTLE;
+        assert_ne!(judge_screen(&mut meta, &plain, 31, t), Some(Activity::Working));
+        assert!(!redrawing(&mut meta, t));
+        assert_eq!(judge_screen(&mut meta, &plain, 32, t + Duration::from_millis(500)), Some(Activity::Working));
+        // A real spinner after a resize shows once the redraw settled.
+        let t = t + Duration::from_secs(20);
+        meta.resized = Some(t);
+        assert_eq!(judge_screen(&mut meta, &old_spinner, 40, t + Duration::from_millis(200)), None);
+        assert_eq!(judge_screen(&mut meta, &old_spinner, 40, t + Duration::from_millis(1300)), Some(Activity::Working));
+        // A redraw that never settles ends after REDRAW_MAX.
+        let t = t + Duration::from_secs(20);
+        meta.resized = Some(t);
+        for i in 0..25u64 {
+            judge_screen(&mut meta, &plain, 100 + i, t + Duration::from_millis(400 * i));
+        }
+        assert!(!redrawing(&mut meta, t + REDRAW_MAX));
     }
 
     #[test]
