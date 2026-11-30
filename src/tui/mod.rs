@@ -136,6 +136,9 @@ pub struct App {
     pub preview: Option<preview::Preview>,
     /// The pane the preview should show, and since when it was wanted.
     pub preview_want: Option<(String, Instant)>,
+    /// Where each tab label was drawn (x from, x to), for mouse clicks.
+    pub tab_hits: std::cell::RefCell<Vec<(u16, u16, Tab)>>,
+    pub color: ColorMode,
 }
 
 impl App {
@@ -165,7 +168,84 @@ impl App {
             rt: None,
             preview: None,
             preview_want: None,
+            tab_hits: Default::default(),
+            color: ColorMode::True,
         }
+    }
+
+    /// A mouse report (only arrives while tui.mouse is on).
+    fn mouse(&mut self, m: input::Mouse) -> bool {
+        use input::MouseKind;
+        if self.dialog.is_some() || self.help {
+            return false;
+        }
+        let scroll = match m.kind {
+            MouseKind::ScrollUp => -3,
+            MouseKind::ScrollDown => 3,
+            MouseKind::Press(0) => 0,
+            _ => return false,
+        };
+        if m.y == 0 && scroll == 0 {
+            let hit = self.tab_hits.borrow().iter().find(|(a, b, _)| m.x >= *a && m.x < *b).map(|h| h.2);
+            if let Some(tab) = hit {
+                self.tab = tab;
+                return true;
+            }
+            return false;
+        }
+        let in_rows = |(r, top): (Rect, usize)| r.contains(m.x, m.y).then(|| top + (m.y - r.y) as usize);
+        match self.tab {
+            Tab::Agents => {
+                let (r, _) = self.agents.hit.get();
+                if scroll != 0 {
+                    self.agents.scroll_by(scroll);
+                } else if r.contains(m.x, m.y) {
+                    self.agents.focus_preview = false;
+                    self.agents.click_row((m.y - r.y) as usize);
+                } else if m.x >= r.right() {
+                    self.agents.focus_preview = true;
+                }
+                self.sync_preview();
+            }
+            Tab::Commands => {
+                let n = self.commands.visible().len();
+                if scroll != 0 {
+                    if self.commands.focus_detail {
+                        self.commands.scroll = (self.commands.scroll as isize + scroll).max(0) as usize;
+                    } else {
+                        self.commands.sel = (self.commands.sel as isize + scroll).clamp(0, n.saturating_sub(1) as isize) as usize;
+                    }
+                } else if let Some(i) = in_rows(self.commands.hit.get()) {
+                    if i < n {
+                        self.commands.sel = i;
+                        self.commands.focus_detail = false;
+                        self.commands.show_result = false;
+                    }
+                } else if m.x >= self.commands.hit.get().0.right() {
+                    self.commands.focus_detail = true;
+                }
+            }
+            Tab::Config => {
+                let rows = settings::rows(&self.settings, &self.harnesses);
+                let target = if scroll != 0 {
+                    Some((self.config.sel as isize + scroll).clamp(0, rows.len() as isize - 1) as usize)
+                } else {
+                    in_rows(self.config.hit.get())
+                };
+                if let Some(i) = target.filter(|i| rows.get(*i).is_some_and(|r| !matches!(r.kind, settings::RowKind::Header))) {
+                    self.config.sel = i;
+                }
+            }
+            Tab::Inbox => {
+                let n = self.inbox.entries.len();
+                if scroll != 0 {
+                    self.inbox.sel = (self.inbox.sel as isize + scroll).clamp(0, n.saturating_sub(1) as isize) as usize;
+                } else if let Some(i) = in_rows(self.inbox.hit.get()).filter(|i| *i < n) {
+                    self.inbox.sel = i;
+                }
+            }
+        }
+        true
     }
 
     /// Check what the preview shows against the selection; schedule a
@@ -390,6 +470,9 @@ impl App {
             }
             return true;
         }
+        if let Key::Mouse(m) = key {
+            return self.mouse(m);
+        }
         if self.tab_typing() {
             return self.tab_key(key);
         }
@@ -465,12 +548,22 @@ impl App {
             self.draw_help(&mut buf);
             cursor = None;
         }
+        if self.color == ColorMode::None {
+            // No color: the focused tab and focus blocks read as reverse video.
+            for cell in buf.cells.iter_mut() {
+                if cell.style.bg == theme::FOCUS {
+                    cell.style.reverse = true;
+                }
+            }
+        }
         (buf, cursor)
     }
 
     fn draw_tabbar(&self, buf: &mut Buffer) {
         buf.fill(Rect::new(0, 0, self.w, 1), theme::bar());
         let mut x = 1;
+        let mut hits = self.tab_hits.borrow_mut();
+        hits.clear();
         x += buf.put(x, 0, "birdd", Style::new(theme::FOCUS, theme::BAR).bold(), 5);
         x += 1;
         x += buf.put(x, 0, if self.opts.ascii { "|" } else { "│" }, theme::bar_dim(), 1);
@@ -488,6 +581,7 @@ impl App {
                     badge = format!("{}{waiting}", theme::State::Waiting.glyph(self.opts.ascii));
                 }
             }
+            let start = x;
             if tab == self.tab {
                 let text = format!(" {} {label}{}{badge} ", if self.opts.ascii { '>' } else { '▸' }, if badge.is_empty() { "" } else { " " });
                 x += buf.put(x, 0, &text, theme::focus_block(), self.w - x);
@@ -498,8 +592,10 @@ impl App {
                 }
                 x += buf.put(x, 0, " ", theme::bar(), 1);
             }
+            hits.push((start, x, tab));
             x += 1;
         }
+        drop(hits);
         let (word, color) = if !self.agents.loaded {
             ("connecting", theme::DIM)
         } else if !self.agents.up {
@@ -638,7 +734,7 @@ impl App {
 
     /// Milliseconds until something on screen changes by itself.
     fn next_tick(&self) -> i32 {
-        if self.commands.running.is_some() {
+        if self.commands.running.is_some() || (self.opts.motion && self.agents.panes.iter().any(|p| agents::state_of(p) == theme::State::Working)) {
             return 1000;
         }
         match &self.toast {
@@ -649,6 +745,16 @@ impl App {
 
     /// Time passed: expire the toast. True when that changed the screen.
     fn tick(&mut self) -> bool {
+        if self.opts.motion {
+            let odd = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() % 2 == 1).unwrap_or(false);
+            if odd != self.agents.pulse {
+                self.agents.pulse = odd;
+                return true;
+            }
+        } else if self.agents.pulse {
+            self.agents.pulse = false;
+            return true;
+        }
         if self.commands.running.is_some() && self.tab == Tab::Commands {
             return true;
         }
@@ -675,6 +781,9 @@ pub fn run_main() -> i32 {
     };
     let (w, h) = term::size();
     let mut app = App::new(w, h);
+    app.color = ColorMode::detect();
+    let settings = crate::config::settings_json();
+    app.opts.mouse = settings.pointer("/tui/mouse") == Some(&Value::Bool(true));
     if let Err(err) = term::enter(app.opts.mouse) {
         eprintln!("birdd: could not set up the terminal: {err}");
         return 1;
@@ -920,5 +1029,46 @@ mod tests {
         assert!((0..30).any(|y| buf.row_text(y).contains("KEYS")));
         app.key(Key::Char('x'));
         assert!(!app.help);
+    }
+
+    #[test]
+    fn mouse_clicks_tabs_and_rows() {
+        let mut app = App::new(100, 30);
+        app.agents.set(
+            Some(vec![
+                serde_json::json!({"name": "a", "id": "1", "lifecycle": "running", "activity": "idle"}),
+                serde_json::json!({"name": "b", "id": "2", "lifecycle": "running", "activity": "idle"}),
+            ]),
+            vec![],
+        );
+        app.draw();
+        let row = app.agents.hit.get().0.y + 1;
+        app.key(Key::Mouse(input::Mouse { kind: input::MouseKind::Press(0), x: 5, y: row }));
+        assert_eq!(app.agents.sel_id.as_deref(), Some("2"));
+        let (buf, _) = app.draw();
+        let top = buf.row_text(0);
+        let x = top.find("Commands").map(|b| top[..b].chars().count()).unwrap() as u16;
+        app.key(Key::Mouse(input::Mouse { kind: input::MouseKind::Press(0), x, y: 0 }));
+        assert_eq!(app.tab, Tab::Commands);
+        app.draw();
+        app.key(Key::Mouse(input::Mouse { kind: input::MouseKind::ScrollDown, x: 5, y: 5 }));
+        assert_eq!(app.commands.sel, 3);
+    }
+
+    #[test]
+    fn no_color_and_ascii_keep_focus_readable() {
+        let mut app = App::new(100, 30);
+        app.color = ColorMode::None;
+        let (buf, _) = app.draw();
+        let x = buf.row_text(0).find("▸").map(|b| buf.row_text(0)[..b].chars().count()).unwrap() as u16;
+        assert!(buf.get(x, 0).unwrap().style.reverse, "the focused tab is reverse video without color");
+        assert!(buf.get(x, 0).unwrap().style.bold);
+        let mut app = App::new(100, 30);
+        app.opts.ascii = true;
+        let (buf, _) = app.draw();
+        assert!(buf.row_text(0).contains("> Agents"), "{}", buf.row_text(0));
+        // No box drawing, blocks, geometric shapes, or dingbats.
+        let odd: String = buf.cells.iter().map(|c| c.ch).filter(|c| matches!(*c as u32, 0x2500..=0x25FF | 0x2700..=0x27BF)).collect();
+        assert!(odd.is_empty(), "ASCII mode draws no glyphs: {odd}");
     }
 }

@@ -18,6 +18,7 @@ pub struct Inbox {
     pub latest: u64,
     pub kept: usize,
     pub sel: usize,
+    pub hit: std::cell::Cell<(Rect, usize)>,
 }
 
 /// Read the inbox files directly, like `bird inbox` (works with birdd
@@ -168,6 +169,7 @@ impl Inbox {
         }
         let h = r.h.saturating_sub(2) as usize;
         let top = if self.sel >= h { self.sel + 1 - h } else { 0 };
+        self.hit.set((Rect::new(r.x + 1, r.y + 1, iw, h as u16), top));
         for (i, e) in self.entries.iter().enumerate().skip(top).take(h) {
             let y = r.y + 1 + (i - top) as u16;
             let seq = e["seq"].as_u64().unwrap_or(0);

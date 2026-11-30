@@ -83,6 +83,49 @@ Lifecycle (`starting`, `running`, `exited`) stays separate from activity (`unkno
 
 `bird hook <claude|codex>` reads one JSON object from stdin, keeps the event name, session id, cwd, notification type, and tool name, and drops everything else. It prints nothing and exits 0. It does not start `birdd`. If the socket is down it appends one line to a mode `0600` spool under the runtime directory. The daemon attributes a report from the connecting process's ancestors, not from a pid inside the JSON. `bird hooks print` shows the opt-in snippet. `install` and `uninstall` require `--dir`, show the change, write a backup, and do nothing on a second identical install.
 
+## The birdd app
+
+For a person at a terminal: type `birdd` (no arguments) in an interactive
+terminal, or `bird tui` (alias `bird ui`). It is a full-screen client of the
+same socket; quitting it (`q`) stops nothing.
+
+- **Agents**: every agent with a state glyph (`●` working, `◆` waiting, `✓`
+  done, `○` idle, `✕` exited), waiting ones first, the open question with
+  its options, and a live colored preview. Enter attaches and you type into
+  the agent; `o` observes. `p` prompt, `a` answer, `m` mark seen, `n` new
+  agent (from the enabled harnesses), `e` rename, `s` stop, `r`/`R`
+  resume/restart, `x` remove: each stop, resume, restart, and remove asks
+  first and shows the exact `bird` command.
+- **Attached**: every key goes to the agent (Escape, Tab, and Shift-Tab
+  included) except the leader, `Ctrl-]`. `Ctrl-] d` detaches, `Ctrl-]
+  Ctrl-]` sends a real `Ctrl-]`, `Ctrl-] n` / `Ctrl-] p` move to the next or
+  previous agent. The agent is drawn under a one-line bar that names it;
+  `bird config tui.attach passthrough` hands the whole terminal over instead,
+  like `bird attach`.
+- **Inbox** (while `bird inbox on`): newest first, unread bold; ack, answer,
+  clear, and jump to the agent.
+- **Commands**: every `bird` command from the same table as `bird help
+  --json`, with search, details, and a form that shows the exact argv before
+  it runs (ask-first commands confirm twice).
+- **Config**: every setting as an on/off switch (with the word on it) or a
+  value, each naming the command it runs: Bird itself, alerts and their
+  per-event switches, notify and its fields, the inbox, each harness, and the
+  app's own `tui.*` settings (mouse, off by default; ASCII glyphs; motion,
+  off by default; attach style; leader).
+
+Tab and Shift-Tab move between tabs; `?` lists the keys of the current tab.
+The look follows the Neovim `grok` colorscheme. `NO_COLOR` turns color off
+(focus stays readable through reverse video, bold, and the `▌` bar); without
+`COLORTERM=truecolor` the app uses the 256-color palette. Nothing moves by
+itself and an idle app writes nothing to the terminal.
+
+`birdd` opens the app only with no arguments, a terminal on stdin and
+stdout, and as the terminal's foreground job. Every other start is the
+daemon, exactly as before (`bird daemon start`, the launchd item,
+`birdd &`). `birdd --daemon` always starts the daemon, `birdd --tui` always
+opens the app, `birdd --help` says so. The design is
+[docs/TUI-DESIGN.md](docs/TUI-DESIGN.md).
+
 ## Pane lifecycle
 
 This is the stable surface for any client (the Neovim float is one). Every call is on the daemon socket and every CLI form accepts `--json`.

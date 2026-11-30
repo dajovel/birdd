@@ -33,12 +33,13 @@ pub struct Commands {
     /// (shown command, started, pid)
     pub running: Option<(String, Instant, Option<u32>)>,
     pub scroll: usize,
+    pub hit: std::cell::Cell<(Rect, usize)>,
 }
 
 impl Default for Commands {
     fn default() -> Self {
         let list = crate::cli::help_json()["commands"].as_array().cloned().unwrap_or_default();
-        Self { list, sel: 0, search: None, query: String::new(), focus_detail: false, result: None, show_result: false, running: None, scroll: 0 }
+        Self { list, sel: 0, search: None, query: String::new(), focus_detail: false, result: None, show_result: false, running: None, scroll: 0, hit: Default::default() }
     }
 }
 
@@ -215,6 +216,7 @@ impl Commands {
         let h = l.h.saturating_sub(3) as usize;
         let top = if self.sel >= h { self.sel + 1 - h } else { 0 };
         let iw = l.w.saturating_sub(2);
+        self.hit.set((Rect::new(l.x + 1, l.y + 1, iw, h as u16), top));
         for (i, c) in vis.iter().enumerate().skip(top).take(h) {
             let y = l.y + 1 + (i - top) as u16;
             let name = c["name"].as_str().unwrap_or("");

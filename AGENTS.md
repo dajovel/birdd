@@ -212,6 +212,11 @@ directly, so it works while birdd is stopped and while the inbox is off.
 
 ## Discover
 
+People have an app for all of this: bare `birdd` in an interactive terminal,
+or `bird tui`. It needs a terminal, so agents do not run it; use the
+commands here. Bare `birdd` without a terminal (one-shot shells, launchd)
+is still the daemon; to start the daemon on purpose use `bird daemon start`.
+
 ```
 bird status
 bird socket-path

@@ -151,6 +151,7 @@ pub fn rows(s: &Value, harnesses: &[Value]) -> Vec<Row> {
 pub struct Settings {
     pub sel: usize,
     pub banner: bool,
+    pub hit: std::cell::Cell<(Rect, usize)>,
 }
 
 impl Settings {
@@ -246,6 +247,7 @@ impl Settings {
         let h = l.h.saturating_sub(2) as usize;
         let top = if self.sel >= h { self.sel + 1 - h } else { 0 };
         let iw = l.w.saturating_sub(2);
+        self.hit.set((Rect::new(l.x + 1, l.y + 1, iw, h as u16), top));
         let tx = l.right().saturating_sub(10);
         for (i, row) in rows.iter().enumerate().skip(top).take(h) {
             let y = l.y + 1 + (i - top) as u16;

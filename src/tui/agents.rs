@@ -43,6 +43,10 @@ pub struct Agents {
     pub loaded: bool,
     pub search: Option<Field>,
     pub scroll: usize,
+    /// Where the list rows were drawn, and the first row shown (for mouse).
+    pub hit: std::cell::Cell<(Rect, usize)>,
+    /// Dim the working dot this frame (tui.motion).
+    pub pulse: bool,
 }
 
 fn age(since: Instant) -> String {
@@ -109,6 +113,18 @@ impl Agents {
     pub fn selected(&self) -> Option<&Value> {
         let id = self.sel_id.as_deref()?;
         self.panes.iter().find(|p| p["id"].as_str() == Some(id))
+    }
+
+    /// A click on list row `row` (0-based among the shown rows).
+    pub fn click_row(&mut self, row: usize) {
+        let (_, top) = self.hit.get();
+        if let Some(id) = self.visible().get(top + row).and_then(|p| p["id"].as_str()).map(String::from) {
+            self.sel_id = Some(id);
+        }
+    }
+
+    pub fn scroll_by(&mut self, d: isize) {
+        self.move_sel(d);
     }
 
     fn sel_index(&self) -> Option<usize> {
@@ -380,13 +396,15 @@ impl Agents {
         }
         let sel = self.sel_index().unwrap_or(0);
         let top = if sel >= list_h { sel + 1 - list_h } else { 0 };
+        self.hit.set((Rect::new(r.x + 1, r.y + 1, inner_w, list_h as u16), top));
         let name_w = inner_w.saturating_sub(3 + 1 + 8 + 4) as usize;
         for (row, p) in vis.iter().enumerate().skip(top).take(list_h) {
             let y = r.y + 1 + (row - top) as u16;
             let st = state_of(p);
             let id = p["id"].as_str().unwrap_or("");
             let x = r.x + 2;
-            buf.put(x, y, &st.glyph(ascii).to_string(), Style::new(st.color(), theme::SURFACE).bold(), 1);
+            let dot = if st == State::Working && self.pulse { theme::WORKING_DIM } else { st.color() };
+            buf.put(x, y, &st.glyph(ascii).to_string(), Style::new(dot, theme::SURFACE).bold(), 1);
             let name_style = if st == State::Exited { theme::text2() } else { theme::base() };
             buf.put(x + 2, y, &ui::clip(name_of(p), name_w), name_style, name_w as u16);
             let sx = x + 2 + name_w as u16 + 1;

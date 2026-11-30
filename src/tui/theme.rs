@@ -19,6 +19,8 @@ pub const SELECT: Color = rgb(0x383838);
 pub const SELECT_DIM: Color = rgb(0x222222);
 pub const MATCH: Color = rgb(0x0db9d7);
 pub const WORKING: Color = rgb(0x7aa2f7);
+/// The working dot's dim step, only with `tui.motion` on.
+pub const WORKING_DIM: Color = rgb(0x4a6296);
 pub const WAITING: Color = rgb(0xe0af68);
 pub const DONE: Color = rgb(0x9ece6a);
 pub const EXITED: Color = rgb(0x713d5f);
