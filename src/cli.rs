@@ -1852,6 +1852,12 @@ fn cmd_help(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     }
 }
 
+/// Every command of the table, as `bird help --json` lists them (for the
+/// app's Commands tab: the same table, so it cannot drift).
+pub fn help_json() -> Value {
+    commands::help_json()
+}
+
 fn cmd_tui(args: &[&str]) -> Result<Outcome, BirdError> {
     if !args.is_empty() {
         return Err(usage("usage: bird tui"));

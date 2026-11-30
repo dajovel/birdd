@@ -5,8 +5,10 @@
 
 pub mod agents;
 pub mod attach;
+pub mod cmds;
 pub mod data;
 pub mod dialog;
+pub mod form;
 pub mod input;
 pub mod preview;
 pub mod render;
@@ -75,6 +77,25 @@ pub enum Action {
     Run { tag: String, argv: Vec<String> },
     Attach { name: String, observe: bool },
     NewAgent,
+    /// Put text on the terminal's clipboard (OSC 52).
+    Copy(String),
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 pub struct App {
@@ -87,6 +108,7 @@ pub struct App {
     pub quit: bool,
     pub toast: Option<Toast>,
     pub agents: agents::Agents,
+    pub commands: cmds::Commands,
     pub dialog: Option<Dialog>,
     pub settings: Value,
     pub outdated: bool,
@@ -114,6 +136,7 @@ impl App {
             quit: false,
             toast: None,
             agents: agents::Agents::default(),
+            commands: cmds::Commands::default(),
             dialog: None,
             settings: Value::Null,
             outdated: false,
@@ -212,6 +235,14 @@ impl App {
             }
             data::Msg::Done(done) => {
                 self.running.retain(|(t, _)| t != &done.tag);
+                if done.tag.starts_with("cmd:") {
+                    let line = format!("exit {}: {}", done.code, dialog::shown(&done.argv));
+                    let ok = done.ok;
+                    self.commands.on_done(done);
+                    self.toast(line, !ok);
+                    self.poke();
+                    return;
+                }
                 if done.ok {
                     let what = if done.text.is_empty() { format!("done: {}", dialog::shown(&done.argv)) } else { done.text.clone() };
                     self.toast(what, false);
@@ -232,6 +263,10 @@ impl App {
             Action::Dialog(d) => self.dialog = Some(d),
             Action::Run { tag, argv } => self.run(&tag, argv),
             Action::Attach { name, observe } => self.attach = Some((name, observe)),
+            Action::Copy(text) => {
+                let _ = term::write_all(format!("\x1b]52;c;{}\x07", base64(text.as_bytes())).as_bytes());
+                self.toast(format!("copied: {text}"), false);
+            }
             Action::NewAgent => {
                 let done = data::run_now(&["harness".into(), "list".into(), "--enabled".into()]);
                 if !done.ok {
@@ -252,8 +287,15 @@ impl App {
             return;
         };
         self.toast(format!("runs: {shown}"), false);
-        self.running.push((tag.to_string(), shown));
-        data::run_bg(tx, tag, argv, true, Duration::from_secs(30));
+        self.running.push((tag.to_string(), shown.clone()));
+        if tag.starts_with("cmd:") {
+            // The form already put --json in (or left it out on purpose).
+            let pid = data::run_bg(tx, tag, argv, false, Duration::from_secs(150));
+            self.commands.running = Some((shown, Instant::now(), pid));
+            self.commands.show_result = false;
+        } else {
+            data::run_bg(tx, tag, argv, true, Duration::from_secs(30));
+        }
     }
 
     pub fn tabs(&self) -> Vec<Tab> {
@@ -317,6 +359,7 @@ impl App {
     fn tab_typing(&self) -> bool {
         match self.tab {
             Tab::Agents => self.agents.typing(),
+            Tab::Commands => self.commands.typing(),
             _ => false,
         }
     }
@@ -329,6 +372,11 @@ impl App {
         let page = self.page();
         let action = match self.tab {
             Tab::Agents => self.agents.key(&key, page),
+            Tab::Commands => {
+                let pane = self.agents.selected().map(|p| agents::name_of(p).to_string());
+                let harness = None;
+                self.commands.key(&key, page, pane, harness)
+            }
             _ => Action::None,
         };
         let changed = self.act(action);
@@ -420,6 +468,7 @@ impl App {
                 self.draw_preview(buf, r);
                 None
             }
+            Tab::Commands => self.commands.draw(buf, body, ascii),
             _ => {
                 ui::draw_box(buf, body, &self.tab.label().to_uppercase(), true, ascii);
                 buf.put(body.x + 2, body.y + 1, "nothing here yet", theme::dim(), body.w.saturating_sub(4));
@@ -459,6 +508,7 @@ impl App {
     fn footer_items(&self) -> Vec<(&'static str, &'static str)> {
         match self.tab {
             Tab::Agents => self.agents.footer(),
+            Tab::Commands => self.commands.footer(),
             _ => vec![("Tab", "next tab"), ("?", "keys")],
         }
     }
@@ -475,6 +525,12 @@ impl App {
     }
 
     fn help_lines(&self) -> Vec<(&'static str, &'static str)> {
+        if self.tab == Tab::Commands {
+            let mut v = cmds::Commands::help();
+            v.push(("Tab / Shift-Tab", "next / previous tab"));
+            v.push(("q", "quit"));
+            return v;
+        }
         if self.tab == Tab::Agents {
             let mut v = agents::Agents::help();
             v.push(("Tab / Shift-Tab", "next / previous tab"));
@@ -508,6 +564,9 @@ impl App {
 
     /// Milliseconds until something on screen changes by itself.
     fn next_tick(&self) -> i32 {
+        if self.commands.running.is_some() {
+            return 1000;
+        }
         match &self.toast {
             Some(t) => t.until.saturating_duration_since(Instant::now()).as_millis().min(60_000) as i32 + 1,
             None => 60_000,
@@ -516,6 +575,9 @@ impl App {
 
     /// Time passed: expire the toast. True when that changed the screen.
     fn tick(&mut self) -> bool {
+        if self.commands.running.is_some() && self.tab == Tab::Commands {
+            return true;
+        }
         if self.toast.as_ref().is_some_and(|t| Instant::now() >= t.until) {
             self.toast = None;
             return true;

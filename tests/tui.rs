@@ -432,3 +432,40 @@ fn preview_attach_detach_observe_and_leader() {
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
 }
+
+#[test]
+fn commands_tab_searches_runs_and_asks_first() {
+    let env = Env::new(true);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    t.send(b"\t");
+    assert!(t.wait_for("▸ Commands", 3));
+    let count = env.bird(&["help", "--json"]);
+    let n = serde_json::from_slice::<serde_json::Value>(&count.stdout).unwrap()["commands"].as_array().unwrap().len();
+    assert!(t.wait_for(&format!("{n} of {n} commands"), 3), "{}", t.screen());
+    t.send(b"/stat");
+    t.pump(200);
+    t.send(b"\r");
+    assert!(t.wait_for("bird status [--json]", 3), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("RUN STATUS", 3), "{}", t.screen());
+    assert!(t.screen().contains("runs: bird status --json"), "{}", t.screen());
+    t.send(b"\r\r");
+    assert!(t.wait_for("exit 0", 8), "{}", t.screen());
+    assert!(t.wait_for("\"enabled\": true", 3), "{}", t.screen());
+
+    // An ask-first command needs an explicit second confirm.
+    t.send(b"/");
+    t.send(b"\x15disable\r");
+    t.pump(200);
+    t.send(b"\r");
+    assert!(t.wait_for("RUN DISABLE", 3), "{}", t.screen());
+    t.send(b"\r\r");
+    assert!(t.wait_for("changes or ends something", 3), "{}", t.screen());
+    t.send(b"\r");
+    t.pump(500);
+    let st = String::from_utf8_lossy(&env.bird(&["status", "--json"]).stdout).to_string();
+    assert!(st.contains("\"enabled\":true"), "Cancel ran nothing: {st}");
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}
