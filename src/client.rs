@@ -184,6 +184,8 @@ pub fn static_code(code_name: &str) -> &'static str {
         "not_in_pane" => code::NOT_IN_PANE,
         "stale_question" => code::STALE_QUESTION,
         "ambiguous" => code::AMBIGUOUS,
+        "claimed" => code::CLAIMED,
+        "blocked" => code::BLOCKED,
         _ => code::INVALID_REQUEST,
     }
 }

@@ -1700,3 +1700,87 @@ fn questions_are_queued_on_disk_and_survive_a_restart() {
     assert_eq!(waited["timed_out"], true, "{waited}");
     assert_eq!(waited["entries"], serde_json::json!([]));
 }
+
+/// Several bots: routes by pane name (the url as fallback), a read cursor
+/// per bot, claims that refuse other bots' input, and the input guards.
+#[test]
+fn several_bots_routes_cursors_claims_and_guards() {
+    use std::os::unix::fs::PermissionsExt;
+    let guard = Guard::new(None);
+    let main = Mock::start();
+    let ops = Mock::start();
+    webhook_setup(&guard, &main);
+    must(guard.run(&["inbox", "on"]));
+    let ops_secret = guard.base.join("ops-secret");
+    fs::write(&ops_secret, "ops-SECRET\n").unwrap();
+    fs::set_permissions(&ops_secret, fs::Permissions::from_mode(0o600)).unwrap();
+    let ops_url = format!("http://127.0.0.1:{}/ops", ops.port);
+    let added = guard.zsh_json(&format!("notify route add ops --match 'claude-*' --url {ops_url} --secret-file '{}' --json", ops_secret.display()));
+    assert_eq!(added[0]["url"], "set", "{added}");
+    let listed = String::from_utf8_lossy(&guard.zsh("notify route list").stdout).to_string();
+    assert!(listed.contains("ops: claude-*") && !listed.contains("127.0.0.1"), "{listed}");
+    assert!(!guard.zsh("config --json").stdout.windows(5).any(|w| w == b"/ops\""), "route urls never shown");
+    must(guard.run(&["daemon", "start"]));
+    guard.zsh_json("notify 'for ops' --agent claude-x --json");
+    guard.zsh_json("notify 'for everyone' --agent grok-y --json");
+    let got = ops.wait_event("notify", 1, Duration::from_secs(8));
+    assert_eq!(got[0].body["text"], "for ops");
+    assert_eq!(got[0].body["route"], "ops");
+    assert!(got[0].headers.iter().any(|h| h.to_lowercase() == "authorization: bearer ops-secret"), "the route's own secret");
+    let got = main.wait_event("notify", 1, Duration::from_secs(8));
+    assert_eq!(got[0].body["text"], "for everyone");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(main.events("notify").len(), 1, "claude-x went to its route only");
+
+    // A read cursor per bot.
+    wait_for("two entries", Duration::from_secs(5), || {
+        let q = guard.zsh_json("inbox --since 0 --json");
+        (q["entries"].as_array().map(Vec::len) != Some(2)).then(|| q.to_string())
+    });
+    assert_eq!(guard.zsh_json("inbox ack 1 --bot alpha --json")["acked"], 1);
+    assert_eq!(guard.zsh_json("inbox --unread --bot alpha --json")["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(guard.zsh_json("inbox --unread --bot beta --json")["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(guard.zsh_json("inbox --unread --json")["entries"].as_array().unwrap().len(), 2, "the shared cursor is separate");
+    assert_eq!(guard.zsh_json("inbox status --json")["bots"]["alpha"], 1);
+
+    // Claims.
+    must(guard.run(&["run", "p", "--", "/bin/sh", "-c", "stty raw -echo; cat -v"]));
+    let c = guard.zsh_json("claim p --bot alpha --ttl 5m --json");
+    assert_eq!(c["claim"]["bot"], "alpha", "{c}");
+    let code = |cmd: &str| -> String {
+        let out = guard.zsh(cmd);
+        if out.status.success() {
+            return "ok".into();
+        }
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        v["error"]["code"].as_str().unwrap_or("?").to_string()
+    };
+    assert_eq!(code("send p --bot beta --json -- hi"), "claimed");
+    assert_eq!(code("send p --json -- hi"), "claimed", "no bot id is not the owner");
+    assert_eq!(code("claim p --bot beta --json"), "claimed");
+    assert_eq!(code("send p --bot alpha --json -- hi"), "ok");
+    assert_eq!(guard.zsh_json("get p --json")["claim"]["bot"], "alpha");
+    assert_eq!(code("claim p --release --force --json"), "ok");
+    assert_eq!(code("send p --bot beta --json -- hi"), "ok");
+
+    // Guards: Esc is blocked by default (arrows are not); off allows it.
+    assert_eq!(code("keys p Esc --json"), "blocked");
+    assert_eq!(code("send p --json -- $'a\\x1bb'"), "blocked");
+    assert_eq!(code("keys p Up Down --json"), "ok");
+    must(guard.run(&["config", "guard.block_esc", "off"]));
+    assert_eq!(code("keys p Esc --json"), "ok");
+    assert_eq!(guard.zsh_json("config --json")["guard"], serde_json::json!({"block_esc": false, "refuse_mid_turn": true}));
+
+    // Mid-turn: raw input to a working agent is refused.
+    let (ctl, _inbox) = scripted_claude(&guard, "cw");
+    wait_state(&guard, "cw", "idle");
+    for glyph in ["✶", "✻", "✽", "✶", "✻"] {
+        fs::write(&ctl, format!("❯ x\n\n{glyph} Pondering…\n\n────────\n❯ \n────────")).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    wait_state(&guard, "cw", "working");
+    assert_eq!(code("keys cw Enter --json"), "busy");
+    assert_eq!(code("send cw --json -- typed"), "busy");
+    must(guard.run(&["config", "guard.refuse_mid_turn", "off"]));
+    assert_eq!(code("send cw --json -- typed"), "ok");
+}

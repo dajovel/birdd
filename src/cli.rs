@@ -58,6 +58,26 @@ fn emit(text: &str) {
     }
 }
 
+/// The bot this call speaks for: `--bot ID` anywhere before `--`, else
+/// `$BIRD_BOT`. Input commands pass it so a claim by another bot refuses
+/// them; the inbox keeps a read cursor per bot.
+static BOT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+fn bot() -> Option<String> {
+    BOT.get()
+        .cloned()
+        .flatten()
+        .or_else(|| env::var("BIRD_BOT").ok().filter(|b| !b.is_empty()))
+}
+
+/// `params` plus `bot`, when there is one.
+fn with_bot(mut params: Value) -> Value {
+    if let Some(b) = bot() {
+        params["bot"] = json!(b);
+    }
+    params
+}
+
 fn dispatch(args: &[String]) -> Result<Outcome, BirdError> {
     if args.is_empty() || is_help(args) {
         return Ok(Outcome {
@@ -67,11 +87,19 @@ fn dispatch(args: &[String]) -> Result<Outcome, BirdError> {
     }
     let (left, right, has_dd) = split_double_dash(args);
     let json = left.iter().any(|arg| arg == "--json");
-    let left: Vec<&str> = left
+    let mut left: Vec<&str> = left
         .iter()
         .filter(|arg| **arg != "--json")
         .map(String::as_str)
         .collect();
+    if let Some(at) = left.iter().position(|a| *a == "--bot") {
+        let id = left.get(at + 1).copied().ok_or_else(|| usage("--bot takes a bot id"))?;
+        if !crate::name::validate(id) {
+            return Err(usage("--bot ID: [A-Za-z0-9._-], 1 to 64 characters"));
+        }
+        let _ = BOT.set(Some(id.to_string()));
+        left.drain(at..at + 2);
+    }
     let cmd = left.first().copied().unwrap_or("");
     let ctx = Ctx { args: &left[1..], right, has_dd, json };
     match find_command(cmd) {
@@ -317,7 +345,7 @@ fn cmd_send(args: &[&str], text_parts: &[String], has_dd: bool, json_out: bool) 
     let result = call(
         &runtime_dir,
         "pane.send_text",
-        json!({"name": name, "text": text}),
+        with_bot(json!({"name": name, "text": text})),
         Duration::from_secs(10),
     )?;
     if json_out {
@@ -379,7 +407,7 @@ fn cmd_prompt(
         let sent = call(
             &runtime_dir,
             "pane.prompt",
-            json!({"name": name, "text": text, "if_ready": true}),
+            with_bot(json!({"name": name, "text": text, "if_ready": true})),
             Duration::from_secs(10),
         )?;
         let until = until.unwrap_or_else(|| "idle".to_string());
@@ -388,14 +416,14 @@ fn cmd_prompt(
     let result = call(
         &runtime_dir,
         "pane.prompt",
-        json!({
+        with_bot(json!({
             "name": name,
             "text": text,
             "wait": wait,
             "until": until,
             "timeout_ms": timeout_ms,
             "if_ready": true,
-        }),
+        })),
         Duration::from_millis(timeout_ms.unwrap_or(30_000) + 5_000),
     )?;
     if json_out {
@@ -418,7 +446,7 @@ fn cmd_keys(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     let result = call(
         &runtime_dir,
         "pane.send_keys",
-        json!({"name": name, "keys": keys}),
+        with_bot(json!({"name": name, "keys": keys})),
         Duration::from_secs(10),
     )?;
     if json_out {
@@ -488,6 +516,111 @@ fn cmd_wait(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     Ok(ok(format_state_or_bytes(&result)))
 }
 
+/// `bird notify route add NAME --match GLOB --url URL [--secret-file PATH]`,
+/// `route remove NAME`, `route list`: per-bot destinations by pane name.
+/// Panes no route matches use notify.url. URLs are never printed.
+fn notify_route(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
+    let route_usage = "usage: bird notify route add NAME --match GLOB --url URL [--secret-file PATH] | bird notify route remove NAME | bird notify route list";
+    let mut routes: Vec<Value> = crate::config::notify_object()["routes"].as_array().cloned().unwrap_or_default();
+    match args {
+        ["list"] | [] => {}
+        ["remove", name] => {
+            let before = routes.len();
+            routes.retain(|r| r["name"] != *name);
+            if routes.len() == before {
+                return Err(BirdError::new(code::NOT_FOUND, "no route by that name"));
+            }
+            config::set_notify_key("routes", json!(routes))?;
+        }
+        ["add", name, rest @ ..] => {
+            if !crate::name::validate(name) {
+                return Err(usage("route names: [A-Za-z0-9._-], 1 to 64 characters"));
+            }
+            let mut pattern = None;
+            let mut url = None;
+            let mut secret = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let v = rest.get(i + 1).copied().ok_or_else(|| usage(route_usage))?;
+                match rest[i] {
+                    "--match" => pattern = Some(v),
+                    "--url" => url = Some(v),
+                    "--secret-file" => secret = Some(v),
+                    _ => return Err(usage(route_usage)),
+                }
+                i += 2;
+            }
+            let (Some(pattern), Some(url)) = (pattern, url) else {
+                return Err(usage(route_usage));
+            };
+            if !crate::notify::url_ok(url) {
+                return Err(usage("the route url must be https (or http to 127.0.0.1)"));
+            }
+            routes.retain(|r| r["name"] != *name);
+            let mut r = json!({"name": name, "match": pattern, "url": url});
+            if let Some(sf) = secret {
+                r["secret_file"] = json!(sf);
+            }
+            routes.push(r);
+            config::set_notify_key("routes", json!(routes))?;
+        }
+        _ => return Err(usage(route_usage)),
+    }
+    let shown = crate::notify::Settings::load().describe_routes();
+    if json_out {
+        return Ok(ok(shown.to_string()));
+    }
+    let lines: Vec<String> = shown
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| format!("{}: {} -> url {}, secret {}", r["name"].as_str().unwrap_or(""), r["match"].as_str().unwrap_or(""), r["url"].as_str().unwrap_or(""), r["secret"].as_str().unwrap_or("")))
+        .collect();
+    Ok(ok(if lines.is_empty() { "no routes: every event goes to notify.url".into() } else { lines.join("\n") }))
+}
+
+/// `bird claim NAME --bot ID [--ttl 30m]`, `bird claim NAME --release
+/// [--force]`: a bot's lease on a pane.
+fn cmd_claim(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
+    let claim_usage = "usage: bird claim <name> --bot ID [--ttl 30m] | bird claim <name> --release [--bot ID] [--force]";
+    let mut name = None;
+    let mut ttl = None;
+    let mut release = false;
+    let mut force = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--ttl" => {
+                ttl = Some(parse_duration_ms(args.get(i + 1).ok_or_else(|| usage(claim_usage))?)?);
+                i += 1;
+            }
+            "--release" => release = true,
+            "--force" => force = true,
+            other if name.is_none() && !other.starts_with('-') => name = Some(other),
+            _ => return Err(usage(claim_usage)),
+        }
+        i += 1;
+    }
+    let name = name.ok_or_else(|| usage(claim_usage))?;
+    validate_name(name)?;
+    if !release && bot().is_none() {
+        return Err(usage("a claim needs --bot ID (or BIRD_BOT)"));
+    }
+    let runtime_dir = observe_runtime()?;
+    let mut params = with_bot(json!({"name": name, "release": release, "force": force}));
+    if let Some(t) = ttl {
+        params["ttl_ms"] = json!(t);
+    }
+    let result = call(&runtime_dir, "pane.claim", params, Duration::from_secs(10))?;
+    if json_out {
+        return Ok(ok(result.to_string()));
+    }
+    Ok(ok(match result["claim"]["bot"].as_str() {
+        Some(b) => format!("{name}: claimed by {b} for {}s", result["claim"]["until_ms"].as_u64().unwrap_or(0).saturating_sub(now_ms()) / 1000),
+        None => format!("{name}: not claimed"),
+    }))
+}
+
 /// `bird notify test` sends a test event now; `bird notify [--agent NAME]
 /// <text>` sends a note (event `notify`), named after the pane it runs in
 /// unless `--agent` says otherwise.
@@ -498,6 +631,9 @@ fn cmd_notify(args: &[&str], right: &[String], has_dd: bool, json_out: bool) -> 
             ["on"] | ["off"] | ["status"] => return notify_switch(args[0], json_out),
             _ => {}
         }
+    }
+    if !has_dd && args.first() == Some(&"route") {
+        return notify_route(&args[1..], json_out);
     }
     if !has_dd && args.first() == Some(&"replay") {
         let replay_usage = "usage: bird notify replay --since N [--json]";
@@ -604,7 +740,7 @@ fn notify_switch(action: &str, json_out: bool) -> Result<Outcome, BirdError> {
 
 // Inbox: what birdd recorded, read from its files. See inbox.rs. ------------
 
-const INBOX_USAGE: &str = "usage: bird inbox [--since N | --unread] [--limit N] [--wait 25s] | bird inbox ack N | bird inbox clear [<agent>] | bird inbox on|off|status";
+const INBOX_USAGE: &str = "usage: bird inbox [--since N | --unread] [--limit N] [--wait 25s] [--bot ID] | bird inbox ack N [--bot ID] | bird inbox clear [<agent>] | bird inbox on|off|status";
 
 /// `bird inbox on|off|status`, `bird inbox ack N`, and the read: entries
 /// after `--since N` (or after the acknowledged number with `--unread`; the
@@ -635,9 +771,16 @@ fn cmd_inbox(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
         }
         ["ack", n] => {
             let n = parse_u64(n, "the number")?;
-            let acked = crate::inbox::ack(&dir, n)?;
+            let acked = match bot() {
+                Some(b) => crate::inbox::ack_by(&dir, &b, n)?,
+                None => crate::inbox::ack(&dir, n)?,
+            };
             if json_out {
-                return Ok(ok(json!({"acked": acked}).to_string()));
+                let mut v = json!({"acked": acked});
+                if let Some(b) = bot() {
+                    v["bot"] = json!(b);
+                }
+                return Ok(ok(v.to_string()));
             }
             return Ok(ok(format!("acked: {acked}")));
         }
@@ -691,7 +834,10 @@ fn cmd_inbox(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     }
     let since = match (since, unread) {
         (Some(n), _) => n,
-        (None, true) => crate::inbox::acked(&dir),
+        (None, true) => match bot() {
+            Some(b) => crate::inbox::acked_by(&dir, &b),
+            None => crate::inbox::acked(&dir),
+        },
         (None, false) => {
             // The newest N kept entries, counted by entry, not by number:
             // after a clear or prune `latest` can be far above the kept ones.
@@ -1070,7 +1216,7 @@ fn cmd_answer(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     if let Some(q) = &question {
         params["question"] = json!(q);
     }
-    let answered = call(&runtime_dir, "pane.answer", params, Duration::from_secs(15))?;
+    let answered = call(&runtime_dir, "pane.answer", with_bot(params), Duration::from_secs(15))?;
     if !wait {
         if json_out {
             return Ok(ok(answered.to_string()));
@@ -1319,13 +1465,21 @@ fn set_inbox(key: &str, value: &str) -> Result<(), BirdError> {
 }
 
 const CONFIG_USAGE: &str =
-    "usage: bird config [sounds|notifications|show_last_screen on|off] [--json]\n       bird config sound_events.done|sound_events.blocked|notification_events.done|notification_events.blocked on|off\n       bird config tui.mouse|tui.ascii|tui.motion on|off | tui.leader C-]|C-^|C-_ | tui.attach rendered|passthrough";
+    "usage: bird config [sounds|notifications|show_last_screen on|off] [--json]\n       bird config sound_events.done|sound_events.blocked|notification_events.done|notification_events.blocked on|off\n       bird config tui.mouse|tui.ascii|tui.motion on|off | tui.leader C-]|C-^|C-_ | tui.attach rendered|passthrough\n       bird config guard.block_esc|guard.refuse_mid_turn on|off";
 
 fn cmd_config(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     match args {
         [] => {}
         [key, value] if key.starts_with("notify.") => set_notify(&key["notify.".len()..], value)?,
         [key, value] if key.starts_with("inbox.") => set_inbox(&key["inbox.".len()..], value)?,
+        [key, value] if key.starts_with("guard.") => {
+            let on = match *value {
+                "on" | "true" => true,
+                "off" | "false" => false,
+                _ => return Err(usage(CONFIG_USAGE)),
+            };
+            config::set_guard_key(&key["guard.".len()..], on)?;
+        }
         [key, value] if key.starts_with("sound_events.") || key.starts_with("notification_events.") => {
             let (group, event) = key.split_once('.').unwrap_or_default();
             let on = match *value {
@@ -2309,6 +2463,7 @@ Bird is off until `bird enable`.
   bird send <name> -- <text>
   bird prompt <name> [--wait] [--until STATE] [--timeout 60s] <text>
   bird keys <name> <KEY>...
+  bird claim <name> --bot ID [--ttl 30m] | --release [--force]
   bird wait <name> [--until STATE] [--timeout 60s]
   bird seen <name> [--id N]
   bird seen --all
@@ -2327,12 +2482,15 @@ Bird is off until `bird enable`.
   bird notify on|off|status [--json]
   bird notify <text> [--agent NAME]
   bird notify test
+  bird notify replay --since N
+  bird notify route add|remove|list
   bird inbox on|off|status [--json]
-  bird inbox [--since N | --unread] [--limit N] [--json]
-  bird inbox ack N
+  bird inbox [--since N | --unread] [--limit N] [--wait 25s] [--bot ID] [--json]
+  bird inbox ack N [--bot ID]
   bird inbox clear [<agent>]
   bird hook <claude|codex>
-  bird hooks print|install|uninstall <claude|codex> [--dir PATH]
+  bird hooks status|on|off [claude|codex|grok]
+  bird hooks print|install|uninstall <claude|codex|grok> [--dir PATH]
   bird stop <id|name>                 (alias: exit)
   bird reattach <id|name> [--observe]
   bird resume <id|name> [--stop]
