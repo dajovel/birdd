@@ -1053,7 +1053,12 @@ fn webhook_notify_is_a_switch_that_starts_off() {
     let secret = guard.base.join("webhook-secret");
     must(guard.run(&["config", "notify.secret_file", secret.to_str().unwrap()]));
     let off = guard.zsh_json("notify status --json");
-    assert_eq!(off, serde_json::json!({"enabled": false, "url": "unset", "secret": "missing"}));
+    assert_eq!(
+        (off["enabled"].clone(), off["url"].clone(), off["secret"].clone()),
+        (Value::Bool(false), "unset".into(), "missing".into()),
+        "{off}"
+    );
+    assert_eq!(off["delivery"]["queued"], 0, "{off}");
 
     // Refused without a url, then without a usable secret; it stays off.
     let refused = guard.zsh("notify on");
@@ -1093,7 +1098,12 @@ fn webhook_notify_is_a_switch_that_starts_off() {
     guard.zsh_json("notify 'now on' --agent a --json");
     mock.wait_event("notify", 1, Duration::from_secs(5));
     let off = guard.zsh_json("notify off --json");
-    assert_eq!(off, serde_json::json!({"enabled": false, "url": "set", "secret": "ok"}));
+    assert_eq!(
+        (off["enabled"].clone(), off["url"].clone(), off["secret"].clone()),
+        (Value::Bool(false), "set".into(), "ok".into()),
+        "{off}"
+    );
+    assert_eq!(off["delivery"]["sent"], 1, "delivery health: {off}");
     assert!(secret.exists());
     let cfg: Value = serde_json::from_slice(&guard.zsh("config --json").stdout).unwrap();
     assert_eq!(cfg["notify"]["url"], url.as_str(), "{cfg}");
@@ -1625,4 +1635,68 @@ fn hooks_switch_per_agent_and_report_health() {
     let again = guard.zsh_json("hooks off grok --json");
     assert_eq!(again["changed"], false, "{again}");
     assert!(!guard.base.join("codex-home/hooks.json").exists(), "codex untouched");
+}
+
+/// Wake-ups survive a daemon restart: a question whose POST failed is kept
+/// on disk and sent by the next daemon with the same event id. A question
+/// is never dropped for the hourly limit. Delivery health shows in notify
+/// status; replay sends inbox entries again; inbox --wait long-polls.
+#[test]
+fn questions_are_queued_on_disk_and_survive_a_restart() {
+    let guard = Guard::new(None);
+    let mock = Mock::start();
+    webhook_setup(&guard, &mock);
+    must(guard.run(&["inbox", "on"]));
+    must(guard.run(&["config", "notify.max_per_hour", "1"]));
+    must(guard.run(&["config", "notify.hold_s", "0.5"]));
+    must(guard.run(&["daemon", "start"]));
+    // The hour's one POST goes to a note.
+    guard.zsh_json("notify 'uses the budget' --agent a --json");
+    mock.wait_event("notify", 1, Duration::from_secs(8));
+    // A question, over the hourly limit, and its first POST fails.
+    mock.statuses.lock().unwrap().push(503);
+    let (ctl, _inbox) = scripted_agent(&guard, "gq", "grok", GROK_IDLE);
+    wait_state(&guard, "gq", "idle");
+    fs::write(&ctl, GROK_QUESTION).unwrap();
+    let first = mock.wait_event("waiting", 1, Duration::from_secs(10));
+    let eid = first[0].body["event_id"].as_str().unwrap().to_string();
+    assert_eq!(first[0].body["question"]["text"], "Did you hear the birdd sound?", "{:?}", first[0].body);
+    let queue = guard.base.join("data/bird/inbox/outbox.jsonl");
+    wait_for("the failed question queued on disk", Duration::from_secs(5), || {
+        let text = fs::read_to_string(&queue).unwrap_or_default();
+        (!text.contains(&eid)).then_some(text)
+    });
+    assert!(!fs::read_to_string(&queue).unwrap().contains(SECRET), "no secret on disk");
+    let st = guard.zsh_json("notify status --json");
+    assert_eq!(st["delivery"]["queued_waiting"], 1, "{st}");
+    assert_eq!(st["delivery"]["ok"], false, "{st}");
+    // Restart before the retry: the next daemon sends it, same event id.
+    must(guard.run(&["daemon", "stop"]));
+    must(guard.run(&["daemon", "start"]));
+    let again = mock.wait_event("waiting", 2, Duration::from_secs(15));
+    assert_eq!(again[1].body["event_id"], eid.as_str(), "the same delivery");
+    wait_for("queue empty", Duration::from_secs(5), || queue.exists().then(|| "still queued".to_string()));
+    let st = guard.zsh_json("notify status --json");
+    assert_eq!(st["delivery"]["queued"], 0, "{st}");
+    assert_eq!(st["delivery"]["ok"], true, "{st}");
+    assert!(st["delivery"]["sent"].as_u64().unwrap() >= 2, "{st}");
+    assert_eq!(st["delivery"]["dropped"], 0, "{st}");
+    let human = String::from_utf8_lossy(&guard.zsh("notify status").stdout).to_string();
+    assert!(human.contains("delivery: ok") && !human.contains("127.0.0.1"), "{human}");
+    let log = fs::read_to_string(guard.base.join("rt/birdd.log")).unwrap_or_default();
+    assert!(log.contains("notify_over_rate") && log.contains("notify_requeued"), "{log}");
+
+    // Replay: inbox entries are POSTed again, marked replay, new ids.
+    let before = mock.hits().len();
+    let r = guard.zsh_json("notify replay --since 0 --json");
+    assert!(r["queued"].as_u64().unwrap() >= 2, "{r}");
+    wait_for("replayed", Duration::from_secs(8), || (mock.hits().len() < before + 2).then(|| format!("{}", mock.hits().len())));
+    let replayed: Vec<Hit> = mock.hits().into_iter().filter(|h| h.body["replay"] == true).collect();
+    assert!(replayed.iter().any(|h| h.body["event"] == "waiting" && h.body["event_id"] != eid.as_str()), "replay has new ids");
+
+    // inbox --wait: nothing new comes back empty after the wait.
+    let latest = guard.zsh_json("inbox status --json")["latest"].as_u64().unwrap();
+    let waited = guard.zsh_json(&format!("inbox --since {latest} --wait 600ms --json"));
+    assert_eq!(waited["timed_out"], true, "{waited}");
+    assert_eq!(waited["entries"], serde_json::json!([]));
 }
