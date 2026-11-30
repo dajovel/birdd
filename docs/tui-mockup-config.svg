@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="932" height="492" viewBox="0 0 932 492" xml:space="preserve">
-<title>bird tui mockup: Config tab</title>
+<title>birdd — Config</title>
 <!-- Grid: one cell is 9 x 20 px. Column c starts at x = 16 + 9c; row r has its baseline at y = 31 + 20r. -->
 <style>
 text{font-family:Menlo,"SF Mono",Monaco,Consolas,monospace;font-size:15px;fill:#c8c8c8;white-space:pre}
@@ -10,12 +10,14 @@ text{font-family:Menlo,"SF Mono",Monaco,Consolas,monospace;font-size:15px;fill:#
 
 <!-- tab bar -->
 <rect x="16" y="16" width="900" height="20" fill="#0e0e0e"/>
-<text x="34" y="31"><tspan class="fd">Agents 6 </tspan><tspan class="yel b">◆1</tspan></text>
-<text x="151" y="31" class="fd">Inbox 3</text>
-<text x="232" y="31" class="fd">Commands</text>
-<rect x="313" y="16" width="90" height="20" fill="#73daca"/>
-<text x="322" y="31" class="dark b">▸ Config</text>
-<text x="772" y="31"><tspan class="dim">birdd </tspan><tspan class="grn">●</tspan><tspan class="fd"> running</tspan></text>
+<text x="25" y="31" class="teal b">birdd</text>
+<text x="79" y="31" class="dim">│</text>
+<text x="106" y="31"><tspan class="fd">Agents 6 </tspan><tspan class="yel b">◆1</tspan></text>
+<text x="223" y="31" class="fd">Inbox 3</text>
+<text x="304" y="31" class="fd">Commands</text>
+<rect x="385" y="16" width="90" height="20" fill="#73daca"/>
+<text x="394" y="31" class="dark b">▸ Config</text>
+<text x="763" y="31"><tspan class="dim">daemon </tspan><tspan class="grn">●</tspan><tspan class="fd"> running</tspan></text>
 
 <!-- left pane: settings (focused) -->
 <rect x="20.5" y="46" width="423" height="400" rx="6" fill="none" stroke="#73daca" stroke-width="1.5"/>

@@ -1,8 +1,11 @@
-# bird tui — design
+# birdd, the terminal app — design
 
-Status: design for review. No code yet.
+Status: approved; building. Decisions taken: the app opens by typing bare
+`birdd` in a terminal (section 1a); mouse off by default; `Ctrl-]` is the
+attach leader. Mockups: `docs/tui-mockup-agents.svg`,
+`docs/tui-mockup-commands.svg`, `docs/tui-mockup-config.svg`.
 
-`bird tui` is a full-screen terminal app for a person: see every agent and its
+Typing `birdd` in a terminal opens a full-screen app for a person: see every agent and its
 state at a glance, watch one live, type into it, start and wind down agents,
 run any `bird` command with a form, read the inbox, and switch every setting
 on or off. It is to Bird what herdr is to herdr's server, with calmer drawing
@@ -16,13 +19,63 @@ the same command table.
 
 | Question | Decision |
 |---|---|
-| Binary | No new binary. `bird tui` is one more entry in the command table (`src/cli/commands.rs`), so `bird help --json` lists it and INSTALL.md is unchanged. Code lives in `src/tui/`. |
+| Binary | No new binary. Bare `birdd` in an interactive terminal opens the app; every way the daemon is started today still starts the daemon (section 1a). `bird tui` (alias `ui`) is also in the command table, so `bird help --json` lists it; it opens the same app. INSTALL.md is unchanged. Code lives in `src/tui/`, in the library both binaries link. |
 | Crates | None added. `std`, `libc` (raw mode, `poll`, `ioctl`, signals), `serde_json` (socket and CLI output). See section 9 for the honest assessment. |
 | Reads | Straight from the socket: `pane.list`, `pane.get`, `events.list` (long poll), `pane.attach` (observe for the preview), `pane.pending`, `config.get`; inbox files read the way `bird inbox` reads them. |
 | Changes | Every change runs the `bird` binary itself (`current_exe()`, argv list, never a shell, `--json`). The footer shows the exact command first. One code path for behaviour, validation, and `ask_first`. |
 | Attach | Ctrl-] is the leader. Ctrl-] d detaches. Ctrl-] Ctrl-] sends a real Ctrl-]. Escape is never sent by the TUI; keys the person types while attached go through unchanged, Tab and Shift-Tab included. |
 | Look | The Neovim config's `grok` colorscheme: `#171717` surface, teal `#73daca` focus ring, the same state colors as the Neovim Bird float. |
 | Motion | None by default. No spinners, no pulsing. Redraw only on change, diffed, inside synchronized output. |
+
+## 1a. Opening the app with bare `birdd`
+
+Today `birdd` has one job: start the daemon (lock the runtime directory,
+double-fork, bind the socket). Every launcher in the tree starts it the same
+way, with no arguments and with stdin and stdout on `/dev/null`:
+
+| Launcher | How it starts birdd |
+|---|---|
+| `bird daemon start`, any `bird` command that needs the daemon | `client::ensure_daemon` → `runtime::spawn_sibling`: stdin and stdout `/dev/null`, stderr a pipe |
+| `bird daemon restart` (CLI and the Neovim `U` key) | old daemon exits, then the same `ensure_daemon` path |
+| launchd login item (INSTALL.md step 8) | runs `bird daemon start`, so the same path |
+| tests (`tests/m1.rs`) | `Command::output()`: stdin `/dev/null`, stdout and stderr pipes |
+
+So the rule that keeps all of them working is:
+
+**birdd opens the app only when it has no arguments, stdin and stdout are
+both terminals, and it is the terminal's foreground process group.
+Anything else is the daemon, exactly as now.**
+
+- `isatty(0)` and `isatty(1)`, plus `tcgetpgrp(0) == getpgrp()`, checked in
+  `src/bin/birdd.rs` before `daemon::run()` is called. Nothing in the daemon
+  path changes, so its startup, lock, double fork, and error file stay
+  byte-for-byte the same.
+- `birdd &` from an interactive shell is not in the foreground, so it still
+  starts the daemon instead of stopping on `SIGTTIN`. `birdd > log`,
+  `birdd < /dev/null`, `nohup birdd`, and launchd jobs are not terminals on
+  both ends, so they start the daemon.
+- `birdd --daemon` always starts the daemon, terminal or not (for a person
+  who wants the old behaviour by hand). `birdd --tui` always tries the app
+  and fails with a clear message when there is no terminal. `birdd --help`
+  prints both. Today birdd ignores its arguments; after this change any
+  other argument is refused with a usage message instead of silently
+  starting the daemon. No launcher passes arguments, so none is affected.
+- The app is a client, never the daemon: when Bird is enabled and the
+  socket is not live, it starts the daemon through the same
+  `ensure_daemon` path as `bird` (so typing `birdd` still leaves a running
+  daemon behind, as it did before), then connects. Quitting the app never
+  stops the daemon or any agent.
+- Bird disabled: plain daemon start fails with `disabled`, as now. The app
+  opens on the Config tab with the "Bird is off" banner and does not start
+  the daemon until Bird is enabled there.
+- Inside a Bird pane (`BIRD_SOCKET` set) the app talks to that pane's
+  daemon, like `bird` does.
+- A new birdd started by an older `bird` (or the reverse) still works: the
+  old launcher passes no arguments and redirects stdio, which this rule
+  sends to the daemon.
+- Integration tests (section 10) cover each launcher row above against a
+  build with the app, plus `birdd &`, `birdd --daemon` in a pty, and bare
+  `birdd` in a pty opening the app.
 
 ## 2. Layout and tabs
 
@@ -573,7 +626,8 @@ Each phase ends with `cargo test`, the tests above that apply, a commit,
 and a push (never force).
 
 1. **Terminal core.** `src/tui/{term,input,render,theme}.rs`, `src/width.rs`,
-   `bird tui` in the command table. Draws the tab bar and empty tabs;
+   the launch rule in `src/bin/birdd.rs` (section 1a, with its launcher
+   tests), and `bird tui` / `ui` in the command table. Draws the tab bar and empty tabs;
    Tab/Shift-Tab, `1`–`4`, `?`, `q`, resize, suspend, restore.
 2. **Agents list.** Events thread, priority list, state glyphs, side
    details, dialogs (confirm, picker, text field), actions through the `bird`
@@ -592,13 +646,13 @@ and a push (never force).
    as golden tests; then the rendered attach with its top bar, default once
    its tests pass (`passthrough` stays as a setting).
 8. **Polish and docs.** Mouse, ASCII glyphs, 256-color and `NO_COLOR`,
-   README and AGENTS.md sections for `bird tui`.
+   README and AGENTS.md sections for the app (`birdd`, and `bird tui`).
 
-## 12. Open questions
+## 12. Decisions
 
-1. `bird tui` versus a short alias (`bird ui`)? The design uses `tui` with
-   `ui` as an alias.
-2. Should `q` ask before quitting while an attach is open in another TUI
-   window? Proposed: no; quitting never ends anything.
-3. Mouse off by default (keeps the terminal's own text selection)? Proposed:
-   off.
+1. The app opens with bare `birdd` (section 1a); `bird tui`, alias `ui`,
+   opens it too.
+2. `q` never asks; quitting never ends anything.
+3. Mouse is off by default (keeps the terminal's own text selection).
+4. `Ctrl-]` is the attach leader; `Ctrl-] d` detaches; `Ctrl-] Ctrl-]`
+   sends a real `Ctrl-]`.
