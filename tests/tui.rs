@@ -1,0 +1,315 @@
+//! The birdd app, driven in a real pty and read back through Bird's own
+//! terminal emulator. Every run uses an isolated HOME, runtime, config, and
+//! data directory; the user's daemon is never touched.
+
+use bird::vt::Vt;
+use std::fs;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub struct Env {
+    pub base: PathBuf,
+}
+
+impl Env {
+    pub fn new(enabled: bool) -> Self {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() % 1_000_000_000;
+        let base = std::env::temp_dir().join(format!("bt-{nanos}-{n}"));
+        for sub in ["rt", "cfg/bird", "data", "home", "work"] {
+            fs::create_dir_all(base.join(sub)).unwrap();
+        }
+        let env = Self { base };
+        if enabled {
+            env.write_config("{\"enabled\":true}\n");
+        }
+        env
+    }
+
+    pub fn write_config(&self, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = self.base.join("cfg/bird");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let file = dir.join("config.json");
+        fs::write(&file, body).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    pub fn pairs(&self) -> Vec<(String, String)> {
+        let mut out = vec![
+            ("HOME".into(), self.base.join("home").display().to_string()),
+            ("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()),
+            ("TERM".into(), "xterm-256color".into()),
+            ("COLORTERM".into(), "truecolor".into()),
+            ("LANG".into(), "en_US.UTF-8".into()),
+            ("BIRD_RUNTIME_DIR".into(), self.base.join("rt").display().to_string()),
+            ("XDG_CONFIG_HOME".into(), self.base.join("cfg").display().to_string()),
+            ("XDG_DATA_HOME".into(), self.base.join("data").display().to_string()),
+        ];
+        if let Ok(tmp) = std::env::var("TMPDIR") {
+            out.push(("TMPDIR".into(), tmp));
+        }
+        out
+    }
+
+    pub fn bird(&self, args: &[&str]) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bird"));
+        cmd.args(args).env_clear().stdin(Stdio::null());
+        for (k, v) in self.pairs() {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    }
+
+    pub fn socket(&self) -> PathBuf {
+        self.base.join("rt/bird.sock")
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = self.bird(&["daemon", "stop"]);
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+/// A program on a pty, with its screen kept by `Vt`.
+pub struct Term {
+    pub pty: bird::pty::Pty,
+    pub vt: Vt,
+    pub bytes: usize,
+    pub exited: Option<i32>,
+}
+
+impl Term {
+    pub fn spawn(env: &Env, argv: &[&str]) -> Self {
+        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        let pty = bird::pty::spawn(&argv, &env.base.join("work"), &env.pairs()).unwrap();
+        let mut t = Self { pty, vt: Vt::new(120, 40), bytes: 0, exited: None };
+        t.resize(120, 40);
+        t
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        let ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
+        unsafe { libc::ioctl(self.pty.master.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
+        self.vt.resize(cols as usize, rows as usize);
+    }
+
+    /// Read whatever arrives for `ms` milliseconds.
+    pub fn pump(&mut self, ms: u64) {
+        let end = Instant::now() + Duration::from_millis(ms);
+        let fd = self.pty.master.as_raw_fd();
+        let mut buf = [0u8; 65536];
+        loop {
+            let left = end.saturating_duration_since(Instant::now()).as_millis() as i32;
+            let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            let rc = unsafe { libc::poll(&mut p, 1, left) };
+            if rc <= 0 {
+                break;
+            }
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n <= 0 {
+                self.reap();
+                break;
+            }
+            self.bytes += n as usize;
+            self.vt.feed(&buf[..n as usize]);
+        }
+        self.reap();
+    }
+
+    fn reap(&mut self) {
+        if self.exited.is_some() {
+            return;
+        }
+        let mut status = 0;
+        let rc = unsafe { libc::waitpid(self.pty.pid, &mut status, libc::WNOHANG) };
+        if rc == self.pty.pid {
+            self.exited = Some(if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { 128 + libc::WTERMSIG(status) });
+        }
+    }
+
+    pub fn screen(&self) -> String {
+        self.vt.screen_lines().join("\n")
+    }
+
+    /// Wait until the screen contains `text`.
+    pub fn wait_for(&mut self, text: &str, secs: u64) -> bool {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            if self.screen().contains(text) {
+                return true;
+            }
+            self.pump(50);
+        }
+        self.screen().contains(text)
+    }
+
+    pub fn send(&mut self, bytes: &[u8]) {
+        bird::pty::write_master(self.pty.master.as_raw_fd(), bytes).unwrap();
+    }
+
+    pub fn wait_exit(&mut self, secs: u64) -> Option<i32> {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while self.exited.is_none() && Instant::now() < end {
+            self.pump(50);
+        }
+        self.exited
+    }
+}
+
+impl Drop for Term {
+    fn drop(&mut self) {
+        if self.exited.is_none() {
+            unsafe { libc::kill(self.pty.pid, libc::SIGKILL) };
+            let mut status = 0;
+            unsafe { libc::waitpid(self.pty.pid, &mut status, 0) };
+        }
+    }
+}
+
+fn wait_path(path: &Path, secs: u64) -> bool {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < end {
+        if path.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    path.exists()
+}
+
+const BIRDD: &str = env!("CARGO_BIN_EXE_birdd");
+
+#[test]
+fn bare_birdd_in_a_terminal_opens_the_app_and_restores_on_quit() {
+    let env = Env::new(false);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("▸ Agents", 5), "{}", t.screen());
+    assert!(t.vt.alt_screen(), "the app uses the alternate screen");
+    let top = t.vt.screen_lines()[0].clone();
+    assert!(top.contains("birdd"), "{top}");
+    t.send(b"\t");
+    assert!(t.wait_for("▸ Commands", 3), "{}", t.screen());
+    t.send(b"\x1b[Z");
+    assert!(t.wait_for("▸ Agents", 3), "{}", t.screen());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+    assert!(!t.vt.alt_screen(), "alternate screen left");
+    assert!(t.vt.cursor_visible(), "cursor shown again");
+    assert!(!t.vt.bracketed_paste(), "paste mode off");
+    assert!(!env.socket().exists(), "disabled: the app does not start the daemon");
+}
+
+#[test]
+fn sigterm_and_sighup_restore_the_terminal() {
+    for sig in [libc::SIGTERM, libc::SIGHUP] {
+        let env = Env::new(false);
+        let mut t = Term::spawn(&env, &[BIRDD]);
+        assert!(t.wait_for("▸ Agents", 5));
+        unsafe { libc::kill(t.pty.pid, sig) };
+        assert_eq!(t.wait_exit(5), Some(0), "signal {sig}");
+        assert!(!t.vt.alt_screen() && t.vt.cursor_visible(), "signal {sig}");
+    }
+}
+
+#[test]
+fn idle_app_writes_nothing_and_redraws_on_resize() {
+    let env = Env::new(false);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("▸ Agents", 5));
+    t.pump(300);
+    let before = t.bytes;
+    t.pump(2500);
+    assert_eq!(t.bytes, before, "an idle app writes nothing");
+    t.resize(70, 20);
+    assert!(t.wait_for("quit", 3));
+    t.pump(200);
+    let lines = t.vt.screen_lines();
+    assert!(lines[19].contains("quit"), "footer on the new last row: {lines:?}");
+    t.resize(40, 10);
+    assert!(t.wait_for("window too small", 3), "{}", t.screen());
+    t.resize(100, 30);
+    assert!(t.wait_for("▸ Agents", 3));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}
+
+#[test]
+fn every_launcher_still_starts_the_daemon() {
+    // No terminal (as spawn_sibling, launchd via bird daemon start, and the
+    // tests start it): the daemon, exactly as before.
+    let env = Env::new(true);
+    let out = env.bird(&["daemon", "start", "--json"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(wait_path(&env.socket(), 5));
+    let out = env.bird(&["daemon", "stop"]);
+    assert!(out.status.success());
+
+    let env = Env::new(true);
+    let mut cmd = Command::new(BIRDD);
+    cmd.env_clear().stdin(Stdio::null());
+    for (k, v) in env.pairs() {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(wait_path(&env.socket(), 5), "bare birdd without a terminal is the daemon");
+
+    // --daemon in a terminal: the daemon.
+    let env = Env::new(true);
+    let mut t = Term::spawn(&env, &[BIRDD, "--daemon"]);
+    assert!(wait_path(&env.socket(), 5), "{}", t.screen());
+    t.pump(100);
+    assert!(!t.screen().contains("Agents"));
+
+    // Started in the background of a job-control shell (`birdd &`): the
+    // daemon, not the app.
+    let env = Env::new(true);
+    let script = format!("set -m; {BIRDD} & wait");
+    let mut t = Term::spawn(&env, &["/bin/sh", "-c", &script]);
+    assert!(wait_path(&env.socket(), 5), "{}", t.screen());
+    t.pump(100);
+    assert!(!t.screen().contains("Agents"));
+}
+
+#[test]
+fn birdd_flags() {
+    let env = Env::new(false);
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(BIRDD);
+        cmd.args(args).env_clear().stdin(Stdio::null());
+        for (k, v) in env.pairs() {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    };
+    let help = run(&["--help"]);
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--daemon"));
+    let bad = run(&["--frobnicate"]);
+    assert_eq!(bad.status.code(), Some(2));
+    let tui = run(&["--tui"]);
+    assert_eq!(tui.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&tui.stderr).contains("needs a terminal"));
+    let disabled = run(&[]);
+    assert!(!disabled.status.success());
+    assert!(String::from_utf8_lossy(&disabled.stderr).contains("disabled"));
+}
+
+#[test]
+fn bird_tui_opens_the_same_app() {
+    let env = Env::new(false);
+    let mut t = Term::spawn(&env, &[env!("CARGO_BIN_EXE_bird"), "tui"]);
+    assert!(t.wait_for("▸ Agents", 5), "{}", t.screen());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+    let help = env.bird(&["help", "ui", "--json"]);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("\"name\":\"tui\""));
+}
