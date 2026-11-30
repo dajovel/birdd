@@ -151,6 +151,8 @@ struct Meta {
     last_prompt: Option<(String, u64)>,
     /// The current turn: started by a prompt or an answer through Bird.
     turn: Turn,
+    /// A bot's lease on this pane (`bird claim`): bot id, until (unix ms).
+    claim: Option<(String, u64)>,
 }
 
 /// One turn of an agent: what started it, and how its end was known.
@@ -167,6 +169,98 @@ struct Turn {
     /// How the end was known: `hook` (confirmed by the agent's own hook),
     /// `screen` (guessed from a still screen), or `exited`; and when.
     done: Option<(&'static str, u64)>,
+}
+
+/// The live claim, if any (an expired one is no claim).
+fn active_claim(meta: &Meta) -> Option<(String, u64)> {
+    meta.claim.clone().filter(|(_, until)| *until > unix_ms())
+}
+
+fn claim_json(meta: &Meta) -> Value {
+    match active_claim(meta) {
+        Some((bot, until)) => json!({"bot": bot, "until_ms": until}),
+        None => Value::Null,
+    }
+}
+
+/// Input from a bot: refused while another bot holds a claim on the pane.
+fn check_claim(pane: &Pane, params: &Value) -> Result<(), BirdError> {
+    let meta = lock_meta(&pane.meta);
+    let Some((owner, until)) = active_claim(&meta) else {
+        return Ok(());
+    };
+    let bot = params.get("bot").and_then(Value::as_str).unwrap_or("");
+    if bot == owner {
+        return Ok(());
+    }
+    let left = until.saturating_sub(unix_ms()) / 1000;
+    Err(BirdError::new(
+        code::CLAIMED,
+        format!("claimed by bot {owner} for {left}s more: pass --bot {owner}, or release it (bird claim NAME --release --force)"),
+    ))
+}
+
+/// The input guards, from the config (both on unless set off).
+fn guards() -> (bool, bool) {
+    let g = crate::config::guard_object();
+    (g["block_esc"] != false, g["refuse_mid_turn"] != false)
+}
+
+/// `refuse_mid_turn`: raw input to an agent while it works is refused, so
+/// it never lands in the middle of a turn. A question (waiting) may still
+/// be navigated with keys.
+fn check_mid_turn(pane: &Pane) -> Result<(), BirdError> {
+    if !guards().1 {
+        return Ok(());
+    }
+    let meta = lock_meta(&pane.meta);
+    if pane_agent(&meta).is_some() && meta.status.activity == Activity::Working {
+        return Err(BirdError::new(
+            code::BUSY,
+            "the agent is working: raw input is refused mid-turn (guard.refuse_mid_turn); wait until it is idle",
+        ));
+    }
+    Ok(())
+}
+
+/// A lone Escape byte (not the start of a CSI or SS3 sequence such as an
+/// arrow key).
+fn has_lone_esc(bytes: &[u8]) -> bool {
+    bytes.iter().enumerate().any(|(i, b)| *b == 0x1b && !matches!(bytes.get(i + 1), Some(b'[') | Some(b'O')))
+}
+
+fn esc_blocked() -> BirdError {
+    BirdError::new(code::BLOCKED, "Escape is blocked (guard.block_esc): bird config guard.block_esc off to allow it")
+}
+
+/// `pane.claim {name, bot, ttl_ms?, release?, force?}`: take, renew, or
+/// release a bot's lease on a pane. Another bot's live claim is refused
+/// (`claimed`) unless `force` (for the person at the keyboard).
+fn pane_claim(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
+    let pane = lookup(server, params)?;
+    let bot = params.get("bot").and_then(Value::as_str).unwrap_or("");
+    let release = params.get("release").and_then(Value::as_bool).unwrap_or(false);
+    let force = params.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let mut meta = lock_meta(&pane.meta);
+    if let Some((owner, until)) = active_claim(&meta) {
+        if owner != bot && !force {
+            let left = until.saturating_sub(unix_ms()) / 1000;
+            return Err(BirdError::new(code::CLAIMED, format!("claimed by bot {owner} for {left}s more")));
+        }
+    }
+    if release {
+        meta.claim = None;
+    } else {
+        if !crate::name::validate(bot) {
+            return Err(BirdError::new(code::INVALID_REQUEST, "--bot ID: [A-Za-z0-9._-], 1 to 64 characters"));
+        }
+        let ttl = params.get("ttl_ms").and_then(Value::as_u64).unwrap_or(30 * 60 * 1000).clamp(1000, 24 * 3600 * 1000);
+        meta.claim = Some((bot.to_string(), unix_ms() + ttl));
+    }
+    let out = json!({"name": pane.name(), "claim": claim_json(&meta)});
+    drop(meta);
+    server.log.event("pane_claim", &[("name", &pane.name()), ("bot", bot), ("release", if release { "true" } else { "false" })]);
+    Ok(out)
 }
 
 fn turn_json(t: &Turn) -> Value {
@@ -674,6 +768,7 @@ fn dispatch(server: &Arc<Server>, line: &str, peer: Option<i32>) -> (Value, bool
         "pane.resume" => restart_method(server, &params, true),
         "hook.report" => hook_report(server, &params, peer),
         "hooks.health" => Ok(hooks_health(server)),
+        "pane.claim" => pane_claim(server, &params),
         "config.get" => Ok(crate::config::settings_json()),
         "pane.state" => pane_state(server, &params),
         "pane.lines" => pane_lines(server, &params),
@@ -922,6 +1017,7 @@ fn new_meta(cwd: &str, argv: &[String], status: Status, start_sec: u64) -> Meta 
         session_checked: None,
         last_prompt: None,
         turn: Turn::default(),
+        claim: None,
     }
 }
 
@@ -1312,6 +1408,7 @@ fn get_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
         "completion_id": meta.status.completion_id,
         "acked_id": meta.status.acked_id,
         "turn": turn_json(&meta.turn),
+        "claim": claim_json(&meta),
         "session_id": meta.status.session_id,
         "last_change_unix_ms": meta.last_change_ms,
         "exit_code": meta.exit_code,
@@ -1381,6 +1478,11 @@ fn fit_lines(lines: Vec<String>, budget: usize) -> (Vec<String>, bool) {
 fn send_text(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let pane = lookup(server, params)?;
     let text = required_str(params, "text")?;
+    check_claim(&pane, params)?;
+    if guards().0 && has_lone_esc(text.as_bytes()) {
+        return Err(esc_blocked());
+    }
+    check_mid_turn(&pane)?;
     let bytes = write_pane(&pane, text.as_bytes())?;
     server.log.event(
         "pane_send",
@@ -1395,6 +1497,7 @@ fn send_text(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
 fn prompt(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let pane = lookup(server, params)?;
     let text = required_str(params, "text")?;
+    check_claim(&pane, params)?;
     if params.get("if_ready").and_then(|v| v.as_bool()).unwrap_or(false) {
         ready_for_prompt(&pane)?;
     }
@@ -1443,6 +1546,11 @@ fn prompt(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
 fn send_keys(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let pane = lookup(server, params)?;
     let keys = required_strings(params, "keys")?;
+    check_claim(&pane, params)?;
+    if guards().0 && keys.iter().any(|k| k == "Esc") {
+        return Err(esc_blocked());
+    }
+    check_mid_turn(&pane)?;
     // Check every name first, so a typo sends nothing.
     let mut seqs = Vec::new();
     for key in &keys {
@@ -2409,6 +2517,9 @@ fn pane_state(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> 
     if meta.turn.id > 0 {
         body["turn"] = turn_json(&meta.turn);
     }
+    if meta.claim.is_some() {
+        body["claim"] = claim_json(&meta);
+    }
     drop(meta);
     if state == "waiting" {
         if let Some(q) = agentapi::question(&screen) {
@@ -2520,6 +2631,7 @@ fn pane_answer(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError>
     if choice.is_some() == text.is_some() {
         return Err(BirdError::new(code::INVALID_REQUEST, "give a choice or --text, not both"));
     }
+    check_claim(&pane, params)?;
     if bot_state(&lock_meta(&pane.meta)) != "waiting" {
         return Err(BirdError::new(code::NOT_WAITING, "the agent is not waiting for an answer"));
     }
@@ -2784,6 +2896,7 @@ fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
                     }),
                     NotifyMsg::Replay(entries) => {
                         let now_ms = unix_ms();
+                        let routing = crate::notify::Settings::load();
                         for e in entries {
                             let event = e["kind"].as_str().unwrap_or("notify").to_string();
                             let eid = crate::outbox::new_eid(now_ms, &mut eids);
@@ -2795,10 +2908,16 @@ fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
                             if event == "notify" {
                                 body["text"] = e["text"].clone();
                             }
-                            outbox.push(crate::outbox::Item {
-                                eid, event, name: e["name"].as_str().unwrap_or("").to_string(), route: "default".into(),
-                                body: body.to_string(), attempt: 0, next_ms: now_ms, created_ms: now_ms,
-                            });
+                            let name = e["name"].as_str().unwrap_or("").to_string();
+                            for (k, route) in routing.destinations(&name).into_iter().enumerate() {
+                                let eid = if k == 0 { eid.clone() } else { crate::outbox::new_eid(now_ms, &mut eids) };
+                                body["event_id"] = json!(eid);
+                                body["route"] = json!(route);
+                                outbox.push(crate::outbox::Item {
+                                    eid, event: event.clone(), name: name.clone(), route,
+                                    body: body.to_string(), attempt: 0, next_ms: now_ms, created_ms: now_ms,
+                                });
+                            }
                         }
                         if let Some(d) = qdir.as_deref() {
                             let _ = crate::outbox::save(d, &outbox);
@@ -2895,19 +3014,25 @@ fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
             if inbox.enabled {
                 body["inbox"] = json!(p.inbox);
             }
-            body["event_id"] = json!(eid);
             last_sent.insert(p.name.clone(), now);
             hour.push_back(now);
-            outbox.push(crate::outbox::Item {
-                eid,
-                event: p.event.to_string(),
-                name: p.name,
-                route: "default".into(),
-                body: body.to_string(),
-                attempt: 0,
-                next_ms: now_ms,
-                created_ms: now_ms,
-            });
+            // One delivery per destination: each matching route, else the
+            // default url. Each has its own event id.
+            for (k, route) in settings.destinations(&p.name).into_iter().enumerate() {
+                let eid = if k == 0 { eid.clone() } else { crate::outbox::new_eid(now_ms, &mut eids) };
+                body["event_id"] = json!(eid);
+                body["route"] = json!(route);
+                outbox.push(crate::outbox::Item {
+                    eid,
+                    event: p.event.to_string(),
+                    name: p.name.clone(),
+                    route,
+                    body: body.to_string(),
+                    attempt: 0,
+                    next_ms: now_ms,
+                    created_ms: now_ms,
+                });
+            }
             dirty = true;
         }
         // Send what is due; retry network errors with backoff. Questions
@@ -2938,7 +3063,12 @@ fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
                     }
                 }
             };
-            let secret = match crate::notify::read_secret(&settings.secret_file) {
+            let Some((url, secret_file)) = settings.target(&out.route) else {
+                server.log.event("notify_dropped", &[("event", &out.event), ("name", &out.name), ("why", "route_removed")]);
+                crate::outbox::note(&mut health, "dropped", &out.event, "route removed", now_ms);
+                continue;
+            };
+            let secret = match crate::notify::read_secret(&secret_file) {
                 Ok(secret) => {
                     warned = None;
                     secret
@@ -2958,10 +3088,9 @@ fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
                     continue;
                 }
             };
-            let url = settings.url.clone().unwrap_or_default();
             match crate::notify::post(&url, &secret, &out.body) {
                 crate::notify::Outcome::Sent(code) => {
-                    server.log.event("notify_sent", &[("event", &out.event), ("name", &out.name), ("status", &code.to_string())]);
+                    server.log.event("notify_sent", &[("event", &out.event), ("name", &out.name), ("route", &out.route), ("status", &code.to_string())]);
                     crate::outbox::note(&mut health, "sent", &out.event, &code.to_string(), unix_ms());
                 }
                 crate::notify::Outcome::Retry(why) => {

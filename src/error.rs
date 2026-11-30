@@ -51,4 +51,8 @@ pub mod code {
     pub const STALE_QUESTION: &str = "stale_question";
     /// `bird answer` with a label that matches several options.
     pub const AMBIGUOUS: &str = "ambiguous";
+    /// Another bot holds a claim on this pane (`bird claim`).
+    pub const CLAIMED: &str = "claimed";
+    /// An input guard refused it (`guard.block_esc`).
+    pub const BLOCKED: &str = "blocked";
 }

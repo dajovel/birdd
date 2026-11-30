@@ -207,6 +207,29 @@ pub fn set_tui_key(key: &str, value: Value) -> Result<(), BirdError> {
     write_key(&dir, "tui", Value::Object(object))
 }
 
+/// Input guards (`guard` object), both on unless set false:
+/// `block_esc` refuses the Esc key (and a lone Escape byte in `send`);
+/// `refuse_mid_turn` refuses `send` and `keys` to an agent while it works.
+pub fn guard_object() -> Value {
+    let raw = config_file()
+        .and_then(|path| read_object(&path))
+        .and_then(|value| value.get("guard").cloned())
+        .unwrap_or(Value::Null);
+    let on = |k: &str| raw.get(k).and_then(Value::as_bool) != Some(false);
+    serde_json::json!({"block_esc": on("block_esc"), "refuse_mid_turn": on("refuse_mid_turn")})
+}
+
+pub fn set_guard_key(key: &str, on: bool) -> Result<(), BirdError> {
+    if !matches!(key, "block_esc" | "refuse_mid_turn") {
+        return Err(BirdError::new(code::INVALID_REQUEST, "guard keys: block_esc, refuse_mid_turn (on|off)"));
+    }
+    let dir = config_dir()?;
+    let current = config_file().and_then(|path| read_object(&path)).and_then(|v| v.get("guard").cloned());
+    let mut object = current.and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    object.insert(key.to_string(), Value::Bool(on));
+    write_key(&dir, "guard", Value::Object(object))
+}
+
 /// Every setting, as `bird config --json` and `config.get` report them.
 pub fn settings_json() -> Value {
     let alerts = alerts();
@@ -220,6 +243,7 @@ pub fn settings_json() -> Value {
         "notify": crate::notify::Settings::load().describe(),
         "inbox": crate::inbox::Settings::load().describe(),
         "tui": tui_object(),
+        "guard": guard_object(),
         "event_switches": event_switches(),
     })
 }

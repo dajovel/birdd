@@ -116,6 +116,23 @@ pub fn rows(s: &Value, harnesses: &[Value]) -> Vec<Row> {
         let cur = number(&n[key]).unwrap_or_else(|| default.to_string());
         out.push(value(label, cur.clone(), &format!("notify.{key}"), cur, "a number", &[about]));
     }
+    let g = &s["guard"];
+    out.push(toggle(
+        "Block Esc from bots",
+        g["block_esc"] != false,
+        false,
+        &["config", "guard.block_esc", "on"],
+        &["config", "guard.block_esc", "off"],
+        &["On: bird keys Esc and a lone Escape in bird send are refused (blocked).", "Attach (you at the keyboard) is never affected."],
+    ));
+    out.push(toggle(
+        "Refuse raw input mid-turn",
+        g["refuse_mid_turn"] != false,
+        false,
+        &["config", "guard.refuse_mid_turn", "on"],
+        &["config", "guard.refuse_mid_turn", "off"],
+        &["On: bird send and bird keys to an agent that is working are refused (busy).", "A question can still be navigated; prompts were already gated."],
+    ));
     let inbox_on = b("/inbox/enabled");
     out.push(toggle("Inbox", inbox_on, false, &["inbox", "on"], &["inbox", "off"], &["Keep a numbered local record of what happened.", "Off keeps the entries already there."]));
     let max = s.pointer("/inbox/max_entries").and_then(Value::as_u64).map(|x| x.to_string()).unwrap_or_default();

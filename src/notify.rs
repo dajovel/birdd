@@ -32,11 +32,51 @@ use std::time::Duration;
 pub const DEFAULT_EVENTS: [&str; 4] = ["waiting", "done", "exited", "notify"];
 const CURL: &str = "/usr/bin/curl";
 
+/// A route: events of panes whose name matches `pattern` (a glob with `*`
+/// and `?`) go to this url, with this secret file, instead of the default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Route {
+    pub name: String,
+    pub pattern: String,
+    pub url: String,
+    pub secret_file: PathBuf,
+}
+
+/// `*` matches any run (also empty), `?` one character; the rest is exact.
+pub fn glob(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut mark) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub enabled: bool,
     pub url: Option<String>,
     pub secret_file: PathBuf,
+    /// Per-bot destinations by pane name; the url above is the fallback.
+    pub routes: Vec<Route>,
     pub events: Vec<String>,
     pub hold: Duration,
     pub agent_gap: Duration,
@@ -86,15 +126,73 @@ impl Settings {
             .and_then(Value::as_array)
             .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
             .unwrap_or_else(|| DEFAULT_EVENTS.iter().map(|e| e.to_string()).collect());
+        let routes = v
+            .get("routes")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|r| {
+                        Some(Route {
+                            name: r.get("name")?.as_str()?.to_string(),
+                            pattern: r.get("match")?.as_str()?.to_string(),
+                            url: r.get("url")?.as_str()?.to_string(),
+                            secret_file: r.get("secret_file").and_then(Value::as_str).map(expand).unwrap_or_else(|| secret_file.clone()),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             enabled: v.get("enabled").and_then(Value::as_bool) == Some(true),
             url,
+            routes,
             secret_file,
             events,
             hold: seconds(v.get("hold_s"), 2.0),
             agent_gap: seconds(v.get("agent_gap_s"), 10.0),
             max_per_hour: v.get("max_per_hour").and_then(Value::as_u64).unwrap_or(30) as usize,
         }
+    }
+
+    /// Where an event of pane `name` goes: every route whose pattern
+    /// matches, else `default` (when the url is set).
+    pub fn destinations(&self, name: &str) -> Vec<String> {
+        let hits: Vec<String> = self.routes.iter().filter(|r| glob(&r.pattern, name)).map(|r| r.name.clone()).collect();
+        if !hits.is_empty() {
+            return hits;
+        }
+        if self.url.is_some() {
+            vec!["default".into()]
+        } else {
+            vec![]
+        }
+    }
+
+    /// The url and secret file of a destination (`default` or a route).
+    pub fn target(&self, route: &str) -> Option<(String, PathBuf)> {
+        if route == "default" {
+            return self.url.clone().map(|u| (u, self.secret_file.clone()));
+        }
+        self.routes.iter().find(|r| r.name == route).map(|r| (r.url.clone(), r.secret_file.clone()))
+    }
+
+    /// The routes for `config --json` and `notify route list`: never a url.
+    pub fn describe_routes(&self) -> Value {
+        Value::Array(
+            self.routes
+                .iter()
+                .map(|r| {
+                    json!({
+                        "name": r.name,
+                        "match": r.pattern,
+                        "url": if url_ok(&r.url) { "set" } else { "invalid" },
+                        "secret_file": r.secret_file.display().to_string(),
+                        "secret": secret_state(&r.secret_file),
+                    })
+                })
+                .collect(),
+        )
     }
 
     pub fn wants(&self, event: &str) -> bool {
@@ -135,7 +233,38 @@ impl Settings {
             "hold_s": self.hold.as_secs_f64(),
             "agent_gap_s": self.agent_gap.as_secs_f64(),
             "max_per_hour": self.max_per_hour,
+            "routes": self.describe_routes(),
         })
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    #[test]
+    fn globs_and_routes_pick_destinations() {
+        assert!(glob("claude-*", "claude-fix-login"));
+        assert!(glob("*-herd", "codex-herd"));
+        assert!(glob("a?c", "abc") && !glob("a?c", "ac"));
+        assert!(glob("*", "") && glob("x*y*z", "xAyBz") && !glob("x*y", "xyz"));
+        assert!(!glob("claude-*", "grok-nvim"));
+        let s = Settings::from_value(&json!({
+            "url": "https://example.invalid/default",
+            "routes": [
+                {"name": "ops", "match": "claude-*", "url": "https://example.invalid/ops", "secret_file": "/s/ops"},
+                {"name": "all-herd", "match": "*-herd", "url": "https://example.invalid/herd"},
+            ],
+        }));
+        assert_eq!(s.destinations("claude-herd"), vec!["ops".to_string(), "all-herd".into()]);
+        assert_eq!(s.destinations("grok-nvim"), vec!["default".to_string()], "the url is the fallback");
+        assert_eq!(s.target("ops").unwrap().1, PathBuf::from("/s/ops"));
+        assert_eq!(s.target("all-herd").unwrap().1, s.secret_file, "a route without a secret file uses the default one");
+        assert!(s.target("gone").is_none());
+        let shown = s.describe().to_string();
+        assert!(!shown.contains("invalid/ops") && !shown.contains("invalid/herd"), "route urls are never shown: {shown}");
+        let none = Settings::from_value(&json!({}));
+        assert!(none.destinations("x").is_empty());
     }
 }
 

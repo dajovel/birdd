@@ -124,7 +124,40 @@ birdd restarted (all kept events are returned again).
 
 Errors are `{"error":{"code","message"}}` with exit status 1. Codes: `busy`,
 `waiting`, `not_waiting`, `not_found`, `disabled`, `unavailable`,
-`invalid_request`, `ambiguous`, `stale_question`.
+`invalid_request`, `ambiguous`, `stale_question`, `claimed`, `blocked`.
+
+## Several bots
+
+```
+bird notify route add ops --match 'claude-*' --url https://example.invalid/hook [--secret-file PATH]
+bird notify route list [--json]          # never shows a url
+bird notify route remove ops
+bird inbox --unread --bot ops --json     # this bot's own read cursor
+bird inbox ack N --bot ops --json
+bird claim NAME --bot ops [--ttl 30m] --json
+bird claim NAME --release [--bot ops] [--force]
+bird config guard.block_esc on|off       # default on
+bird config guard.refuse_mid_turn on|off # default on
+```
+
+- Routes: an event of a pane whose name matches a route's glob (`*`, `?`)
+  goes to that route's url (with its own secret file, or the default one);
+  every matching route gets one delivery; a pane no route matches goes to
+  `notify.url`, the fallback. Each delivery has `route` and its own
+  `event_id`.
+- `--bot ID` (or `BIRD_BOT=ID`) names the calling bot. The inbox keeps a
+  read cursor per bot (`acks/ID`); the plain `ack` stays the shared one.
+- `bird claim NAME --bot ID` leases a pane (default 30 min; claim again to
+  renew). While claimed, `prompt`, `answer`, `send`, and `keys` without that
+  bot id are refused with `claimed`, so two bots never answer the same
+  question. `get` and `state` show `claim`. The person can take it back
+  with `--release --force`. Claims live in the daemon (a restart drops them).
+- Guards, both on by default: `guard.block_esc` refuses `bird keys Esc`
+  and a lone Escape byte in `bird send` (`blocked`; arrow keys still work);
+  `guard.refuse_mid_turn` refuses `send` and `keys` to an agent while it is
+  working (`busy`; a waiting question can still be navigated). Attach, the
+  person at the keyboard, is never affected. Error codes: `claimed`,
+  `blocked`.
 
 ## Notifications (webhook)
 

@@ -118,6 +118,41 @@ pub fn acked(dir: &Path) -> u64 {
     small_number(dir, ACK)
 }
 
+/// Per-bot read cursors live in `acks/<bot>` (0600), so several bots each
+/// keep their own place; the plain `ack` is the shared one.
+const ACKS: &str = "acks";
+
+pub fn acked_by(dir: &Path, bot: &str) -> u64 {
+    small_number(&dir.join(ACKS), bot)
+}
+
+/// `ack N` for one bot: never backwards, never past the latest entry.
+pub fn ack_by(dir: &Path, bot: &str, n: u64) -> Result<u64, BirdError> {
+    if !crate::name::validate(bot) {
+        return Err(BirdError::new(crate::error::code::INVALID_REQUEST, "--bot ID: [A-Za-z0-9._-], 1 to 64 characters"));
+    }
+    let _lock = lock(dir)?;
+    let sub = dir.join(ACKS);
+    ensure_dir(&sub)?;
+    let now = acked_by(dir, bot).max(n.min(floor(dir)));
+    write_atomic(&sub, bot, format!("{now}\n").as_bytes())?;
+    Ok(now)
+}
+
+/// Every bot's cursor: `{"bot": acked}`.
+pub fn bot_cursors(dir: &Path) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Ok(list) = fs::read_dir(dir.join(ACKS)) {
+        for e in list.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if crate::name::validate(&name) {
+                out.insert(name.clone(), json!(acked_by(dir, &name)));
+            }
+        }
+    }
+    Value::Object(out)
+}
+
 fn entries_last(dir: &Path) -> u64 {
     read_entries(dir).last().and_then(|e| e["seq"].as_u64()).unwrap_or(0)
 }
@@ -296,6 +331,7 @@ pub fn status(dir: &Path, settings: &Settings) -> Value {
         "latest": latest,
         "acked": acked,
         "unread": unread,
+        "bots": bot_cursors(dir),
     })
 }
 
