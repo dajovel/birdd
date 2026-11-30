@@ -572,3 +572,39 @@ fn inbox_tab_shows_acks_answers_and_clears() {
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
 }
+
+#[test]
+fn an_agent_renames_its_own_pane_and_only_its_own() {
+    let env = Env::new(true);
+    ok(&env.bird(&["daemon", "start"]));
+    let bird = env!("CARGO_BIN_EXE_bird");
+    let script = format!(
+        "printf 'pane=%s\\n' \"$BIRD_PANE\"; {bird} rename --self claude-task --json; echo; \
+         BIRD_PANE=000000000000 {bird} rename --self other-name --json; echo; sleep 600"
+    );
+    let out: serde_json::Value = serde_json::from_slice(&ok(&env.bird(&["run", "w1", "--json", "--", "/bin/sh", "-c", &script])).stdout).unwrap();
+    let id = out["id"].as_str().unwrap().to_string();
+    let end = Instant::now() + Duration::from_secs(8);
+    let mut screen = String::new();
+    while Instant::now() < end {
+        screen = String::from_utf8_lossy(&env.bird(&["read", "claude-task"]).stdout).to_string();
+        if screen.contains("not_in_pane") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(screen.contains(&format!("pane={id}")), "BIRD_PANE is the pane id: {screen}");
+    assert!(screen.contains("\"old_name\":\"w1\""), "{screen}");
+    assert!(screen.contains("not_in_pane"), "a BIRD_PANE naming another pane is refused: {screen}");
+    let get: serde_json::Value = serde_json::from_slice(&ok(&env.bird(&["get", "claude-task", "--json"])).stdout).unwrap();
+    assert_eq!(get["id"], id.as_str(), "same pane, new name");
+    // Outside any pane.
+    let out = env.bird(&["rename", "--self", "x", "--json"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("not_in_pane"));
+    // The app shows the new name.
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("claude-task", 8), "{}", t.screen());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}

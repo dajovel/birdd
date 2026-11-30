@@ -407,6 +407,28 @@ bird rename --json OLD NEW
 
 `bird rename` renames a live or remembered pane in one step. The new name shows at once in `list`, `get`, `wait`, `seen`, hook results, and the log, and it is saved with the remembered marks. An illegal name fails with `invalid_name`. A name already used by a live or remembered pane fails with `name_taken`. A missing pane fails with `not_found`. Renaming does not touch the process. Rename only panes the user asked you to rename.
 
+### Keep your name current
+
+Inside a Bird pane, name your own pane after what you are doing, so the
+person's agent list reads like a status board (`claude-fix-login`, not
+`claude-birdd-3`):
+
+```
+bird rename --self claude-fix-login --json
+```
+
+- Do it when you start a task, and again only when the task changes: at
+  most once per task.
+- Use `<harness>-<task>` in a few words: `claude-fix-login`,
+  `codex-tui-tests`. Names are `[A-Za-z0-9._-]`, 1 to 64 characters, not
+  starting with `-`.
+- `--self` renames only the pane you run in. birdd checks that from your
+  process ancestry, and from `BIRD_PANE` (your pane's stable id, set in
+  every pane). Outside a pane it fails with `not_in_pane`. No question is
+  needed for `--self`.
+- Never rename another pane unless the user asked.
+- A name already in use fails with `name_taken`: pick another.
+
 ## Sounds and notifications
 
 ```

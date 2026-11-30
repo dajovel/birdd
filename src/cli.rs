@@ -1120,6 +1120,9 @@ fn cmd_seen(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
 }
 
 fn cmd_rename(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
+    if let ["--self", new] = args {
+        return rename_self(new, json_out);
+    }
     let [old, new] = args else {
         return Err(usage("usage: bird rename <old> <new>"));
     };
@@ -1136,6 +1139,28 @@ fn cmd_rename(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
         return Ok(ok(result.to_string()));
     }
     Ok(ok(format!("renamed: {old} -> {new}\n{}", format_state_or_bytes(&result))))
+}
+
+/// `bird rename --self NEW`: inside a Bird pane, rename that pane. The
+/// daemon checks the caller really runs in it (process ancestry, and
+/// `BIRD_PANE` when set).
+fn rename_self(new: &str, json_out: bool) -> Result<Outcome, BirdError> {
+    validate_name(new)?;
+    let mut params = json!({"self": true, "new_name": new});
+    if let Some(id) = env::var_os("BIRD_PANE").filter(|v| !v.is_empty()) {
+        params["pane_id"] = json!(id.to_string_lossy());
+    }
+    let pane_socket = env::var_os("BIRD_SOCKET")
+        .filter(|v| !v.is_empty() && env::var_os("BIRD_RUNTIME_DIR").is_none());
+    let result = match pane_socket {
+        Some(sock) => client::call_socket(Path::new(&sock), "pane.rename", params, Duration::from_secs(10))?,
+        None => call(&observe_runtime()?, "pane.rename", params, Duration::from_secs(10))?,
+    };
+    if json_out {
+        return Ok(ok(result.to_string()));
+    }
+    let old = result["old_name"].as_str().unwrap_or("");
+    Ok(ok(format!("renamed: {old} -> {new}")))
 }
 
 /// `bird config notify.KEY VALUE`: url (or off), secret_file, events
@@ -2094,6 +2119,7 @@ Bird is off until `bird enable`.
   bird harness edit <name> [--command CMD] [--shell SH|none] [--args ARG...]
   bird harness remove|enable|disable <name>
   bird rename <old> <new>
+  bird rename --self <new>            (inside a pane: name your own pane)
   bird list
   bird get <name>
   bird read <name> [--lines N] [--history] [--screen]
