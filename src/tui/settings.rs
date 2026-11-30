@@ -137,6 +137,32 @@ pub fn rows(s: &Value, harnesses: &[Value]) -> Vec<Row> {
         }
         out.push(row);
     }
+    out.push(header("Agent hooks"));
+    for (kind, label) in [("claude", "Claude"), ("codex", "Codex"), ("grok", "Grok")] {
+        let st = &s["hooks_status"][kind];
+        let file = super::dialog::tilde(st["file"].as_str().unwrap_or(""));
+        let mut row = toggle(
+            &format!("  {kind:<8} {label} hooks"),
+            st["on"] == true,
+            false,
+            &["hooks", "on", kind],
+            &["hooks", "off", kind],
+            &[
+                "Off by default. On adds Bird's hook entries to the agent's own config (a backup is kept); off removes only Bird's entries.",
+                "With hooks, a finished turn is confirmed (done_by hook) instead of guessed from the screen.",
+            ],
+        );
+        if !file.is_empty() {
+            row.about.push(format!("File: {file}"));
+        }
+        if st["missing"].as_array().is_some_and(|m| !m.is_empty()) && st["on"] == true {
+            row.about.push("Some events are missing: turn it off and on again.".into());
+        }
+        if let RowKind::Toggle { ask, .. } = &mut row.kind {
+            *ask = true;
+        }
+        out.push(row);
+    }
     out.push(header("This app"));
     let t = &s["tui"];
     out.push(toggle("  Mouse", t["mouse"] == true, false, &["config", "tui.mouse", "on"], &["config", "tui.mouse", "off"], &["Click tabs and rows, scroll lists.", "Off keeps the terminal's own text selection."]));
@@ -215,8 +241,9 @@ impl Settings {
                         let argv = if *on { argv_off.clone() } else { argv_on.clone() };
                         if *ask {
                             let word = if *on { "Disable" } else { "Enable" };
-                            let body = vec![format!("{word} Bird?"), row.about.join(" ")];
-                            return Action::Dialog(Dialog::Confirm(Confirm::new(&format!("{word} Bird"), body, argv, word, "config")));
+                            let what = if row.label == "Bird enabled" { "Bird".to_string() } else { row.label.split_whitespace().skip(1).collect::<Vec<_>>().join(" ") };
+                            let body = vec![format!("{word} {what}?"), row.about.join(" ")];
+                            return Action::Dialog(Dialog::Confirm(Confirm::new(&format!("{word} {what}"), body, argv, word, "config")));
                         }
                         return Action::Run { tag: "config".into(), argv };
                     }
@@ -336,6 +363,25 @@ impl Settings {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn hook_rows_are_off_by_default_and_ask_first() {
+        let s = serde_json::json!({"enabled": true, "hooks_status": {"claude": {"on": true, "missing": [], "file": "/x/settings.json"}}});
+        let rows = rows(&s, &[]);
+        let find = |k: &str| rows.iter().find(|r| r.label.trim_start().starts_with(k)).unwrap().clone();
+        for kind in ["claude", "codex", "grok"] {
+            let row = find(kind);
+            match &row.kind {
+                RowKind::Toggle { on, ask, argv_on, argv_off, .. } => {
+                    assert_eq!(*on, kind == "claude", "{kind}");
+                    assert!(*ask, "{kind} asks first");
+                    assert_eq!(argv_on, &vec!["hooks".to_string(), "on".into(), kind.into()]);
+                    assert_eq!(argv_off, &vec!["hooks".to_string(), "off".into(), kind.into()]);
+                }
+                _ => panic!("{kind} is a switch"),
+            }
+        }
+    }
 
     #[test]
     fn notify_numbers_show_floats_and_defaults_and_home_as_tilde() {

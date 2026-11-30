@@ -8,7 +8,7 @@ use crate::runtime;
 use serde_json::{json, Value};
 use std::env;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
@@ -376,14 +376,14 @@ fn cmd_prompt(
     // states (idle, waiting, settled) are awaited here, one poll at a time.
     if wait && bot_until(until.as_deref().unwrap_or("idle")) {
         let sent_ms = now_ms();
-        call(
+        let sent = call(
             &runtime_dir,
             "pane.prompt",
             json!({"name": name, "text": text, "if_ready": true}),
             Duration::from_secs(10),
         )?;
         let until = until.unwrap_or_else(|| "idle".to_string());
-        return bot_wait(&runtime_dir, name, &until, timeout_ms, sent_ms, true, json_out);
+        return bot_wait(&runtime_dir, name, &until, timeout_ms, sent_ms, sent["turn"].as_u64(), true, json_out);
     }
     let result = call(
         &runtime_dir,
@@ -432,9 +432,15 @@ fn cmd_wait(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     let mut name = None;
     let mut until = None;
     let mut timeout_ms = None;
+    let mut turn = None;
     let mut index = 0;
     while index < args.len() {
         match args[index] {
+            "--turn" => {
+                let value = args.get(index + 1).ok_or_else(|| usage("missing --turn id"))?;
+                turn = Some(value.parse::<u64>().map_err(|_| usage("--turn takes the turn id from prompt or answer"))?);
+                index += 1;
+            }
             "--until" => {
                 until = Some(
                     args.get(index + 1)
@@ -449,15 +455,22 @@ fn cmd_wait(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
                 index += 1;
             }
             other if name.is_none() && !other.starts_with('-') => name = Some(other),
-            _ => return Err(usage("usage: bird wait <name> [--until STATE] [--timeout 60s]")),
+            _ => return Err(usage("usage: bird wait <name> [--until STATE] [--turn ID] [--timeout 60s]")),
         }
         index += 1;
     }
     let name = name.ok_or_else(|| usage("missing pane name"))?;
     validate_name(name)?;
     let runtime_dir = observe_runtime()?;
+    if turn.is_some() {
+        let u = until.as_deref().unwrap_or("idle");
+        if !bot_until(u) {
+            return Err(usage("--turn works with --until idle, waiting or settled"));
+        }
+        return bot_wait(&runtime_dir, name, u, timeout_ms, 0, turn, true, json_out);
+    }
     if let Some(u) = until.as_deref().filter(|u| bot_until(u)) {
-        return bot_wait(&runtime_dir, name, u, timeout_ms, 0, false, json_out);
+        return bot_wait(&runtime_dir, name, u, timeout_ms, 0, None, false, json_out);
     }
     let result = call(
         &runtime_dir,
@@ -759,12 +772,14 @@ const BOT_WAIT_MS: u64 = 25_000;
 /// reply so far. A timeout is not an error: `timed_out` is set and the bot
 /// checks again later. `sent_ms`: a prompt or answer just went out, so for
 /// the first 2 s a stale `idle` or `waiting` does not count.
+#[allow(clippy::too_many_arguments)]
 fn bot_wait(
     runtime_dir: &std::path::Path,
     name: &str,
     until: &str,
     timeout_ms: Option<u64>,
     sent_ms: u64,
+    turn: Option<u64>,
     with_reply: bool,
     json_out: bool,
 ) -> Result<Outcome, BirdError> {
@@ -780,7 +795,17 @@ fn bot_wait(
         };
         // Right after input the screen may still show the old idle box or
         // the question just answered: give the agent 2 s to move on.
-        let grace = sent_ms != 0
+        // With a turn id (from the daemon), idle counts only once that turn
+        // is over: no grace period, and no early idle from a still screen.
+        let turn_now = state["turn"]["id"].as_u64();
+        let settled = match (turn, turn_now) {
+            (Some(want), Some(now)) if until != "waiting" => {
+                matches!(word, "waiting" | "exited") || now > want || (now == want && state["turn"]["done"] == true)
+            }
+            _ => settled,
+        };
+        let grace = turn.is_none()
+            && sent_ms != 0
             && matches!(word, "idle" | "waiting")
             && start.elapsed() < Duration::from_secs(2);
         if settled && !grace {
@@ -1013,7 +1038,7 @@ fn cmd_answer(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     if !bot_until(&until) {
         return Err(usage(answer_usage));
     }
-    let mut out = bot_wait(&runtime_dir, name, &until, timeout_ms, sent_ms, true, true)?;
+    let mut out = bot_wait(&runtime_dir, name, &until, timeout_ms, sent_ms, answered["turn"].as_u64(), true, true)?;
     let mut state: Value = serde_json::from_str(&out.text).unwrap_or(Value::Null);
     for key in ["chose", "label", "advanced", "warning"] {
         if !answered[key].is_null() {
@@ -1313,7 +1338,8 @@ fn cmd_config(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     )))
 }
 
-fn cmd_hooks(args: &[&str]) -> Result<Outcome, BirdError> {
+fn cmd_hooks(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
+    let hooks_usage = "usage: bird hooks on|off <claude|codex|grok> [--dir PATH] | bird hooks status [claude|codex|grok] | bird hooks print|install|uninstall <kind> [--dir PATH]";
     let mut action = None;
     let mut kind = None;
     let mut dir = None;
@@ -1321,11 +1347,7 @@ fn cmd_hooks(args: &[&str]) -> Result<Outcome, BirdError> {
     while index < args.len() {
         match args[index] {
             "--dir" => {
-                dir = Some(
-                    *args
-                        .get(index + 1)
-                        .ok_or_else(|| usage("missing --dir path"))?,
-                );
+                dir = Some(*args.get(index + 1).ok_or_else(|| usage("missing --dir path"))?);
                 index += 2;
             }
             other if action.is_none() && !other.starts_with('-') => {
@@ -1336,26 +1358,50 @@ fn cmd_hooks(args: &[&str]) -> Result<Outcome, BirdError> {
                 kind = Some(other);
                 index += 1;
             }
-            _ => {
-                return Err(usage(
-                    "usage: bird hooks print|install|uninstall <claude|codex> [--dir PATH]",
-                ))
-            }
+            _ => return Err(usage(hooks_usage)),
         }
     }
-    let action = action.ok_or_else(|| {
-        usage("usage: bird hooks print|install|uninstall <claude|codex> [--dir PATH]")
-    })?;
-    let kind = kind.ok_or_else(|| usage("hook kind must be claude or codex"))?;
-    let exe = env::current_exe().map_err(|_| {
-        BirdError::new(code::UNAVAILABLE, "could not find the bird binary")
-    })?;
+    let action = action.ok_or_else(|| usage(hooks_usage))?;
+    if action == "status" {
+        return hooks_status(kind, dir, json_out);
+    }
+    let kind = kind.ok_or_else(|| usage("hook kind must be claude, codex or grok"))?;
+    if crate::hookcfg::events_for(kind).is_none() {
+        return Err(usage("hook kind must be claude, codex or grok"));
+    }
+    let exe = env::current_exe().map_err(|_| BirdError::new(code::UNAVAILABLE, "could not find the bird binary"))?;
     match action {
         "print" => Ok(ok(crate::hookcfg::snippet(&exe, kind)?)),
+        "on" | "off" => {
+            let path = match dir {
+                Some(d) => PathBuf::from(d),
+                None => crate::hookcfg::default_dir(kind)
+                    .ok_or_else(|| BirdError::new(code::UNAVAILABLE, "no home directory to find the agent's config"))?,
+            };
+            let text = if action == "on" {
+                crate::hookcfg::install(&path, &exe, kind)?
+            } else {
+                crate::hookcfg::uninstall(&path, &exe, kind)?
+            };
+            let st = crate::hookcfg::status(&path, kind);
+            let changed = !text.starts_with("unchanged");
+            let backup = text.lines().next().and_then(|l| l.strip_prefix("backup: ")).filter(|b| !b.starts_with("none")).map(str::to_string);
+            if json_out {
+                return Ok(ok(json!({"kind": kind, "on": st["on"], "changed": changed, "file": st["file"], "backup": backup}).to_string()));
+            }
+            let mut line = format!(
+                "hooks {kind}: {}{} ({})",
+                if st["on"] == true { "on" } else { "off" },
+                if changed { "" } else { ", unchanged" },
+                st["file"].as_str().unwrap_or("")
+            );
+            if let Some(b) = backup {
+                line.push_str(&format!("\nbackup: {b}"));
+            }
+            Ok(ok(line))
+        }
         "install" | "uninstall" => {
-            let dir = dir.ok_or_else(|| {
-                usage("usage: bird hooks install|uninstall <claude|codex> --dir PATH")
-            })?;
+            let dir = dir.ok_or_else(|| usage("usage: bird hooks install|uninstall <claude|codex|grok> --dir PATH"))?;
             let path = Path::new(dir);
             let text = if action == "install" {
                 crate::hookcfg::install(path, &exe, kind)?
@@ -1364,10 +1410,69 @@ fn cmd_hooks(args: &[&str]) -> Result<Outcome, BirdError> {
             };
             Ok(ok(text))
         }
-        _ => Err(usage(
-            "usage: bird hooks print|install|uninstall <claude|codex> [--dir PATH]",
-        )),
+        _ => Err(usage(hooks_usage)),
     }
+}
+
+/// `bird hooks status`: for each agent, whether Bird's hooks are in its
+/// config, and whether this daemon has heard from them (health).
+fn hooks_status(kind: Option<&str>, dir: Option<&str>, json_out: bool) -> Result<Outcome, BirdError> {
+    let kinds: Vec<&str> = match kind {
+        Some(k) if crate::hookcfg::events_for(k).is_some() => vec![k],
+        Some(_) => return Err(usage("hook kind must be claude, codex or grok")),
+        None => crate::hookcfg::KINDS.to_vec(),
+    };
+    let health = runtime::runtime_dir()
+        .ok()
+        .and_then(|rt| call(&rt, "hooks.health", json!({}), Duration::from_secs(3)).ok());
+    let mut out = Vec::new();
+    for k in kinds {
+        let path = match dir {
+            Some(d) => Some(PathBuf::from(d)),
+            None => crate::hookcfg::default_dir(k),
+        };
+        let mut st = path.map(|p| crate::hookcfg::status(&p, k)).unwrap_or_else(|| json!({"on": false, "missing": [], "file": null}));
+        let seen = health.as_ref().map(|h| h["kinds"][k].clone()).unwrap_or(Value::Null);
+        let on = st["on"] == true;
+        let partial = st["missing"].as_array().is_some_and(|m| !m.is_empty());
+        let word = if !on {
+            "off"
+        } else if partial {
+            "partial"
+        } else if health.is_none() {
+            "daemon_stopped"
+        } else if seen.is_null() {
+            "no_events_yet"
+        } else if seen["applied"] == false {
+            "no_pane_matched"
+        } else {
+            "ok"
+        };
+        st["kind"] = json!(k);
+        st["health"] = json!(word);
+        st["last_event"] = seen.get("event").cloned().unwrap_or(Value::Null);
+        st["last_event_ms"] = seen.get("ms").cloned().unwrap_or(Value::Null);
+        out.push(st);
+    }
+    if json_out {
+        return Ok(ok(Value::Array(out).to_string()));
+    }
+    let lines: Vec<String> = out
+        .iter()
+        .map(|st| {
+            let mut line = format!("{}: {} ({})", st["kind"].as_str().unwrap_or(""), st["health"].as_str().unwrap_or(""), st["file"].as_str().unwrap_or(""));
+            if let Some(ev) = st["last_event"].as_str() {
+                let ago = now_ms().saturating_sub(st["last_event_ms"].as_u64().unwrap_or(0)) / 1000;
+                line.push_str(&format!(", last {ev} {ago}s ago"));
+            }
+            if let Some(m) = st["missing"].as_array().filter(|m| !m.is_empty() && st["on"] == true) {
+                let names: Vec<&str> = m.iter().filter_map(Value::as_str).collect();
+                line.push_str(&format!(", missing {}", names.join(" ")));
+            }
+            line
+        })
+        .collect();
+    Ok(ok(lines.join("\n")))
 }
 
 fn cmd_stop(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {

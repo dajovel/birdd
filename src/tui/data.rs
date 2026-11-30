@@ -102,8 +102,20 @@ fn send(tx: &Sender<Msg>, msg: Msg) -> bool {
     ok
 }
 
+/// The settings files, plus `hooks_status`: per agent, whether Bird's
+/// hooks are in its config (read from those files, never changed here).
 pub fn settings() -> Value {
-    crate::config::settings_json()
+    let mut v = crate::config::settings_json();
+    if v.is_object() {
+        let mut hooks = serde_json::Map::new();
+        for kind in crate::hookcfg::KINDS {
+            if let Some(dir) = crate::hookcfg::default_dir(kind) {
+                hooks.insert(kind.to_string(), crate::hookcfg::status(&dir, kind));
+            }
+        }
+        v["hooks_status"] = Value::Object(hooks);
+    }
+    v
 }
 
 fn outdated(hello: &Value) -> bool {
