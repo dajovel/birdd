@@ -161,7 +161,8 @@ pub fn set_event(group: &str, event: &str, on: bool) -> Result<(), BirdError> {
 }
 
 /// The app's own settings (`tui` object): mouse (default off), ascii
-/// glyphs (off), motion (off), leader (`C-]`).
+/// glyphs (off), motion (off), leader (`C-]`), attach (`rendered`, or
+/// `passthrough` to hand the whole terminal to the pane like `bird attach`).
 pub fn tui_object() -> Value {
     let raw = config_file()
         .and_then(|path| read_object(&path))
@@ -169,7 +170,8 @@ pub fn tui_object() -> Value {
         .unwrap_or(Value::Null);
     let flag = |k: &str| raw.get(k).and_then(Value::as_bool) == Some(true);
     let leader = raw.get("leader").and_then(Value::as_str).filter(|l| TUI_LEADERS.contains(l)).unwrap_or("C-]");
-    serde_json::json!({"mouse": flag("mouse"), "ascii": flag("ascii"), "motion": flag("motion"), "leader": leader})
+    let attach = raw.get("attach").and_then(Value::as_str).filter(|a| *a == "passthrough").unwrap_or("rendered");
+    serde_json::json!({"mouse": flag("mouse"), "ascii": flag("ascii"), "motion": flag("motion"), "leader": leader, "attach": attach})
 }
 
 /// The per-event alert switches as written (true unless set false),
@@ -192,10 +194,11 @@ pub fn set_tui_key(key: &str, value: Value) -> Result<(), BirdError> {
     let ok = match key {
         "mouse" | "ascii" | "motion" => value.is_boolean(),
         "leader" => value.as_str().is_some_and(|l| TUI_LEADERS.contains(&l)),
+        "attach" => matches!(value.as_str(), Some("rendered" | "passthrough")),
         _ => false,
     };
     if !ok {
-        return Err(BirdError::new(code::INVALID_REQUEST, "tui keys: mouse|ascii|motion on|off, leader C-]|C-^|C-_"));
+        return Err(BirdError::new(code::INVALID_REQUEST, "tui keys: mouse|ascii|motion on|off, leader C-]|C-^|C-_, attach rendered|passthrough"));
     }
     let dir = config_dir()?;
     let current = config_file().and_then(|path| read_object(&path)).and_then(|v| v.get("tui").cloned());

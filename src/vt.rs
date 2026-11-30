@@ -23,6 +23,12 @@ pub const MAX_DIM: usize = 1000;
 const FLAG_BOLD: u8 = 1;
 const FLAG_UNDERLINE: u8 = 2;
 const FLAG_INVERSE: u8 = 4;
+const FLAG_DIM: u8 = 8;
+const FLAG_ITALIC: u8 = 16;
+const FLAG_STRIKE: u8 = 32;
+/// The right half of a wide character: its cell holds this, and text
+/// renderings skip it.
+pub const WIDE_TAIL: char = '\0';
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Color {
@@ -56,6 +62,9 @@ pub struct Cell {
     pub inverse: bool,
     pub fg: Color,
     pub bg: Color,
+    pub dim: bool,
+    pub italic: bool,
+    pub strike: bool,
 }
 
 impl Cell {
@@ -71,7 +80,15 @@ impl Cell {
             inverse: pen.flags & FLAG_INVERSE != 0,
             fg: pen.fg,
             bg: pen.bg,
+            dim: pen.flags & FLAG_DIM != 0,
+            italic: pen.flags & FLAG_ITALIC != 0,
+            strike: pen.flags & FLAG_STRIKE != 0,
         }
+    }
+
+    /// A blank in the current background (background color erase).
+    fn erased(pen: Pen) -> Self {
+        Self { bg: pen.bg, ..Self::blank() }
     }
 }
 
@@ -145,6 +162,15 @@ pub struct Vt {
     /// parsed the same way on the client.
     pending: Vec<u8>,
     pending_overflow: bool,
+    /// Scroll region, inclusive (DECSTBM).
+    top: usize,
+    bottom: usize,
+    /// DECAWM (on by default), IRM insert mode, DECOM origin mode.
+    autowrap: bool,
+    insert: bool,
+    origin: bool,
+    /// The last printed character, for REP.
+    last_char: Option<char>,
 }
 
 impl Vt {
@@ -182,7 +208,23 @@ impl Vt {
             utf8: Vec::new(),
             pending: Vec::new(),
             pending_overflow: false,
+            top: 0,
+            bottom: rows - 1,
+            autowrap: true,
+            insert: false,
+            origin: false,
+            last_char: None,
         }
+    }
+
+    /// Whether private mode `mode` (as in `CSI ? mode h`) is on, for the
+    /// modes a client must follow: 1 (cursor keys), 1000/1002/1003/1006
+    /// (mouse), 2004 (bracketed paste).
+    pub fn mode(&self, mode: u16) -> bool {
+        if mode == 2004 {
+            return self.bracketed_paste;
+        }
+        self.modes.contains(&mode)
     }
 
     pub fn cols(&self) -> u16 {
@@ -282,6 +324,8 @@ impl Vt {
         self.alternate = alternate;
         self.cols = cols;
         self.rows = rows;
+        self.top = 0;
+        self.bottom = rows - 1;
         for row in gone {
             self.push_scrollback(row);
         }
@@ -469,6 +513,24 @@ impl Vt {
                 self.restore_cursor();
                 self.state = State::Ground;
             }
+            // IND, NEL, RI, RIS.
+            b'D' => {
+                self.state = State::Ground;
+                self.linefeed();
+            }
+            b'E' => {
+                self.state = State::Ground;
+                self.carriage_return();
+                self.linefeed();
+            }
+            b'M' => {
+                self.state = State::Ground;
+                self.reverse_index();
+            }
+            b'c' => {
+                self.state = State::Ground;
+                self.hard_reset();
+            }
             // Character set selection and the like: no effect on the text,
             // but the final byte belongs to the sequence and is not printed.
             0x20..=0x2f => self.state = State::EscIntermediate,
@@ -566,6 +628,11 @@ impl Vt {
                         25 => self.cursor_visible = on,
                         47 | 1049 => self.set_alternate(on),
                         2004 => self.bracketed_paste = on,
+                        6 => {
+                            self.origin = on;
+                            self.home();
+                        }
+                        7 => self.autowrap = on,
                         _ => {}
                     }
                     if REPLAYED_MODES.contains(&p) {
@@ -580,14 +647,58 @@ impl Vt {
         }
         match final_byte {
             b'A' => self.move_row(-(motion(params) as isize)),
-            b'B' => self.move_row(motion(params) as isize),
+            b'B' | b'e' => self.move_row(motion(params) as isize),
+            b'a' => self.move_col(motion(params) as isize),
+            b'E' => {
+                self.move_row(motion(params) as isize);
+                self.carriage_return();
+            }
+            b'F' => {
+                self.move_row(-(motion(params) as isize));
+                self.carriage_return();
+            }
+            b'`' => self.set_col(one_based(params.first().copied().flatten())),
+            b'd' => {
+                let row = one_based(params.first().copied().flatten());
+                let col = self.active().col;
+                self.set_cursor_origin(row, col);
+            }
+            b'@' => self.insert_chars(motion(params)),
+            b'P' => self.delete_chars(motion(params)),
+            b'X' => self.erase_chars(motion(params)),
+            b'L' => self.insert_lines(motion(params)),
+            b'M' => self.delete_lines(motion(params)),
+            b'b' => {
+                if let Some(ch) = self.last_char {
+                    for _ in 0..motion(params).min(10_000) {
+                        self.write_char(ch);
+                    }
+                }
+            }
+            b'r' => {
+                let top = one_based(params.first().copied().flatten());
+                let bottom = match params.get(1).copied().flatten() {
+                    None | Some(0) => self.rows - 1,
+                    Some(n) => (n as usize).min(self.rows) - 1,
+                };
+                if top < bottom {
+                    self.top = top;
+                    self.bottom = bottom;
+                    self.home();
+                }
+            }
+            b'h' | b'l' => {
+                if param_numbers(params).contains(&4) {
+                    self.insert = final_byte == b'h';
+                }
+            }
             b'C' => self.move_col(motion(params) as isize),
             b'D' => self.move_col(-(motion(params) as isize)),
             b'G' => self.set_col(one_based(params.first().copied().flatten())),
             b'H' | b'f' => {
                 let row = one_based(params.first().copied().flatten());
                 let col = one_based(params.get(1).copied().flatten());
-                self.set_cursor(row, col);
+                self.set_cursor_origin(row, col);
             }
             b'J' => self.erase_display(params.first().copied().flatten().unwrap_or(0)),
             b'K' => self.erase_line(params.first().copied().flatten().unwrap_or(0)),
@@ -678,20 +789,206 @@ impl Vt {
     }
 
     fn write_char(&mut self, ch: char) {
+        let width = crate::width::char_width(ch);
+        if width == 0 {
+            // Combining marks, joiners, and variation selectors take no cell.
+            return;
+        }
         if self.active().wrap {
             self.active_mut().wrap = false;
             self.active_mut().col = 0;
             self.linefeed_inner();
         }
+        let pen = self.pen;
+        if width == 2 && self.cols < 2 {
+            return;
+        }
+        if width == 2 && self.active().col + 1 >= self.cols {
+            // No room for both halves: wrap first (or stay, without autowrap).
+            if self.autowrap {
+                let (row, col) = (self.active().row, self.active().col);
+                self.clear_wide_at(row, col);
+                self.put(row, col, Cell::erased(pen));
+                self.active_mut().col = 0;
+                self.linefeed_inner();
+            } else {
+                self.active_mut().col = self.cols - 2;
+            }
+        }
         let col = self.active().col;
         let row = self.active().row;
-        let pen = self.pen;
-        self.put(row, col, Cell::from_pen(ch, pen));
-        if col + 1 >= self.cols {
-            self.active_mut().wrap = true;
-        } else {
-            self.active_mut().col = col + 1;
+        if self.insert {
+            self.shift_right(row, col, width);
         }
+        self.clear_wide_at(row, col);
+        if width == 2 {
+            self.clear_wide_at(row, col + 1);
+        }
+        self.put(row, col, Cell::from_pen(ch, pen));
+        if width == 2 {
+            self.put(row, col + 1, Cell::from_pen(WIDE_TAIL, pen));
+        }
+        self.last_char = Some(ch);
+        if col + width >= self.cols {
+            self.active_mut().col = self.cols - 1;
+            self.active_mut().wrap = self.autowrap;
+        } else {
+            self.active_mut().col = col + width;
+        }
+    }
+
+    /// Writing over half of a wide character blanks its other half.
+    fn clear_wide_at(&mut self, row: usize, col: usize) {
+        let cols = self.cols;
+        if col >= cols {
+            return;
+        }
+        let screen = self.active_mut();
+        let i = row * cols + col;
+        if screen.cells[i].ch == WIDE_TAIL && col > 0 {
+            let bg = screen.cells[i - 1].bg;
+            screen.cells[i - 1] = Cell { bg, ..Cell::blank() };
+        } else if col + 1 < cols && screen.cells[i + 1].ch == WIDE_TAIL {
+            let bg = screen.cells[i + 1].bg;
+            screen.cells[i + 1] = Cell { bg, ..Cell::blank() };
+        }
+    }
+
+    fn shift_right(&mut self, row: usize, col: usize, n: usize) {
+        let cols = self.cols;
+        let blank = Cell::erased(self.pen);
+        let screen = self.active_mut();
+        let line = &mut screen.cells[row * cols..(row + 1) * cols];
+        let n = n.min(cols - col);
+        line[col..].rotate_right(n);
+        for cell in &mut line[col..col + n] {
+            *cell = blank;
+        }
+        if line[cols - 1].ch != WIDE_TAIL && crate::width::char_width(line[cols - 1].ch) == 2 {
+            line[cols - 1] = blank;
+        }
+    }
+
+    fn insert_chars(&mut self, n: usize) {
+        let (row, col) = (self.active().row, self.active().col);
+        self.clear_wide_at(row, col);
+        let cols = self.cols;
+        if self.active().cells[row * cols + col].ch == WIDE_TAIL {
+            let blank = Cell::erased(self.pen);
+            self.put(row, col, blank);
+        }
+        self.shift_right(row, col, n);
+    }
+
+    fn delete_chars(&mut self, n: usize) {
+        let cols = self.cols;
+        let (row, col) = (self.active().row, self.active().col);
+        self.clear_wide_at(row, col);
+        let blank = Cell::erased(self.pen);
+        let screen = self.active_mut();
+        screen.wrap = false;
+        let line = &mut screen.cells[row * cols..(row + 1) * cols];
+        let n = n.min(cols - col);
+        line[col..].rotate_left(n);
+        for cell in &mut line[cols - n..] {
+            *cell = blank;
+        }
+        if line[col].ch == WIDE_TAIL {
+            line[col] = blank;
+        }
+    }
+
+    fn erase_chars(&mut self, n: usize) {
+        let cols = self.cols;
+        let (row, col) = (self.active().row, self.active().col);
+        let end = (col + n).min(cols);
+        self.clear_wide_at(row, col);
+        if end > 0 {
+            self.clear_wide_at(row, end - 1);
+        }
+        let blank = Cell::erased(self.pen);
+        self.fill_row(row, col, end, blank);
+    }
+
+    /// IL: blank lines at the cursor, pushing the region's lines down.
+    fn insert_lines(&mut self, n: usize) {
+        let row = self.active().row;
+        if row < self.top || row > self.bottom {
+            return;
+        }
+        let (cols, bottom) = (self.cols, self.bottom);
+        let n = n.min(bottom + 1 - row);
+        let blank = Cell::erased(self.pen);
+        let screen = self.active_mut();
+        let region = &mut screen.cells[row * cols..(bottom + 1) * cols];
+        region.rotate_right(n * cols);
+        for cell in &mut region[..n * cols] {
+            *cell = blank;
+        }
+        screen.col = 0;
+        screen.wrap = false;
+    }
+
+    /// DL: remove lines at the cursor, pulling the region's lines up.
+    fn delete_lines(&mut self, n: usize) {
+        let row = self.active().row;
+        if row < self.top || row > self.bottom {
+            return;
+        }
+        let (cols, bottom) = (self.cols, self.bottom);
+        let n = n.min(bottom + 1 - row);
+        let blank = Cell::erased(self.pen);
+        let screen = self.active_mut();
+        let region = &mut screen.cells[row * cols..(bottom + 1) * cols];
+        region.rotate_left(n * cols);
+        let len = region.len();
+        for cell in &mut region[len - n * cols..] {
+            *cell = blank;
+        }
+        screen.col = 0;
+        screen.wrap = false;
+    }
+
+    fn reverse_index(&mut self) {
+        let row = self.active().row;
+        if row == self.top {
+            self.scroll_down(1);
+        } else if row > 0 {
+            self.active_mut().row = row - 1;
+            self.active_mut().wrap = false;
+        }
+    }
+
+    fn home(&mut self) {
+        let row = if self.origin { self.top } else { 0 };
+        self.set_cursor(row, 0);
+    }
+
+    /// CUP and VPA: rows count from the region's top in origin mode.
+    fn set_cursor_origin(&mut self, row: usize, col: usize) {
+        if self.origin {
+            let row = (self.top + row).min(self.bottom);
+            self.set_cursor(row, col);
+        } else {
+            self.set_cursor(row, col);
+        }
+    }
+
+    fn hard_reset(&mut self) {
+        let (cols, rows) = (self.cols, self.rows);
+        self.primary = Screen::new(cols, rows);
+        self.alternate = Screen::new(cols, rows);
+        self.alt = false;
+        self.pen = Pen::reset();
+        self.top = 0;
+        self.bottom = rows - 1;
+        self.autowrap = true;
+        self.insert = false;
+        self.origin = false;
+        self.cursor_visible = true;
+        self.bracketed_paste = false;
+        self.modes.clear();
+        self.app_keypad = false;
     }
 
     fn put(&mut self, row: usize, col: usize, cell: Cell) {
@@ -741,17 +1038,23 @@ impl Vt {
     }
 
     fn linefeed_inner(&mut self) {
-        if self.active().row + 1 >= self.rows {
+        let row = self.active().row;
+        if row == self.bottom {
             self.scroll_up(1);
-        } else {
+        } else if row + 1 < self.rows {
             self.active_mut().row += 1;
         }
     }
 
     fn move_row(&mut self, delta: isize) {
         let rows = self.rows as isize;
+        let (top, bottom) = (self.top as isize, self.bottom as isize);
         let screen = self.active_mut();
-        let next = (screen.row as isize + delta).clamp(0, rows - 1) as usize;
+        let row = screen.row as isize;
+        // Inside the scroll region the cursor stops at its margins.
+        let lo = if row >= top { top } else { 0 };
+        let hi = if row <= bottom { bottom } else { rows - 1 };
+        let next = (row + delta).clamp(lo, hi) as usize;
         screen.row = next;
         screen.wrap = false;
     }
@@ -787,7 +1090,7 @@ impl Vt {
             let s = self.active();
             (s.row, s.col)
         };
-        let blank = Cell::blank();
+        let blank = Cell::erased(self.pen);
         match mode {
             1 => {
                 for r in 0..row {
@@ -819,7 +1122,8 @@ impl Vt {
             let s = self.active();
             (s.row, s.col)
         };
-        let blank = Cell::blank();
+        let blank = Cell::erased(self.pen);
+        self.clear_wide_at(row, col);
         match mode {
             1 => self.fill_row(row, 0, col + 1, blank),
             2 => self.fill_row(row, 0, cols, blank),
@@ -837,6 +1141,20 @@ impl Vt {
 
     fn scroll_up(&mut self, n: usize) {
         let n = n.min(self.rows);
+        if self.top != 0 || self.bottom != self.rows - 1 {
+            // A partial region scrolls on its own; nothing goes to history.
+            let (cols, top, bottom) = (self.cols, self.top, self.bottom);
+            let n = n.min(bottom + 1 - top);
+            let blank = Cell::erased(self.pen);
+            let screen = self.active_mut();
+            let region = &mut screen.cells[top * cols..(bottom + 1) * cols];
+            region.rotate_left(n * cols);
+            let len = region.len();
+            for cell in &mut region[len - n * cols..] {
+                *cell = blank;
+            }
+            return;
+        }
         let alt = self.alt;
         for _ in 0..n {
             let row = self.take_top_row();
@@ -850,6 +1168,18 @@ impl Vt {
     fn scroll_down(&mut self, n: usize) {
         let n = n.min(self.rows);
         let cols = self.cols;
+        if self.top != 0 || self.bottom != self.rows - 1 {
+            let (top, bottom) = (self.top, self.bottom);
+            let n = n.min(bottom + 1 - top);
+            let blank = Cell::erased(self.pen);
+            let screen = self.active_mut();
+            let region = &mut screen.cells[top * cols..(bottom + 1) * cols];
+            region.rotate_right(n * cols);
+            for cell in &mut region[..n * cols] {
+                *cell = blank;
+            }
+            return;
+        }
         for _ in 0..n {
             let screen = self.active_mut();
             let len = screen.cells.len();
@@ -898,6 +1228,8 @@ impl Vt {
         } else {
             self.alt = false;
         }
+        self.top = 0;
+        self.bottom = self.rows - 1;
     }
 
     fn sgr(&mut self, params: &[Option<u16>]) {
@@ -911,9 +1243,14 @@ impl Vt {
             match nums[i] {
                 0 => self.pen = Pen::reset(),
                 1 => self.pen.flags |= FLAG_BOLD,
+                2 => self.pen.flags |= FLAG_DIM,
+                3 => self.pen.flags |= FLAG_ITALIC,
                 4 => self.pen.flags |= FLAG_UNDERLINE,
                 7 => self.pen.flags |= FLAG_INVERSE,
-                22 => self.pen.flags &= !FLAG_BOLD,
+                9 => self.pen.flags |= FLAG_STRIKE,
+                22 => self.pen.flags &= !(FLAG_BOLD | FLAG_DIM),
+                23 => self.pen.flags &= !FLAG_ITALIC,
+                29 => self.pen.flags &= !FLAG_STRIKE,
                 24 => self.pen.flags &= !FLAG_UNDERLINE,
                 27 => self.pen.flags &= !FLAG_INVERSE,
                 30..=37 => self.pen.fg = Color::Indexed((nums[i] - 30) as u8),
@@ -997,6 +1334,9 @@ fn render_row(out: &mut String, row: &[Cell]) {
     let end = row.iter().rposition(|cell| !is_plain_blank(cell)).map_or(0, |i| i + 1);
     let mut pen = Cell::blank();
     for cell in &row[..end] {
+        if cell.ch == WIDE_TAIL {
+            continue;
+        }
         if !same_style(cell, &pen) {
             out.push_str(&sgr_text(cell));
             pen = *cell;
@@ -1010,6 +1350,9 @@ fn render_row(out: &mut String, row: &[Cell]) {
 
 fn same_style(a: &Cell, b: &Cell) -> bool {
     a.bold == b.bold
+        && a.dim == b.dim
+        && a.italic == b.italic
+        && a.strike == b.strike
         && a.underline == b.underline
         && a.inverse == b.inverse
         && a.fg == b.fg
@@ -1020,6 +1363,15 @@ fn sgr_text(cell: &Cell) -> String {
     let mut parts = vec!["0".to_string()];
     if cell.bold {
         parts.push("1".into());
+    }
+    if cell.dim {
+        parts.push("2".into());
+    }
+    if cell.italic {
+        parts.push("3".into());
+    }
+    if cell.strike {
+        parts.push("9".into());
     }
     if cell.underline {
         parts.push("4".into());
@@ -1043,7 +1395,7 @@ fn color_params(parts: &mut Vec<String>, color: Color, base: u16, bright: u16, e
 }
 
 fn line_text(row: &[Cell]) -> String {
-    let mut text: String = row.iter().map(|cell| cell.ch).collect();
+    let mut text: String = row.iter().filter(|cell| cell.ch != WIDE_TAIL).map(|cell| cell.ch).collect();
     while text.ends_with(' ') {
         text.pop();
     }
@@ -1398,5 +1750,136 @@ mod tests {
         assert_eq!(trim_trailing_empty(lines.clone()), vec!["a", "", "b"]);
         assert_eq!(last_nonempty(&lines, 1), vec!["b"]);
         assert_eq!(last_nonempty(&lines, 5), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn scroll_region_linefeed_and_reverse_index() {
+        let mut vt = Vt::new(10, 5);
+        vt.feed(b"top\r\n1\r\n2\r\n3\r\nbottom");
+        vt.feed(b"\x1b[2;4r");
+        assert_eq!(vt.cursor(), (0, 0), "DECSTBM homes the cursor");
+        vt.feed(b"\x1b[4;1H\nX");
+        let lines = vt.screen_lines();
+        assert_eq!(lines[0], "top");
+        assert_eq!(lines[1], "2", "the region scrolled up");
+        assert_eq!(lines[3], "X");
+        assert_eq!(lines[4], "bottom", "outside the region untouched");
+        assert_eq!(vt.top_line(), 0, "a partial region adds no history");
+        vt.feed(b"\x1b[2;1H\x1bMY");
+        let lines = vt.screen_lines();
+        assert_eq!(lines[1], "Y", "RI at the top margin scrolls the region down");
+        assert_eq!(lines[2], "2");
+        assert_eq!(lines[4], "bottom");
+    }
+
+    #[test]
+    fn insert_delete_lines_and_chars() {
+        let mut vt = Vt::new(8, 4);
+        vt.feed(b"a\r\nb\r\nc\r\nd");
+        vt.feed(b"\x1b[2;1H\x1b[L");
+        assert_eq!(trim_trailing_empty(vt.screen_lines()), vec!["a", "", "b", "c"]);
+        vt.feed(b"\x1b[M\x1b[M");
+        assert_eq!(trim_trailing_empty(vt.screen_lines()), vec!["a", "c"]);
+        let mut vt = Vt::new(10, 2);
+        vt.feed(b"abcdef\x1b[1;3H\x1b[2@");
+        assert_eq!(vt.screen_lines()[0], "ab  cdef");
+        vt.feed(b"\x1b[3P");
+        assert_eq!(vt.screen_lines()[0], "abdef");
+        vt.feed(b"\x1b[1;1H\x1b[2X");
+        assert_eq!(vt.screen_lines()[0], "  def");
+        assert_eq!(vt.cursor(), (0, 0), "ECH does not move");
+    }
+
+    #[test]
+    fn vpa_cnl_rep_and_modes() {
+        let mut vt = Vt::new(10, 5);
+        vt.feed(b"\x1b[3dX\x1b[2EY\x1b[3bZ");
+        let lines = vt.screen_lines();
+        assert_eq!(lines[2], "X");
+        assert_eq!(lines[4], "YYYYZ");
+        let mut vt = Vt::new(5, 2);
+        vt.feed(b"\x1b[?7labcdefg");
+        assert_eq!(vt.screen_lines()[0], "abcdg", "no autowrap: the last column is overwritten");
+        assert_eq!(vt.screen_lines()[1], "");
+        let mut vt = Vt::new(8, 2);
+        vt.feed(b"abc\x1b[1;2H\x1b[4hX\x1b[4lY");
+        assert_eq!(vt.screen_lines()[0], "aXYc", "insert mode shifts b right; replace mode overwrites it");
+        assert!(!vt.mode(1));
+        vt.feed(b"\x1b[?1h\x1b[?2004h");
+        assert!(vt.mode(1) && vt.mode(2004));
+    }
+
+    #[test]
+    fn wide_characters_take_two_cells() {
+        let mut vt = Vt::new(6, 2);
+        vt.feed("a中b".as_bytes());
+        assert_eq!(vt.screen_lines()[0], "a中b");
+        assert_eq!(vt.cursor(), (0, 4));
+        assert_eq!(vt.cell(0, 2).ch, WIDE_TAIL);
+        // Overwriting half of it blanks the other half.
+        vt.feed(b"\x1b[1;3Hx");
+        assert_eq!(vt.screen_lines()[0], "a xb");
+        // A wide char at the last column wraps first.
+        let mut vt = Vt::new(3, 2);
+        vt.feed("ab中".as_bytes());
+        assert_eq!(vt.screen_lines(), vec!["ab", "中"]);
+        // Zero-width marks take no cell.
+        let mut vt = Vt::new(6, 1);
+        vt.feed("e\u{301}x✅".as_bytes());
+        assert_eq!(vt.screen_lines()[0], "ex✅");
+        // A snapshot redraws wide text in the same columns.
+        let mut src = Vt::new(8, 2);
+        src.feed("中文ok".as_bytes());
+        let mut dst = Vt::new(8, 2);
+        dst.feed(&src.snapshot_ansi(0));
+        assert_eq!(dst.screen_lines(), src.screen_lines());
+        assert_eq!(dst.cell(0, 4).ch, 'o');
+    }
+
+    #[test]
+    fn more_sgr_attributes_and_background_erase() {
+        let mut vt = Vt::new(6, 2);
+        vt.feed(b"\x1b[2;3;9mx\x1b[22;23;29my");
+        let x = vt.cell(0, 0);
+        assert!(x.dim && x.italic && x.strike);
+        let y = vt.cell(0, 1);
+        assert!(!y.dim && !y.italic && !y.strike);
+        vt.feed(b"\x1b[44m\x1b[2K");
+        assert_eq!(vt.cell(0, 3).bg, Color::Indexed(4), "erase uses the current background");
+        assert!(String::from_utf8_lossy(&vt.snapshot_ansi(0)).contains("44"));
+    }
+
+    /// A Codex-style inline viewport: a scroll region above a fixed bottom
+    /// area, history inserted with RI, the input box redrawn in place.
+    #[test]
+    fn inline_viewport_transcript() {
+        let mut vt = Vt::new(20, 8);
+        // Viewport rows 6-8 hold the input box.
+        vt.feed(b"\x1b[6;1H\x1b[2K> type here\x1b[7;1H\x1b[2K\x1b[2mctrl+c quit\x1b[0m");
+        for i in 0..3 {
+            // Insert one history line above the viewport.
+            vt.feed(b"\x1b[1;5r\x1b[5;1H\n");
+            vt.feed(format!("\x1b[5;1H\x1b[2Kline {i}").as_bytes());
+            vt.feed(b"\x1b[r\x1b[6;3H");
+        }
+        let lines = vt.screen_lines();
+        assert_eq!(&lines[2..5], &["line 0", "line 1", "line 2"]);
+        assert_eq!(lines[5], "> type here");
+        assert_eq!(lines[6], "ctrl+c quit");
+        assert!(vt.cell(6, 0).dim);
+        assert_eq!(vt.cursor(), (5, 2));
+    }
+
+    /// A Claude-Code-style redraw: move up, erase lines, rewrite the block.
+    #[test]
+    fn redraw_in_place_transcript() {
+        let mut vt = Vt::new(30, 10);
+        vt.feed(b"\xe2\x97\x8f Reading a file\r\n\xe2\x94\x82 > \r\n  esc to interrupt");
+        for frame in ["Reading a file", "Writing the doc", "Done"] {
+            vt.feed(b"\r\x1b[2A");
+            vt.feed(format!("\x1b[2K● {frame}\r\n\x1b[2K│ > \r\n\x1b[2K  esc to interrupt").as_bytes());
+        }
+        let lines = trim_trailing_empty(vt.screen_lines());
+        assert_eq!(lines, vec!["● Done", "│ >", "  esc to interrupt"]);
     }
 }

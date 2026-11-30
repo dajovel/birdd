@@ -111,6 +111,10 @@ pub fn leave() {
     }
 }
 
+pub fn mouse_on() -> bool {
+    MOUSE.load(Ordering::SeqCst)
+}
+
 pub fn set_mouse(on: bool) {
     if MOUSE.swap(on, Ordering::SeqCst) != on && ACTIVE.load(Ordering::SeqCst) {
         let _ = write_all(if on { MOUSE_ON } else { MOUSE_OFF }.as_bytes());

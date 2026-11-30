@@ -55,11 +55,13 @@ pub struct Opts {
     pub motion: bool,
     /// The attach leader byte (Ctrl-] is 0x1d).
     pub leader: u8,
+    /// Draw attached panes inside the app (else hand the terminal over).
+    pub rendered: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Self { mouse: false, ascii: false, motion: false, leader: 0x1d }
+        Self { mouse: false, ascii: false, motion: false, leader: 0x1d, rendered: true }
     }
 }
 
@@ -256,6 +258,7 @@ impl App {
                         Some("C-_") => 0x1f,
                         _ => 0x1d,
                     },
+                    rendered: t["attach"] != "passthrough",
                 };
                 if opts.mouse != self.opts.mouse {
                     term::set_mouse(opts.mouse);
@@ -807,7 +810,12 @@ fn run_attach(app: &mut App, mut name: String, observe: bool, wake: i32) {
     // The preview's observe connection is not needed meanwhile.
     app.preview = None;
     loop {
-        match attach::passthrough(&rt, &name, observe, app.opts.leader, wake) {
+        let result = if app.opts.rendered {
+            attach::rendered(&rt, &name, observe, app.opts.leader, wake, ColorMode::detect(), app.opts.ascii)
+        } else {
+            attach::passthrough(&rt, &name, observe, app.opts.leader, wake)
+        };
+        match result {
             Ok(attach::End::Switch(d)) => {
                 term::reenter();
                 match app.agents.neighbor(&name, d) {

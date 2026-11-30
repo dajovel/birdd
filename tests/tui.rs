@@ -608,3 +608,44 @@ fn an_agent_renames_its_own_pane_and_only_its_own() {
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
 }
+
+#[test]
+fn rendered_attach_draws_under_a_top_bar_and_follows_the_panes_modes() {
+    let env = Env::new(true);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    ok(&env.bird(&["run", "w1", "--", "/bin/sh", "-c", "printf 'MARK-中文\\n\\033[?1h'; stty raw -echo; cat -v"]));
+    assert!(t.wait_for("MARK-中文", 10), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("ATTACHED", 5), "{}", t.screen());
+    let lines = t.vt.screen_lines();
+    assert!(lines[0].contains("ATTACHED") && lines[0].contains("w1") && lines[0].contains("Ctrl-] d detach"), "{}", lines[0]);
+    assert!(lines[1].starts_with("MARK-中文"), "the pane starts under the bar: {lines:?}");
+    // The pane is resized to the area under the bar.
+    let get: serde_json::Value = serde_json::from_slice(&env.bird(&["get", "w1", "--json"]).stdout).unwrap();
+    assert_eq!(get["cols"], 120);
+    assert_eq!(get["rows"], 39);
+    // Cursor keys follow the pane's application cursor mode.
+    t.send(b"\x1b[A");
+    assert!(t.wait_for("^[OA", 5), "{}", t.screen());
+    // The leader shows LEADER in the bar; d leaves.
+    t.send(b"\x1d");
+    assert!(t.wait_for("LEADER", 3), "{}", t.screen());
+    t.send(b"d");
+    assert!(t.wait_for("▸ Agents", 5), "{}", t.screen());
+
+    // Passthrough, from the setting: no top bar, the terminal goes to the pane.
+    ok(&env.bird(&["config", "tui.attach", "passthrough"]));
+    t.pump(2500);
+    t.send(b"\r");
+    let end = Instant::now() + Duration::from_secs(5);
+    while t.screen().contains("▸ Agents") && Instant::now() < end {
+        t.pump(50);
+    }
+    assert!(!t.screen().contains("ATTACHED"), "{}", t.screen());
+    assert!(t.screen().contains("MARK-中文"), "{}", t.screen());
+    t.send(b"\x1dd");
+    assert!(t.wait_for("▸ Agents", 5), "{}", t.screen());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}
