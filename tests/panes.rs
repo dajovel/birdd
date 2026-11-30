@@ -1399,3 +1399,128 @@ fn inbox_entries_go_with_a_removed_agent_and_stay_through_exit_and_restart() {
     let text = String::from_utf8_lossy(&guard.zsh("inbox clear free").stdout).to_string();
     assert_eq!(text.trim(), "cleared: 1");
 }
+
+/// A scripted agent named `program` (so Bird treats it as that agent): it
+/// draws the text in `<name>.ctl` and appends each line it reads to
+/// `<name>.inbox`.
+fn scripted_agent(guard: &Guard, name: &str, program: &str, first: &str) -> (PathBuf, PathBuf) {
+    let dir = guard.base.join(format!("bin-{name}"));
+    fs::create_dir_all(&dir).unwrap();
+    let ctl = guard.base.join(format!("{name}.ctl"));
+    let inbox = guard.base.join(format!("{name}.inbox"));
+    fs::write(&ctl, first).unwrap();
+    fs::write(&inbox, "").unwrap();
+    let path = dir.join(program);
+    let script = format!(
+        "#!/bin/sh\nstty -echo\n( last=; while :; do s=$(cat '{ctl}'); if [ \"$s\" != \"$last\" ]; then printf '\\033[2J\\033[H%s' \"$s\"; last=$s; fi; sleep 0.1; done ) &\nwhile IFS= read -r line; do printf '%s\\n' \"$line\" >> '{inbox}'; done\n",
+        ctl = ctl.display(),
+        inbox = inbox.display()
+    );
+    fs::write(&path, script).unwrap();
+    let _ = Command::new("/bin/chmod").args(["755"]).arg(&path).status();
+    must(guard.run(&["run", name, "--", path.to_str().unwrap()]));
+    (ctl, inbox)
+}
+
+const GROK_IDLE: &str = " ╭──────────────────────────────────────╮\n │ ❯                                    │\n ╰──────────────── Grok 4.7 (high) ─────╯\n Ctrl+x:shortcuts";
+const GROK_QUESTION: &str = include_str!("fixtures/grok-question.txt");
+
+fn wait_state(guard: &Guard, name: &str, want: &str) -> Value {
+    let mut last = Value::Null;
+    wait_for(want, Duration::from_secs(10), || {
+        last = guard.zsh_json(&format!("state {name} --json"));
+        (last["state"] != want).then(|| last.to_string())
+    });
+    last
+}
+
+/// Grok's radio question, from a real screen: the question is read with its
+/// id, options, and free-text field; stale, ambiguous, and wrong-kind
+/// answers are refused; an option and a free-text answer reach the agent,
+/// and the reply says the question moved on.
+#[test]
+fn grok_question_by_number_and_by_free_text() {
+    let guard = Guard::new(None);
+    let (ctl, inbox) = scripted_agent(&guard, "gq", "grok", GROK_IDLE);
+    wait_state(&guard, "gq", "idle");
+    fs::write(&ctl, GROK_QUESTION).unwrap();
+    let st = wait_state(&guard, "gq", "waiting");
+    let q = &st["question"];
+    assert_eq!(q["text"], "Did you hear the birdd sound?", "{st}");
+    assert_eq!(q["options"], serde_json::json!([[1, "Yes"], [2, "No"]]), "{st}");
+    assert_eq!(q["free_text"]["key"], "z", "{st}");
+    assert_eq!(q["multi"], false, "{st}");
+    assert_eq!(q["choices"][0]["about"], "Yes, I heard the birdd sound.", "{st}");
+    let id = q["id"].as_str().unwrap().to_string();
+    let pending = guard.zsh_json("pending --json");
+    assert_eq!(pending[0]["question"]["id"], id.as_str(), "{pending}");
+
+    let err = |cmd: &str| -> String {
+        let out = guard.zsh(cmd);
+        assert!(!out.status.success(), "{cmd}: {}", explain(&out));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["error"]["code"].as_str().unwrap_or("").to_string()
+    };
+    assert_eq!(err("answer gq 1 --question 000000000000 --json"), "stale_question");
+    assert_eq!(err("answer gq 1,2 --json"), "invalid_request");
+    assert_eq!(err("answer gq z --json"), "invalid_request");
+    assert_eq!(err("answer gq maybe --json"), "invalid_request");
+    assert_eq!(fs::read_to_string(&inbox).unwrap(), "", "nothing reached the agent");
+
+    // By label: 1 goes out; the radio fills; Enter follows; the card goes.
+    let bot = {
+        let (bird, base) = (guard.bird.clone(), guard.base.clone());
+        let cmd = format!("answer gq yes --question {id} --json");
+        std::thread::spawn(move || {
+            let g = Guard { bird, base, keep_ms: None };
+            let out = g.zsh(&cmd);
+            std::mem::forget(g);
+            out
+        })
+    };
+    std::thread::sleep(Duration::from_millis(250));
+    fs::write(&ctl, GROK_QUESTION.replace("1 (○) Yes", "1 (●) Yes")).unwrap();
+    wait_inbox(&inbox, "1");
+    fs::write(&ctl, GROK_IDLE).unwrap();
+    let out = bot.join().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", explain(&out)));
+    assert_eq!(v["chose"], 1, "{v}");
+    assert_eq!(v["label"], "Yes", "{v}");
+    assert_eq!(v["enter"], true, "{v}");
+    assert_eq!(v["advanced"], true, "{v}");
+    assert_eq!(v["question"], id.as_str(), "{v}");
+
+    // Free text: z opens the field, the text is typed, Enter submits.
+    wait_state(&guard, "gq", "idle");
+    fs::write(&ctl, GROK_QUESTION).unwrap();
+    wait_state(&guard, "gq", "waiting");
+    let bot = {
+        let (bird, base) = (guard.bird.clone(), guard.base.clone());
+        std::thread::spawn(move || {
+            let g = Guard { bird, base, keep_ms: None };
+            let out = g.zsh("answer gq --text 'only a little' --json");
+            std::mem::forget(g);
+            out
+        })
+    };
+    wait_inbox(&inbox, "zonly a little");
+    fs::write(&ctl, GROK_IDLE).unwrap();
+    let out = bot.join().unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", explain(&out)));
+    assert_eq!(v["chose"], "z", "{v}");
+    assert_eq!(v["text"], true, "{v}");
+    assert_eq!(v["advanced"], true, "{v}");
+}
+
+/// Named keys: letters, digits, and navigation keys reach the pane; an
+/// unknown name sends nothing at all.
+#[test]
+fn named_keys_cover_letters_digits_and_navigation() {
+    let guard = Guard::new(None);
+    must(guard.run(&["run", "k", "--", "/bin/sh", "-c", "stty raw -echo; od -An -c"]));
+    std::thread::sleep(Duration::from_millis(300));
+    let bad = guard.zsh("keys k a Nope --json");
+    assert!(!bad.status.success());
+    let ok = guard.zsh_json("keys k a 7 Space PageUp S-Tab C-l --json");
+    assert_eq!(ok["bytes"], 1 + 1 + 1 + 4 + 3 + 1, "{ok}");
+}

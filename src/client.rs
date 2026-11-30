@@ -182,6 +182,8 @@ pub fn static_code(code_name: &str) -> &'static str {
         "waiting" => code::WAITING,
         "not_waiting" => code::NOT_WAITING,
         "not_in_pane" => code::NOT_IN_PANE,
+        "stale_question" => code::STALE_QUESTION,
+        "ambiguous" => code::AMBIGUOUS,
         _ => code::INVALID_REQUEST,
     }
 }

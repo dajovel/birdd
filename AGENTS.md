@@ -25,8 +25,9 @@ bird state NAME --json                   # {"name","agent","state","cursor"} + "
 bird prompt NAME "text" --wait --until idle --timeout 25s --json
 bird reply NAME --json                   # {"name","state","reply"}: answer to the last prompt
 bird read NAME --since LINE --json       # {"from","cursor","lines"}: only lines from LINE on
-bird pending --json                      # [{"name","agent","question":{"text","options":[[1,"Allow"],...]}}]
-bird answer NAME 1 --wait --until idle --json     # or a label: yes, no, allow, deny, Red
+bird pending --json                      # [{"name","agent","question":{"id","text","options":[[1,"Allow"],...],...}}]
+bird answer NAME 1 --question ID --wait --until idle --json   # or a label: yes, no, allow, deny, Red
+bird answer NAME --text "blue" --question ID --json           # the question's free-text field
 bird events --since CURSOR --json        # {"cursor","events":[{"seq","t","name","from","to"}]}
 bird events --since CURSOR --wait 25s --json    # returns as soon as something changes
 bird inbox --since N --json              # {"latest","acked","entries":[...]}: what happened, kept on disk
@@ -67,8 +68,23 @@ The loop for one task:
    `question`), or after the timeout (`timed_out: true`: the agent keeps
    working; check later with `bird state`, then `bird reply`).
 3. On `waiting`: read `question.text` and `question.options`, decide, then
-   `bird answer NAME <number|label> --wait --until idle --json`. The reply
-   comes back the same way.
+   `bird answer NAME <number|label> --question ID --wait --until idle --json`.
+   The reply comes back the same way.
+
+Questions: `question` is
+`{"id","text","options":[[n,label],...],"multi","selected","free_text":{"key","label"}|null,"choices":[{"key","label","about"?,"text"?}]}`.
+It covers Claude and Codex numbered menus and Grok's radio `(○)`/`(●)`
+and checkbox `[ ]` cards, with lettered keys such as Grok's `z` text field.
+`id` names this question (same text and choices, same id); pass it as
+`--question ID` and an answer meant for an earlier question is refused
+with `stale_question` instead of landing on a new one. A label that
+matches several options (`yes` when two start with Yes) is refused with
+`ambiguous`: give the number. Several options, comma separated (`1,3`),
+only when `multi` is true. A free-text field is answered with
+`--text "..."` (one line; control characters, including Escape, are
+dropped), never by its key. The answer reply has `advanced`: true when the
+question left the screen or changed; false (with `warning`) means it is
+still up, so read it again before answering again.
 
 Rules the daemon enforces:
 
@@ -95,7 +111,7 @@ birdd restarted (all kept events are returned again).
 
 Errors are `{"error":{"code","message"}}` with exit status 1. Codes: `busy`,
 `waiting`, `not_waiting`, `not_found`, `disabled`, `unavailable`,
-`invalid_request`.
+`invalid_request`, `ambiguous`, `stale_question`.
 
 ## Notifications (webhook)
 
@@ -258,7 +274,13 @@ Protocol: the client sends one JSON line, `{"id":1,"method":"pane.attach","param
 bird send NAME -- "text"
 bird prompt NAME --wait --until quiet -- "text"
 bird keys NAME Enter
+bird keys NAME Down Down Space Enter
 ```
+
+Named keys: `Enter Tab S-Tab Space BSpace Up Down Left Right Home End
+PageUp PageDown C-c C-d C-l C-r C-z`, and any single letter or digit
+(`1`, `z`, `Y`). An unknown name sends nothing. `Esc` exists but is never
+sent unless the user asked for it.
 
 `send` writes the argument as given and does not add a newline. `prompt` writes the text and then Enter. When the program has bracketed paste on, `prompt` wraps the text in paste markers, so an embedded newline or CR is pasted, not submitted. `prompt --wait --until quiet` waits for output after the prompt, then for output to settle. A prompt to an agent pane (claude, codex, grok) is refused while the agent is working (`busy`) or waiting for an answer (`waiting`); other programs are not gated.
 

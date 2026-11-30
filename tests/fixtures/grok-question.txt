@@ -1,0 +1,13 @@
+  ◆ Waiting for answers: Did you hear the birdd sound?…                                              6.9s ⇣27.7k [stop]
+ ┃
+ ┃  Did you hear the birdd sound?
+ ┃
+ ┃
+ ┃  1 (○) Yes  Yes, I heard the birdd sound.
+ ┃  2 (○) No   No, I did not hear the birdd sound.
+ ┃  z (○) Type your answer here
+ ┃
+ ┃  ↑/↓ navigate · y copy                                                                              Enter:submit
+ ┃
+
+ Tab:next answer  │  Esc:scrollback  │  Shift+x:dismiss  │  Ctrl+e:expand thinking

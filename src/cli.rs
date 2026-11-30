@@ -940,14 +940,16 @@ fn cmd_pending(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
         .join("\n\n")))
 }
 
-/// `bird answer NAME CHOICE [--wait [--until idle|waiting]] [--timeout 60s]`:
-/// pick an option by number or label on the question the agent waits on.
+/// `bird answer NAME CHOICE|--text TEXT [--question ID] [--wait [--until
+/// idle|waiting]] [--timeout 60s]`: answer the question the agent waits on.
 fn cmd_answer(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
-    let answer_usage = "usage: bird answer <name> <number|label> [--wait] [--until idle|waiting] [--timeout 60s] [--json]";
+    let answer_usage = "usage: bird answer <name> <number|key|label>[,more] | --text \"...\" [--question ID] [--wait] [--until idle|waiting] [--timeout 60s] [--json]";
     let mut words = Vec::new();
     let mut wait = false;
     let mut until = None;
     let mut timeout_ms = None;
+    let mut text = None;
+    let mut question = None;
     let mut index = 0;
     while index < args.len() {
         match args[index] {
@@ -961,32 +963,51 @@ fn cmd_answer(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
                 timeout_ms = Some(parse_duration_ms(value)?);
                 index += 1;
             }
+            "--text" => {
+                text = Some(args.get(index + 1).ok_or_else(|| usage(answer_usage))?.to_string());
+                index += 1;
+            }
+            "--question" => {
+                question = Some(args.get(index + 1).ok_or_else(|| usage(answer_usage))?.to_string());
+                index += 1;
+            }
             other if !other.starts_with("--") => words.push(other),
             _ => return Err(usage(answer_usage)),
         }
         index += 1;
     }
-    let [name, choice] = words[..] else {
-        return Err(usage(answer_usage));
+    let (name, choice) = match (&words[..], &text) {
+        ([name, choice], None) => (*name, Some(*choice)),
+        ([name], Some(_)) => (*name, None),
+        _ => return Err(usage(answer_usage)),
     };
     validate_name(name)?;
     let runtime_dir = prepared_runtime()?;
     let sent_ms = now_ms();
-    let answered = call(
-        &runtime_dir,
-        "pane.answer",
-        json!({"name": name, "choice": choice}),
-        Duration::from_secs(10),
-    )?;
+    let mut params = json!({"name": name});
+    if let Some(c) = choice {
+        params["choice"] = json!(c);
+    }
+    if let Some(t) = &text {
+        params["text"] = json!(t);
+    }
+    if let Some(q) = &question {
+        params["question"] = json!(q);
+    }
+    let answered = call(&runtime_dir, "pane.answer", params, Duration::from_secs(15))?;
     if !wait {
         if json_out {
             return Ok(ok(answered.to_string()));
         }
-        return Ok(ok(format!(
+        let mut line = format!(
             "{name}: chose {} {}",
-            answered["chose"],
+            answered["chose"].to_string().trim_matches('"'),
             answered["label"].as_str().unwrap_or("")
-        )));
+        );
+        if let Some(w) = answered["warning"].as_str() {
+            line.push_str(&format!("\nwarning: {w}"));
+        }
+        return Ok(ok(line));
     }
     let until = until.unwrap_or_else(|| "idle".to_string());
     if !bot_until(&until) {
@@ -994,8 +1015,12 @@ fn cmd_answer(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     }
     let mut out = bot_wait(&runtime_dir, name, &until, timeout_ms, sent_ms, true, true)?;
     let mut state: Value = serde_json::from_str(&out.text).unwrap_or(Value::Null);
-    state["chose"] = answered["chose"].clone();
-    state["label"] = answered["label"].clone();
+    for key in ["chose", "label", "advanced", "warning"] {
+        if !answered[key].is_null() {
+            state[key] = answered[key].clone();
+        }
+    }
+    state["answered"] = answered["question"].clone();
     out.text = if json_out { state.to_string() } else { format_bot_state(&state) };
     Ok(out)
 }
@@ -2170,7 +2195,8 @@ For bots (one-shot calls, compact JSON; see AGENTS.md \"For bots\"):
   bird reply <name> --json
   bird read <name> --since LINE --json
   bird pending --json
-  bird answer <name> <number|label> [--wait --until idle] --json
+  bird answer <name> <number|label> [--question ID] [--wait --until idle] --json
+  bird answer <name> --text TEXT [--question ID] --json
   bird events [--since CURSOR] [--wait 25s] --json
   bird inbox --since N --json
   bird help --json                    (every command: purpose, args, output, example)
