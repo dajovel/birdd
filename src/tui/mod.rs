@@ -305,6 +305,18 @@ impl App {
         true
     }
 
+    /// Take the terminal's size. True when it changed; the previewed agent
+    /// is sent the new preview size at once.
+    pub fn refit(&mut self, (w, h): (u16, u16)) -> bool {
+        if (w, h) == (self.w, self.h) {
+            return false;
+        }
+        self.w = w;
+        self.h = h;
+        self.fit_preview();
+        true
+    }
+
     /// The preview's inner size (where the agent's screen is drawn).
     pub fn preview_size(&self) -> (u16, u16) {
         if self.w < MIN_W || self.h < MIN_H {
@@ -809,11 +821,13 @@ fn event_loop(app: &mut App, wake: i32, rx: &Receiver<data::Msg>) -> i32 {
         if term::QUIT.load(std::sync::atomic::Ordering::SeqCst) || app.quit {
             return 0;
         }
-        if term::WINCH.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            let (w, h) = term::size();
-            app.w = w;
-            app.h = h;
+        // The real size, every pass: a SIGWINCH the attach screen consumed,
+        // or one that never came, must not leave the app drawn at an old
+        // size in the corner.
+        let winch = term::WINCH.swap(false, std::sync::atomic::Ordering::SeqCst);
+        if app.refit(term::size()) || winch {
             renderer.invalidate();
+            cursor_was = None;
             dirty = true;
         }
         while let Ok(msg) = rx.try_recv() {
@@ -822,6 +836,10 @@ fn event_loop(app: &mut App, wake: i32, rx: &Receiver<data::Msg>) -> i32 {
         }
         if let Some((name, observe)) = app.attach.take() {
             run_attach(app, name, observe, wake);
+            // Back from the attach: whatever size the window has now, a full
+            // clear and redraw.
+            term::WINCH.store(false, std::sync::atomic::Ordering::SeqCst);
+            app.refit(term::size());
             renderer.invalidate();
             cursor_was = None;
             dirty = true;
@@ -848,7 +866,8 @@ fn event_loop(app: &mut App, wake: i32, rx: &Receiver<data::Msg>) -> i32 {
             key_dirty = false;
             last_frame = Instant::now();
         }
-        let mut timeout = if dec.pending() { 25 } else { app.next_tick() };
+        // At most a second idle, so a resize without a SIGWINCH is caught.
+        let mut timeout = if dec.pending() { 25 } else { app.next_tick().min(1000) };
         if let Some(w) = frame_wait {
             timeout = timeout.min(w);
         }
@@ -961,6 +980,8 @@ fn run_attach(app: &mut App, mut name: String, observe: bool, wake: i32) {
             }
         }
     }
+    // The window may have changed meanwhile: reopen the preview at its size.
+    app.refit(term::size());
     app.poke();
     app.sync_preview();
 }
@@ -974,9 +995,7 @@ fn handle_key(app: &mut App, key: Key, renderer: &mut Renderer, cursor_was: &mut
         }
         Key::Ctrl('z') => {
             term::suspend(app.opts.mouse);
-            let (w, h) = term::size();
-            app.w = w;
-            app.h = h;
+            app.refit(term::size());
             renderer.invalidate();
             *cursor_was = None;
             true
@@ -1044,6 +1063,17 @@ mod tests {
         app.key(Key::Enter);
         assert!(app.panel.is_none());
         assert_eq!(app.tab, Tab::Commands);
+    }
+
+    #[test]
+    fn refit_takes_the_new_size_and_the_full_layout_follows() {
+        let mut app = App::new(70, 20);
+        assert!(!app.refit((70, 20)));
+        assert!(app.refit((140, 45)));
+        let (buf, _) = app.draw();
+        assert_eq!((buf.w, buf.h), (140, 45));
+        assert!(buf.row_text(44).contains("quit"), "footer on the new last row");
+        assert_eq!(app.preview_size(), (94, 41));
     }
 
     #[test]
