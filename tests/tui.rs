@@ -706,3 +706,37 @@ fn preview_sizes_the_agent_to_fill_it() {
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
 }
+
+/// A window resized while attached: back in the app, the whole UI is drawn
+/// at the new size (not the old one in the corner), and the agent gets the
+/// new preview size.
+#[test]
+fn resize_while_attached_redraws_the_app_at_the_new_size() {
+    let env = Env::new(true);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    ok(&env.bird(&["run", "w1", "--", "/bin/sh", "-c", "printf 'RS-MARK\\n'; stty raw -echo; cat -v"]));
+    assert!(t.wait_for("RS-MARK", 10), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("ATTACHED", 5), "{}", t.screen());
+    t.resize(150, 45);
+    t.pump(400);
+    t.send(b"\x1dd");
+    assert!(t.wait_for("▸ Agents", 5), "{}", t.screen());
+    t.pump(400);
+    let lines = t.vt.screen_lines();
+    assert!(lines[0].trim_end().ends_with("running"), "the tab bar reaches the right edge: {:?}", lines[0]);
+    assert!(lines[44].contains("quit"), "footer on the new last row: {lines:?}");
+    // 150x45: the preview is 150-44 = 106 wide (inner 104), 43 high (inner 41).
+    let end = Instant::now() + Duration::from_secs(5);
+    let size = |env: &Env| {
+        let get: serde_json::Value = serde_json::from_slice(&env.bird(&["get", "w1", "--json"]).stdout).unwrap();
+        (get["cols"].as_u64().unwrap_or(0), get["rows"].as_u64().unwrap_or(0))
+    };
+    while size(&env) != (104, 41) && Instant::now() < end {
+        t.pump(100);
+    }
+    assert_eq!(size(&env), (104, 41));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}
