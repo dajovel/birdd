@@ -9,9 +9,11 @@ pub mod cmds;
 pub mod data;
 pub mod dialog;
 pub mod form;
+pub mod inboxtab;
 pub mod input;
 pub mod preview;
 pub mod render;
+pub mod settings;
 pub mod term;
 pub mod theme;
 pub mod ui;
@@ -79,6 +81,12 @@ pub enum Action {
     NewAgent,
     /// Put text on the terminal's clipboard (OSC 52).
     Copy(String),
+    /// Show this agent on the Agents tab.
+    Goto(String),
+}
+
+pub fn cmds_wrap(text: &str, w: usize) -> Vec<String> {
+    cmds::wrap(text, w)
 }
 
 fn base64(data: &[u8]) -> String {
@@ -109,6 +117,10 @@ pub struct App {
     pub toast: Option<Toast>,
     pub agents: agents::Agents,
     pub commands: cmds::Commands,
+    pub config: settings::Settings,
+    pub harnesses: Vec<Value>,
+    pub inbox: inboxtab::Inbox,
+    pub snapshots: u64,
     pub dialog: Option<Dialog>,
     pub settings: Value,
     pub outdated: bool,
@@ -137,6 +149,10 @@ impl App {
             toast: None,
             agents: agents::Agents::default(),
             commands: cmds::Commands::default(),
+            config: settings::Settings::default(),
+            harnesses: Vec::new(),
+            inbox: inboxtab::Inbox::default(),
+            snapshots: 0,
             dialog: None,
             settings: Value::Null,
             outdated: false,
@@ -224,7 +240,31 @@ impl App {
     pub fn on_msg(&mut self, msg: data::Msg) {
         match msg {
             data::Msg::Snapshot(snap) => {
+                self.snapshots += 1;
                 self.settings = snap.settings;
+                self.harnesses = snap.harnesses;
+                if let Some((e, a, l, k)) = snap.inbox {
+                    self.inbox.set(e, a, l, k);
+                }
+                let t = &self.settings["tui"];
+                let opts = Opts {
+                    mouse: t["mouse"] == true,
+                    ascii: t["ascii"] == true,
+                    motion: t["motion"] == true,
+                    leader: match t["leader"].as_str() {
+                        Some("C-^") => 0x1e,
+                        Some("C-_") => 0x1f,
+                        _ => 0x1d,
+                    },
+                };
+                if opts.mouse != self.opts.mouse {
+                    term::set_mouse(opts.mouse);
+                }
+                self.opts = opts;
+                // Bird off: open on Config, where it can be turned on.
+                if self.snapshots == 1 && self.settings["enabled"] != true {
+                    self.tab = Tab::Config;
+                }
                 self.outdated = snap.outdated;
                 self.inbox_on = self.settings.pointer("/inbox/enabled") == Some(&Value::Bool(true));
                 if !self.tabs().contains(&self.tab) {
@@ -263,6 +303,16 @@ impl App {
             Action::Dialog(d) => self.dialog = Some(d),
             Action::Run { tag, argv } => self.run(&tag, argv),
             Action::Attach { name, observe } => self.attach = Some((name, observe)),
+            Action::Goto(name) => {
+                if let Some(id) = self.agents.panes.iter().find(|p| agents::name_of(p) == name).and_then(|p| p["id"].as_str()) {
+                    self.agents.sel_id = Some(id.to_string());
+                    self.agents.search = None;
+                    self.tab = Tab::Agents;
+                    self.sync_preview();
+                } else {
+                    self.toast(format!("{name} is not in the agent list any more"), false);
+                }
+            }
             Action::Copy(text) => {
                 let _ = term::write_all(format!("\x1b]52;c;{}\x07", base64(text.as_bytes())).as_bytes());
                 self.toast(format!("copied: {text}"), false);
@@ -374,10 +424,14 @@ impl App {
             Tab::Agents => self.agents.key(&key, page),
             Tab::Commands => {
                 let pane = self.agents.selected().map(|p| agents::name_of(p).to_string());
-                let harness = None;
+                let harness = self.harnesses.iter().find(|h| h["enabled"] != false).and_then(|h| h["name"].as_str()).map(String::from);
                 self.commands.key(&key, page, pane, harness)
             }
-            _ => Action::None,
+            Tab::Config => {
+                let rows = settings::rows(&self.settings, &self.harnesses);
+                self.config.key(&key, &rows)
+            }
+            Tab::Inbox => self.inbox.key(&key, page, &self.agents.pending),
         };
         let changed = self.act(action);
         if self.tab == Tab::Agents {
@@ -421,6 +475,9 @@ impl App {
         for tab in self.tabs() {
             let mut label = tab.label().to_string();
             let mut badge = String::new();
+            if tab == Tab::Inbox && self.inbox.unread() > 0 {
+                label = format!("{label} {}", self.inbox.unread());
+            }
             if tab == Tab::Agents && self.agents.up {
                 label = format!("{label} {}", self.agents.panes.len());
                 let waiting = self.agents.waiting_count();
@@ -469,9 +526,16 @@ impl App {
                 None
             }
             Tab::Commands => self.commands.draw(buf, body, ascii),
-            _ => {
-                ui::draw_box(buf, body, &self.tab.label().to_uppercase(), true, ascii);
-                buf.put(body.x + 2, body.y + 1, "nothing here yet", theme::dim(), body.w.saturating_sub(4));
+            Tab::Config => {
+                let rows = settings::rows(&self.settings, &self.harnesses);
+                if matches!(rows.get(self.config.sel).map(|r| &r.kind), Some(settings::RowKind::Header) | None) {
+                    self.config.sel = settings::Settings::first_row(&rows);
+                }
+                self.config.draw(buf, body, &rows, self.settings["enabled"] == true || self.settings.is_null(), ascii);
+                None
+            }
+            Tab::Inbox => {
+                self.inbox.draw(buf, body, ascii);
                 None
             }
         }
@@ -509,7 +573,8 @@ impl App {
         match self.tab {
             Tab::Agents => self.agents.footer(),
             Tab::Commands => self.commands.footer(),
-            _ => vec![("Tab", "next tab"), ("?", "keys")],
+            Tab::Config => settings::Settings::footer(),
+            Tab::Inbox => inboxtab::Inbox::footer(),
         }
     }
 
@@ -525,6 +590,12 @@ impl App {
     }
 
     fn help_lines(&self) -> Vec<(&'static str, &'static str)> {
+        if matches!(self.tab, Tab::Config | Tab::Inbox) {
+            let mut v = if self.tab == Tab::Config { settings::Settings::help() } else { inboxtab::Inbox::help() };
+            v.push(("Tab / Shift-Tab", "next / previous tab"));
+            v.push(("q", "quit"));
+            return v;
+        }
         if self.tab == Tab::Commands {
             let mut v = cmds::Commands::help();
             v.push(("Tab / Shift-Tab", "next / previous tab"));

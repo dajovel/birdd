@@ -147,6 +147,63 @@ pub fn set_inbox_key(key: &str, value: Value) -> Result<(), BirdError> {
     write_key(&dir, "inbox", Value::Object(object))
 }
 
+/// Set one per-event alert switch: `group` is `sound_events` or
+/// `notification_events`, `event` is `done` or `blocked`.
+pub fn set_event(group: &str, event: &str, on: bool) -> Result<(), BirdError> {
+    if !matches!(group, "sound_events" | "notification_events") || !matches!(event, "done" | "blocked") {
+        return Err(BirdError::new(code::INVALID_REQUEST, "unknown config key"));
+    }
+    let dir = config_dir()?;
+    let current = config_file().and_then(|path| read_object(&path)).and_then(|v| v.get(group).cloned());
+    let mut object = current.and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    object.insert(event.to_string(), Value::Bool(on));
+    write_key(&dir, group, Value::Object(object))
+}
+
+/// The app's own settings (`tui` object): mouse (default off), ascii
+/// glyphs (off), motion (off), leader (`C-]`).
+pub fn tui_object() -> Value {
+    let raw = config_file()
+        .and_then(|path| read_object(&path))
+        .and_then(|value| value.get("tui").cloned())
+        .unwrap_or(Value::Null);
+    let flag = |k: &str| raw.get(k).and_then(Value::as_bool) == Some(true);
+    let leader = raw.get("leader").and_then(Value::as_str).filter(|l| TUI_LEADERS.contains(l)).unwrap_or("C-]");
+    serde_json::json!({"mouse": flag("mouse"), "ascii": flag("ascii"), "motion": flag("motion"), "leader": leader})
+}
+
+/// The per-event alert switches as written (true unless set false),
+/// whether or not their master switch is on.
+pub fn event_switches() -> Value {
+    let raw = config_file().and_then(|path| read_object(&path)).unwrap_or(Value::Null);
+    let get = |g: &str, e: &str| raw.get(g).and_then(|v| v.get(e)).and_then(Value::as_bool) != Some(false);
+    serde_json::json!({
+        "sound_events": {"done": get("sound_events", "done"), "blocked": get("sound_events", "blocked")},
+        "notification_events": {"done": get("notification_events", "done"), "blocked": get("notification_events", "blocked")},
+    })
+}
+
+/// Leaders the app accepts for leaving an attached pane.
+pub const TUI_LEADERS: &[&str] = &["C-]", "C-^", "C-_"];
+
+/// Set one key of the `tui` object: mouse, ascii, motion (booleans) or
+/// leader (one of `TUI_LEADERS`).
+pub fn set_tui_key(key: &str, value: Value) -> Result<(), BirdError> {
+    let ok = match key {
+        "mouse" | "ascii" | "motion" => value.is_boolean(),
+        "leader" => value.as_str().is_some_and(|l| TUI_LEADERS.contains(&l)),
+        _ => false,
+    };
+    if !ok {
+        return Err(BirdError::new(code::INVALID_REQUEST, "tui keys: mouse|ascii|motion on|off, leader C-]|C-^|C-_"));
+    }
+    let dir = config_dir()?;
+    let current = config_file().and_then(|path| read_object(&path)).and_then(|v| v.get("tui").cloned());
+    let mut object = current.and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    object.insert(key.to_string(), value);
+    write_key(&dir, "tui", Value::Object(object))
+}
+
 /// Every setting, as `bird config --json` and `config.get` report them.
 pub fn settings_json() -> Value {
     let alerts = alerts();
@@ -159,6 +216,8 @@ pub fn settings_json() -> Value {
         "show_last_screen": show_last_screen(),
         "notify": crate::notify::Settings::load().describe(),
         "inbox": crate::inbox::Settings::load().describe(),
+        "tui": tui_object(),
+        "event_switches": event_switches(),
     })
 }
 

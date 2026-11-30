@@ -191,14 +191,18 @@ const BIRDD: &str = env!("CARGO_BIN_EXE_birdd");
 fn bare_birdd_in_a_terminal_opens_the_app_and_restores_on_quit() {
     let env = Env::new(false);
     let mut t = Term::spawn(&env, &[BIRDD]);
-    assert!(t.wait_for("▸ Agents", 5), "{}", t.screen());
+    // Bird is off: the app opens on Config, with the banner.
+    assert!(t.wait_for("▸ Config", 5), "{}", t.screen());
+    assert!(t.wait_for("Bird is off", 3), "{}", t.screen());
     assert!(t.vt.alt_screen(), "the app uses the alternate screen");
     let top = t.vt.screen_lines()[0].clone();
     assert!(top.contains("birdd"), "{top}");
     t.send(b"\t");
-    assert!(t.wait_for("▸ Commands", 3), "{}", t.screen());
-    t.send(b"\x1b[Z");
     assert!(t.wait_for("▸ Agents", 3), "{}", t.screen());
+    t.send(b"\t");
+    assert!(t.wait_for("▸ Commands", 3), "{}", t.screen());
+    t.send(b"\x1b[Z\x1b[Z");
+    assert!(t.wait_for("▸ Config", 3), "{}", t.screen());
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
     assert!(!t.vt.alt_screen(), "alternate screen left");
@@ -212,7 +216,7 @@ fn sigterm_and_sighup_restore_the_terminal() {
     for sig in [libc::SIGTERM, libc::SIGHUP] {
         let env = Env::new(false);
         let mut t = Term::spawn(&env, &[BIRDD]);
-        assert!(t.wait_for("▸ Agents", 5));
+        assert!(t.wait_for("▸ Config", 5));
         unsafe { libc::kill(t.pty.pid, sig) };
         assert_eq!(t.wait_exit(5), Some(0), "signal {sig}");
         assert!(!t.vt.alt_screen() && t.vt.cursor_visible(), "signal {sig}");
@@ -223,7 +227,7 @@ fn sigterm_and_sighup_restore_the_terminal() {
 fn idle_app_writes_nothing_and_redraws_on_resize() {
     let env = Env::new(false);
     let mut t = Term::spawn(&env, &[BIRDD]);
-    assert!(t.wait_for("▸ Agents", 5));
+    assert!(t.wait_for("▸ Config", 5));
     t.pump(300);
     let before = t.bytes;
     t.pump(2500);
@@ -236,7 +240,7 @@ fn idle_app_writes_nothing_and_redraws_on_resize() {
     t.resize(40, 10);
     assert!(t.wait_for("window too small", 3), "{}", t.screen());
     t.resize(100, 30);
-    assert!(t.wait_for("▸ Agents", 3));
+    assert!(t.wait_for("▸ Config", 3));
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
 }
@@ -307,7 +311,7 @@ fn birdd_flags() {
 fn bird_tui_opens_the_same_app() {
     let env = Env::new(false);
     let mut t = Term::spawn(&env, &[env!("CARGO_BIN_EXE_bird"), "tui"]);
-    assert!(t.wait_for("▸ Agents", 5), "{}", t.screen());
+    assert!(t.wait_for("▸ Config", 5), "{}", t.screen());
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
     let help = env.bird(&["help", "ui", "--json"]);
@@ -466,6 +470,105 @@ fn commands_tab_searches_runs_and_asks_first() {
     t.pump(500);
     let st = String::from_utf8_lossy(&env.bird(&["status", "--json"]).stdout).to_string();
     assert!(st.contains("\"enabled\":true"), "Cancel ran nothing: {st}");
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}
+
+/// Press `j` until the screen shows `text` (the Config detail of a row).
+fn seek(t: &mut Term, text: &str) -> bool {
+    for _ in 0..60 {
+        if t.screen().contains(text) {
+            return true;
+        }
+        t.send(b"j");
+        t.pump(60);
+    }
+    t.screen().contains(text)
+}
+
+fn config(env: &Env) -> serde_json::Value {
+    serde_json::from_slice(&env.bird(&["config", "--json"]).stdout).unwrap()
+}
+
+#[test]
+fn config_tab_flips_every_kind_of_setting() {
+    let env = Env::new(true);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    t.send(b"3");
+    assert!(t.wait_for("▸ Config", 3), "{}", t.screen());
+    assert!(t.screen().contains("[■ on ]") && t.screen().contains("[ off□]"), "{}", t.screen());
+
+    assert!(seek(&mut t, "runs: bird config sounds on"), "{}", t.screen());
+    t.send(b" ");
+    t.pump(1500);
+    assert_eq!(config(&env)["sounds"], true);
+    assert!(t.wait_for("runs: bird config sounds off", 3), "the row shows what the file says: {}", t.screen());
+
+    assert!(seek(&mut t, "runs: bird config sound_events.done off"), "{}", t.screen());
+    t.send(b" ");
+    t.pump(1500);
+    assert_eq!(config(&env)["event_switches"]["sound_events"]["done"], false);
+
+    assert!(seek(&mut t, "runs: bird inbox on"), "{}", t.screen());
+    t.send(b" ");
+    assert!(t.wait_for("Inbox", 3));
+    t.pump(1500);
+    assert_eq!(config(&env)["inbox"]["enabled"], true);
+    assert!(t.vt.screen_lines()[0].contains("Inbox"), "the Inbox tab appears");
+
+    assert!(seek(&mut t, "runs: bird harness disable codex"), "{}", t.screen());
+    t.send(b" ");
+    t.pump(1500);
+    let list = String::from_utf8_lossy(&env.bird(&["harness", "list", "--json"]).stdout).to_string();
+    assert!(list.contains("\"name\":\"codex\"") && list.contains("\"enabled\":false"), "{list}");
+
+    assert!(seek(&mut t, "bird config tui.leader VALUE"), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("SET ATTACH LEADER", 3), "{}", t.screen());
+    t.send(b"\x15C-^\r");
+    t.pump(1500);
+    assert_eq!(config(&env)["tui"]["leader"], "C-^");
+
+    // Bird enabled asks first; Cancel leaves it on.
+    t.send(b"g");
+    t.pump(100);
+    t.send(b" ");
+    assert!(t.wait_for("DISABLE BIRD", 3), "{}", t.screen());
+    t.send(b"\r");
+    t.pump(300);
+    assert_eq!(config(&env)["enabled"], true);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}
+
+#[test]
+fn inbox_tab_shows_acks_answers_and_clears() {
+    let env = Env::new(true);
+    ok(&env.bird(&["inbox", "on"]));
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    ok(&env.bird(&["run", "w1", "--", "/bin/sh", "-c", ASKS]));
+    assert!(t.wait_for("◆ w1", 10), "{}", t.screen());
+    t.send(b"2");
+    assert!(t.wait_for("▸ Inbox", 3), "{}", t.screen());
+    assert!(t.wait_for("1 unread", 8), "{}", t.screen());
+    assert!(t.screen().contains("waiting"), "{}", t.screen());
+    t.send(b"a");
+    assert!(t.wait_for("runs: bird answer w1 1", 3), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("done: bird answer w1 1", 8), "{}", t.screen());
+    t.send(b"K");
+    assert!(t.wait_for("0 unread", 5), "{}", t.screen());
+    t.send(b"C");
+    assert!(t.wait_for("runs: bird inbox clear", 3), "{}", t.screen());
+    t.send(b"\x1b[D\r");
+    assert!(t.wait_for("nothing yet", 5), "{}", t.screen());
+    // Enter on an entry jumps to the agent: make one more by stopping w1.
+    ok(&env.bird(&["stop", "w1"]));
+    assert!(t.wait_for("exited", 8), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("▸ Agents", 3), "{}", t.screen());
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
 }

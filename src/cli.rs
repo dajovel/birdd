@@ -1193,13 +1193,32 @@ fn set_inbox(key: &str, value: &str) -> Result<(), BirdError> {
 }
 
 const CONFIG_USAGE: &str =
-    "usage: bird config [sounds|notifications|show_last_screen on|off] [--json]";
+    "usage: bird config [sounds|notifications|show_last_screen on|off] [--json]\n       bird config sound_events.done|sound_events.blocked|notification_events.done|notification_events.blocked on|off\n       bird config tui.mouse|tui.ascii|tui.motion on|off | tui.leader C-]|C-^|C-_";
 
 fn cmd_config(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     match args {
         [] => {}
         [key, value] if key.starts_with("notify.") => set_notify(&key["notify.".len()..], value)?,
         [key, value] if key.starts_with("inbox.") => set_inbox(&key["inbox.".len()..], value)?,
+        [key, value] if key.starts_with("sound_events.") || key.starts_with("notification_events.") => {
+            let (group, event) = key.split_once('.').unwrap_or_default();
+            let on = match *value {
+                "on" | "true" => true,
+                "off" | "false" => false,
+                _ => return Err(usage(CONFIG_USAGE)),
+            };
+            config::set_event(group, event, on).map_err(|_| usage(CONFIG_USAGE))?;
+        }
+        [key, value] if key.starts_with("tui.") => {
+            let k = &key["tui.".len()..];
+            let v = match (k, *value) {
+                ("leader", l) => json!(l),
+                (_, "on" | "true") => json!(true),
+                (_, "off" | "false") => json!(false),
+                _ => return Err(usage(CONFIG_USAGE)),
+            };
+            config::set_tui_key(k, v).map_err(|_| usage(CONFIG_USAGE))?;
+        }
         [key, value] => {
             let on = match *value {
                 "on" | "true" => true,
@@ -2092,6 +2111,10 @@ Bird is off until `bird enable`.
   bird config notify.url URL|off
   bird config notify.secret_file PATH
   bird config notify.events waiting,done,exited,notify
+  bird config sound_events.done|sound_events.blocked on|off
+  bird config notification_events.done|notification_events.blocked on|off
+  bird config tui.mouse|tui.ascii|tui.motion on|off
+  bird config tui.leader C-]|C-^|C-_
   bird notify on|off|status [--json]
   bird notify <text> [--agent NAME]
   bird notify test
