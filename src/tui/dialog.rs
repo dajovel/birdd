@@ -23,6 +23,7 @@ pub enum Dialog {
     Input(Input),
     Answer(Answer),
     NewAgent(NewAgent),
+    Form(Box<super::form::Form>),
 }
 
 pub struct Confirm {
@@ -178,6 +179,36 @@ impl Dialog {
             return Outcome::Close;
         }
         match self {
+            Dialog::Form(f) => match f.key(key) {
+                None => Outcome::Stay,
+                Some(false) => Outcome::Close,
+                Some(true) => match f.build() {
+                    Err(_) => Outcome::Stay,
+                    Ok(body) => {
+                        // Every usage line starts with the command word.
+                        let mut argv = body;
+                        if f.json && !argv.iter().any(|a| a == "--json") {
+                            match argv.iter().position(|a| a == "--") {
+                                Some(i) => argv.insert(i, "--json".into()),
+                                None => argv.push("--json".into()),
+                            }
+                        }
+                        let tag = format!("cmd:{}", f.command);
+                        if f.ask_first {
+                            let c = Confirm::new(
+                                &format!("Run {}", f.command),
+                                vec![format!("bird {} changes or ends something. Run it?", f.command)],
+                                argv,
+                                "Run",
+                                &tag,
+                            );
+                            Outcome::Next(Box::new(Dialog::Confirm(c)))
+                        } else {
+                            Outcome::Run { tag, argv }
+                        }
+                    }
+                },
+            },
             Dialog::Confirm(c) => match key {
                 Key::Left | Key::Right | Key::Tab | Key::BackTab | Key::Char('h') | Key::Char('l') => {
                     c.focus_ok = !c.focus_ok;
@@ -288,6 +319,7 @@ impl Dialog {
     /// Draw over `buf`; returns the cursor when a field has focus.
     pub fn draw(&self, buf: &mut Buffer, ascii: bool) -> Option<(u16, u16)> {
         match self {
+            Dialog::Form(f) => f.draw(buf, ascii),
             Dialog::Confirm(c) => {
                 let width = 64.min(buf.w.saturating_sub(4));
                 let inner_w = width.saturating_sub(4) as usize;
