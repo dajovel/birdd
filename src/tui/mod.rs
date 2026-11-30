@@ -300,9 +300,29 @@ impl App {
         self.preview = Some(if agents::state_of(&p) == theme::State::Exited {
             preview::Preview::frozen(&rt, &name, &id, show)
         } else {
-            preview::Preview::open(&rt, &name, &id)
+            preview::Preview::open(&rt, &name, &id, self.preview_size())
         });
         true
+    }
+
+    /// The preview's inner size (where the agent's screen is drawn).
+    pub fn preview_size(&self) -> (u16, u16) {
+        if self.w < MIN_W || self.h < MIN_H {
+            return (0, 0);
+        }
+        let (_, r) = agents::Agents::layout(Rect::new(0, 1, self.w, self.h - 2));
+        (r.w.saturating_sub(2), r.h.saturating_sub(2))
+    }
+
+    /// Keep the previewed agent the size of the preview (new agents, a
+    /// window resize, and after an attach used another size).
+    pub fn fit_preview(&mut self) {
+        let size = self.preview_size();
+        if let Some(pv) = self.preview.as_mut() {
+            if !pv.exited {
+                pv.fit(size);
+            }
+        }
     }
 
     /// Start reading from birdd. Returns the channel the loop drains.
@@ -810,6 +830,7 @@ fn event_loop(app: &mut App, wake: i32, rx: &Receiver<data::Msg>) -> i32 {
         if app.open_preview() {
             dirty = true;
         }
+        app.fit_preview();
         // At most 30 frames a second: a burst of agent output is one frame.
         let since_frame = last_frame.elapsed();
         if dirty && since_frame < Duration::from_millis(33) && !key_dirty {
