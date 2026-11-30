@@ -284,15 +284,17 @@ impl Commands {
             for a in args {
                 let n = a["name"].as_str().unwrap_or("");
                 let about = a["about"].as_str().unwrap_or("");
-                let text = format!("  {n:<22} {about}");
-                for (k, l) in wrap(&text, inner.w as usize).into_iter().enumerate() {
-                    lines.push((if k == 0 { l } else { format!("{:25}{}", "", l.trim_start()) }, theme::base()));
+                let lead = format!("  {n:<22} ");
+                let indent = crate::width::str_width(&lead);
+                for (k, l) in wrap(about, (inner.w as usize).saturating_sub(indent).max(8)).into_iter().enumerate() {
+                    lines.push((if k == 0 { format!("{lead}{l}") } else { format!("{:indent$}{l}", "") }, theme::base()));
                 }
             }
         }
         lines.push((String::new(), theme::base()));
-        for (k, l) in wrap(&format!("Output   {}", c["output"].as_str().unwrap_or("")), inner.w as usize).into_iter().enumerate() {
-            lines.push((if k == 0 { l } else { format!("         {l}") }, Style::new(theme::DONE, theme::SURFACE)));
+        // Wrap inside the indent, so continuation lines fit the box.
+        for (k, l) in wrap(c["output"].as_str().unwrap_or(""), (inner.w as usize).saturating_sub(9)).into_iter().enumerate() {
+            lines.push((format!("{}{l}", if k == 0 { "Output   " } else { "         " }), Style::new(theme::DONE, theme::SURFACE)));
         }
         lines.push((format!("Example  {}", c["example"].as_str().unwrap_or("")), theme::base()));
         lines.push((format!("Ask first {}", if c["ask_first"] == true { "yes: it changes or ends something" } else { "no" }), theme::text2()));
@@ -347,7 +349,11 @@ pub fn wrap(text: &str, w: usize) -> Vec<String> {
         }
         line.push_str(word);
         while crate::width::str_width(&line) > w {
-            let head = crate::width::truncate(&line, w).to_string();
+            let mut head = crate::width::truncate(&line, w).to_string();
+            // A long unspaced run (JSON) breaks after a comma, not mid-word.
+            if let Some(i) = head.rfind(',').filter(|i| *i + 1 >= head.len() / 3) {
+                head.truncate(i + 1);
+            }
             let rest = line[head.len()..].to_string();
             out.push(head);
             line = rest;
@@ -360,6 +366,13 @@ pub fn wrap(text: &str, w: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrap_breaks_json_after_commas_and_fits() {
+        let out = wrap(r#"[{"name","agent","state","cwd"}] one entry per pane"#, 16);
+        assert!(out.iter().all(|l| crate::width::str_width(l) <= 16), "{out:?}");
+        assert!(out[0].ends_with(','), "{out:?}");
+    }
 
     #[test]
     fn the_list_is_the_command_table() {

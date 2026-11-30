@@ -48,6 +48,15 @@ fn value(label: &str, shown: String, key: &str, prefill: String, hint: &str, abo
     }
 }
 
+/// A config number as typed: `2.0` shows as `2`, `1.5` as `1.5`.
+fn number(v: &Value) -> Option<String> {
+    if let Some(u) = v.as_u64() {
+        return Some(u.to_string());
+    }
+    let f = v.as_f64()?;
+    Some(if f.fract() == 0.0 && f.abs() < 1e15 { format!("{}", f as i64) } else { f.to_string() })
+}
+
 /// The rows for `settings` (`bird config --json`) and the harness list.
 pub fn rows(s: &Value, harnesses: &[Value]) -> Vec<Row> {
     let b = |p: &str| s.pointer(p) == Some(&Value::Bool(true));
@@ -95,16 +104,16 @@ pub fn rows(s: &Value, harnesses: &[Value]) -> Vec<Row> {
     ));
     let url = if n["url"].is_string() { "set" } else { "unset" };
     out.push(value("  url", url.into(), "notify.url", String::new(), "https://… or off", &["The webhook URL. Never shown here; only set or unset."]));
-    let secret = format!("{} ({})", n["secret_file"].as_str().unwrap_or(""), n["secret"].as_str().unwrap_or("?"));
+    let secret = format!("{} ({})", super::dialog::tilde(n["secret_file"].as_str().unwrap_or("")), n["secret"].as_str().unwrap_or("?"));
     out.push(value("  secret file", secret, "notify.secret_file", n["secret_file"].as_str().unwrap_or("").into(), "a 0600 file you own", &["The file that holds the bearer secret (never shown)."]));
     let events = n["events"].as_array().map(|e| e.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")).unwrap_or_default();
     out.push(value("  events", events.clone(), "notify.events", events, "waiting,done,exited,notify", &["Which events are posted."]));
-    for (label, key, about) in [
-        ("  hold (s)", "hold_s", "A state must last this long before it is sent."),
-        ("  gap per agent (s)", "agent_gap_s", "At most one POST per agent per this many seconds."),
-        ("  per hour", "max_per_hour", "At most this many POSTs an hour in all."),
+    for (label, key, default, about) in [
+        ("  hold (s)", "hold_s", 2, "A state must last this long before it is sent."),
+        ("  gap per agent (s)", "agent_gap_s", 10, "At most one POST per agent per this many seconds."),
+        ("  per hour", "max_per_hour", 30, "At most this many POSTs an hour in all."),
     ] {
-        let cur = n[key].as_u64().map(|x| x.to_string()).unwrap_or_default();
+        let cur = number(&n[key]).unwrap_or_else(|| default.to_string());
         out.push(value(label, cur.clone(), &format!("notify.{key}"), cur, "a number", &[about]));
     }
     let inbox_on = b("/inbox/enabled");
@@ -233,6 +242,12 @@ impl Settings {
         Action::Redraw
     }
 
+    /// The settings list on the left, the selected row's detail on the right.
+    pub fn layout(body: Rect) -> (Rect, Rect) {
+        let lw = (body.w * 52 / 100).clamp(40, 60).min(body.w.saturating_sub(24));
+        (Rect::new(body.x, body.y, lw, body.h), Rect::new(body.x + lw, body.y, body.w - lw, body.h))
+    }
+
     pub fn draw(&self, buf: &mut Buffer, body: Rect, rows: &[Row], enabled: bool, ascii: bool) {
         let mut body = body;
         if !enabled {
@@ -240,9 +255,7 @@ impl Settings {
             buf.put(body.x + 1, body.y, &ui::clip(line, body.w as usize - 2), Style::new(theme::WAITING, theme::SURFACE).bold(), body.w - 2);
             body = Rect::new(body.x, body.y + 1, body.w, body.h - 1);
         }
-        let lw = (body.w * 52 / 100).clamp(40, 60).min(body.w.saturating_sub(24));
-        let l = Rect::new(body.x, body.y, lw, body.h);
-        let r = Rect::new(body.x + lw, body.y, body.w - lw, body.h);
+        let (l, r) = Self::layout(body);
         ui::draw_box(buf, l, "SETTINGS", true, ascii);
         let h = l.h.saturating_sub(2) as usize;
         let top = if self.sel >= h { self.sel + 1 - h } else { 0 };
@@ -323,6 +336,23 @@ impl Settings {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn notify_numbers_show_floats_and_defaults_and_home_as_tilde() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let s = serde_json::json!({"notify": {"hold_s": 2.0, "secret_file": format!("{home}/.config/birdd/webhook-secret"), "secret": "ok"}});
+        let rows = rows(&s, &[]);
+        let shown = |label: &str| match &rows.iter().find(|r| r.label == label).unwrap().kind {
+            RowKind::Value { shown, .. } => shown.clone(),
+            _ => panic!(),
+        };
+        assert_eq!(shown("  hold (s)"), "2");
+        assert_eq!(shown("  gap per agent (s)"), "10");
+        assert_eq!(shown("  per hour"), "30");
+        if !home.is_empty() {
+            assert_eq!(shown("  secret file"), "~/.config/birdd/webhook-secret (ok)");
+        }
+    }
 
     #[test]
     fn rows_cover_every_setting_and_name_their_commands() {

@@ -682,3 +682,14 @@ text above:
   `bird config --json` adds `tui` and `event_switches`. `bird rename --self`
   and the `not_in_pane` error are new; every pane gets `BIRD_PANE`.
 
+
+### The keys panel and the minimal footer
+
+The bottom bar keeps only `? keys` and `q quit` (plus `Enter`/`Esc` while a
+search field is open and `Ctrl-C` while a command runs). The full key list
+moved into the keys panel: `?` swaps the tab's left pane for a `KEYS` list
+of that tab's actions; the right pane (preview, detail) stays. `↑ ↓` (or
+`j k` before typing) move the teal bar, `Enter` closes the panel and runs
+the action as if its key were pressed, typing filters by key or words, and
+`?` or `q` (with an empty filter) put the left pane back. Entries that only
+work elsewhere (`Ctrl-] d`) are dim and say so. Code: `src/tui/keys.rs`.
