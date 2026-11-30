@@ -153,6 +153,13 @@ struct Meta {
     turn: Turn,
     /// A bot's lease on this pane (`bird claim`): bot id, until (unix ms).
     claim: Option<(String, u64)>,
+    /// How this process was started: `fresh`, `restarted`, `resumed` (the
+    /// agent's own conversation), or `clean` (a resume that had to start
+    /// fresh), and why.
+    launch: (&'static str, String),
+    /// The model and context left last read from the agent's footer, and
+    /// when.
+    telemetry: (agentapi::Telemetry, u64),
 }
 
 /// One turn of an agent: what started it, and how its end was known.
@@ -904,6 +911,11 @@ fn launch(
     };
     let session = if resumed { resume_session } else { None };
     let pane = install_pane(server, name, cwd, argv, &run_argv, pty, session, planned_id)?;
+    lock_meta(&pane.meta).launch = match resume_session {
+        None => ("fresh", String::new()),
+        Some(_) if resumed => ("resumed", String::new()),
+        Some(sid) => ("clean", clean_reason(argv, sid).to_string()),
+    };
     Ok((pane, resumed))
 }
 
@@ -915,8 +927,65 @@ fn launch_reply(pane: &Pane, resumed: bool) -> Value {
         "pid": pane.pid,
         "lifecycle": meta.lifecycle.as_str(),
         "resumed": resumed,
+        "launch": launch_json(&meta),
         "argv": meta.run_argv,
     })
+}
+
+/// Why a resume started clean instead of reopening the conversation.
+fn clean_reason(argv: &[String], session: &str) -> &'static str {
+    if relaunch::agent_of(argv).is_none() {
+        "not an agent Bird can resume (only claude, codex, grok)"
+    } else if session.is_empty() {
+        "no session id known: the hooks are off and none was found in the agent's own records"
+    } else {
+        "the stored session id is not usable"
+    }
+}
+
+fn launch_json(meta: &Meta) -> Value {
+    json!({
+        "mode": meta.launch.0,
+        "why": if meta.launch.1.is_empty() { Value::Null } else { json!(meta.launch.1) },
+        "session_id": if meta.launch.0 == "resumed" { json!(meta.status.session_id) } else { Value::Null },
+    })
+}
+
+/// Model and context left, from the agent's footer now or as last seen:
+/// `{"model","model_requested","model_seen","context_left","seen_ms"}`.
+fn telemetry_json(pane: &Pane) -> Value {
+    let screen = lock_vt(&pane.vt).screen_lines();
+    let now = agentapi::telemetry(&screen);
+    let mut meta = lock_meta(&pane.meta);
+    if now.model.is_some() || now.context_left.is_some() {
+        let mut t = meta.telemetry.0.clone();
+        if now.model.is_some() {
+            t.model = now.model;
+        }
+        if now.context_left.is_some() {
+            t.context_left = now.context_left;
+        }
+        meta.telemetry = (t, unix_ms());
+    }
+    let requested = agentapi::requested_model(&meta.argv);
+    let (t, ms) = &meta.telemetry;
+    json!({
+        "model": t.model.clone().or(requested.clone()),
+        "model_requested": requested,
+        "model_seen": t.model,
+        "context_left": t.context_left,
+        "seen_ms": if *ms == 0 { Value::Null } else { json!(ms) },
+    })
+}
+
+fn add_telemetry(body: &mut Value, pane: &Pane) {
+    let t = telemetry_json(pane);
+    if let Some(obj) = t.as_object() {
+        for (k, v) in obj {
+            let key = if k == "seen_ms" { "telemetry_ms".to_string() } else { k.clone() };
+            body[key] = v.clone();
+        }
+    }
 }
 
 fn install_pane(
@@ -1018,6 +1087,8 @@ fn new_meta(cwd: &str, argv: &[String], status: Status, start_sec: u64) -> Meta 
         last_prompt: None,
         turn: Turn::default(),
         claim: None,
+        launch: ("fresh", String::new()),
+        telemetry: (agentapi::Telemetry::default(), 0),
     }
 }
 
@@ -1360,8 +1431,11 @@ fn summary(pane: &Pane) -> Value {
     body["id"] = json!(pane.id);
     body["exit_code"] = json!(meta.exit_code);
     body["resumed"] = json!(meta.run_argv != meta.argv);
+    body["launch"] = launch_json(&meta);
     body["background"] = json!(meta.background && meta.lifecycle != Lifecycle::Exited);
     add_relaunch_fields(&mut body, &meta.argv, &meta.status.session_id);
+    drop(meta);
+    add_telemetry(&mut body, pane);
     body
 }
 
@@ -1384,7 +1458,7 @@ fn get_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let meta = lock_meta(&pane.meta);
     let vt = lock_vt(&pane.vt);
     let (row, col) = vt.cursor();
-    Ok(json!({
+    let mut body = json!({
         "name": pane.name(),
         "id": pane.id,
         "pid": pane.pid,
@@ -1418,7 +1492,12 @@ fn get_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
         "harness": crate::harness::hints_for(&meta.argv).map(|(name, _)| name),
         "screen_kept": true,
         "background": meta.background && meta.lifecycle != Lifecycle::Exited,
-    }))
+        "launch": launch_json(&meta),
+    });
+    drop(meta);
+    drop(vt);
+    add_telemetry(&mut body, &pane);
+    Ok(body)
 }
 
 fn read_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
@@ -2153,6 +2232,9 @@ fn restart_method(server: &Arc<Server>, params: &Value, resume: bool) -> Result<
     let name = resolve(server, params)?;
     let stop = params.get("stop").and_then(|v| v.as_bool()).unwrap_or(false);
     let (pane, resumed) = relaunch_pane(server, &name, resume, stop)?;
+    if !resume {
+        lock_meta(&pane.meta).launch = ("restarted", String::new());
+    }
     server.log.event(
         if resume { "pane_resume" } else { "pane_restart" },
         &[("name", &name), ("resumed", if resumed { "true" } else { "false" })],
@@ -2521,6 +2603,7 @@ fn pane_state(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> 
         body["claim"] = claim_json(&meta);
     }
     drop(meta);
+    add_telemetry(&mut body, &pane);
     if state == "waiting" {
         if let Some(q) = agentapi::question(&screen) {
             body["question"] = question_json(&q);

@@ -300,7 +300,7 @@ bird list
 bird list --json
 ```
 
-`bird status` prints `enabled: true` or `enabled: false`, whether `birdd` is running, and the socket path. It does not start the daemon.
+`bird status` prints `enabled: true` or `enabled: false`, whether `birdd` is running, and the socket path. It does not start the daemon. `daemon: unreachable` (with `pid` and `daemon_note`) means a birdd is running but this process cannot reach its socket (a sandbox, for example, or it is busy): it is not stopped, so do not start or restart it.
 
 `bird list` and `bird get` show lifecycle, activity, source, and confidence. Lifecycle is `starting`, `running`, or `exited`, and follows the process only. A pane is `starting` until its first output or one second after spawn, then `running`. It is `exited` only after the process has been reaped. Activity is `unknown`, `working`, `idle`, `blocked`, or `done`. Source `hook` is high confidence. Source `screen` is medium confidence: without hooks the daemon reads the pane's screen, and an approval or yes/no prompt is `blocked` (waiting for input), an "esc to interrupt" line or a moving screen is `working`, and a still screen is `idle`. The screen never reports `done`. Source `unknown` means there is no evidence yet. `unknown` is a real activity. Listing a pane does not acknowledge a completion.
 
@@ -412,6 +412,13 @@ bird remove NAME
 bird daemon restart              # restart birdd; live panes come back, resumed where possible
 ```
 
+Every launch says how it started: `launch` in `get`, `list`, and the
+`restart`/`resume`/`new` replies is `{"mode","why","session_id"}` with
+mode `fresh` (a new pane), `restarted` (the launch argv again: a new
+conversation), `resumed` (the agent's own conversation, `session_id`), or
+`clean` (a resume that had to start fresh; `why` says why, for example no
+session id known). `bird daemon restart` lists each pane the same way.
+
 Commands take the pane id or the name. `bird stop` keeps the pane and its last screen; it stays listed until `bird remove`. `resume` and `restart` refuse a live pane unless `--stop`. Run `stop`, `resume --stop`, `restart --stop`, `remove`, and `daemon restart` only when the user asked: each one ends a running agent. `bird status` says when the birdd on disk is newer than the running daemon; tell the user, do not restart it yourself.
 
 ## Start
@@ -441,8 +448,16 @@ bird harness edit NAME [--command CMD] [--label L] [--shell SH|none] [--env K=V]
 bird harness remove NAME --json
 bird harness enable NAME --json
 bird harness disable NAME --json
-bird new NAME [--name PANE] [--cwd PATH] --json
+bird new NAME [--name PANE] [--cwd PATH] [--model M] --json [-- ARGS...]
 ```
+
+`--model M` (passed to the agent as `--model M`) and the arguments after
+`--` apply to that launch only; restart and resume keep them, and the pane
+still counts as started from the harness. `bird list`, `get`, `state`,
+and `agents` report `model` (seen on the agent's footer, else requested),
+`model_requested`, `model_seen`, `context_left` (percent of the context
+window left, from the footer: Codex `80% left`, Claude `Context left until
+auto-compact`), and `telemetry_ms` (when last seen); null when unknown.
 
 Examples:
 

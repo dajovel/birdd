@@ -1095,6 +1095,8 @@ fn cmd_agents(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
                     p["activity"].as_str().unwrap_or(""),
                 ),
                 "cwd": short_path(p["cwd"].as_str().unwrap_or("")),
+                "model": p["model"],
+                "context_left": p["context_left"],
             })
         })
         .collect();
@@ -1791,8 +1793,16 @@ fn format_launch(result: &Value) -> String {
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" "))
         .unwrap_or_default();
+    let launch = &result["launch"];
+    let how = match launch["mode"].as_str() {
+        Some("resumed") => format!("resumed its conversation ({})", launch["session_id"].as_str().unwrap_or("")),
+        Some("clean") => format!("started clean: {}", launch["why"].as_str().unwrap_or("")),
+        Some("restarted") => "restarted with its launch command (a new conversation)".to_string(),
+        Some(other) => other.to_string(),
+        None => if resumed { "resumed".into() } else { "started".into() },
+    };
     format!(
-        "name: {}\nid: {}\npid: {pid}\nresumed: {resumed}\nargv: {argv}",
+        "name: {}\nid: {}\npid: {pid}\nresumed: {resumed}\nlaunch: {how}\nargv: {argv}",
         field("name"),
         field("id"),
     )
@@ -1917,6 +1927,7 @@ fn daemon_restart(json_out: bool) -> Result<Outcome, BirdError> {
                         "name": p.get("name").cloned().unwrap_or(Value::Null),
                         "id": p.get("id").cloned().unwrap_or(Value::Null),
                         "resumed": p.get("resumed").cloned().unwrap_or(json!(false)),
+                        "launch": p.get("launch").cloned().unwrap_or(Value::Null),
                     })
                 })
                 .collect()
@@ -1934,7 +1945,11 @@ fn daemon_restart(json_out: bool) -> Result<Outcome, BirdError> {
     let mut lines = vec!["status: running".to_string(), format!("pid: {pid}")];
     for pane in &live {
         let name = pane["name"].as_str().unwrap_or("");
-        let how = if pane["resumed"] == true { "resumed" } else { "restarted" };
+        let how = match (pane["launch"]["mode"].as_str(), pane["resumed"] == true) {
+            (Some("clean"), _) => format!("started clean ({})", pane["launch"]["why"].as_str().unwrap_or("")),
+            (_, true) => "resumed its conversation".to_string(),
+            _ => "restarted".to_string(),
+        };
         lines.push(format!("pane: {name} {how}"));
     }
     for name in &failed {
@@ -2156,14 +2171,28 @@ fn cmd_feature_status(args: &[&str], json_out: bool) -> Result<Outcome, BirdErro
     };
     let notify_on = crate::notify::Settings::load().enabled;
     let inbox_on = crate::inbox::Settings::load().enabled;
+    // No answer is not the same as stopped: a birdd that holds its lock is
+    // running even when this process cannot reach it (or it is slow).
+    let unreached = if running { None } else { daemon_unreached(&runtime_dir) };
+    let word = if running {
+        "running"
+    } else if unreached.is_some() {
+        "unreachable"
+    } else {
+        "stopped"
+    };
     if json_out {
         let mut body = json!({
             "enabled": enabled,
             "notify": notify_on,
             "inbox": inbox_on,
-            "daemon": if running { "running" } else { "stopped" },
+            "daemon": word,
             "socket": socket,
         });
+        if let Some((pid, why)) = &unreached {
+            body["pid"] = json!(pid);
+            body["daemon_note"] = json!(why);
+        }
         if running {
             let pid = hello
                 .ok()
@@ -2182,10 +2211,10 @@ fn cmd_feature_status(args: &[&str], json_out: bool) -> Result<Outcome, BirdErro
         format!("enabled: {}", if enabled { "true" } else { "false" }),
         format!("notify: {}", if notify_on { "on" } else { "off" }),
         format!("inbox: {}", if inbox_on { "on" } else { "off" }),
-        format!(
-            "daemon: {}",
-            if running { "running" } else { "stopped" }
-        ),
+        match &unreached {
+            Some((pid, why)) => format!("daemon: unreachable (birdd pid {pid} is running, but {why})"),
+            None => format!("daemon: {word}"),
+        },
     ];
     if running {
         let pid = hello
@@ -2208,8 +2237,24 @@ fn cmd_feature_status(args: &[&str], json_out: bool) -> Result<Outcome, BirdErro
 fn daemon_label() -> &'static str {
     match runtime::runtime_dir() {
         Ok(dir) if client::try_hello(&dir).is_ok() => "running",
+        Ok(dir) => daemon_unreached(&dir).map(|_| "unreachable").unwrap_or("stopped"),
         _ => "stopped",
     }
+}
+
+/// When the socket did not answer: is a birdd running anyway (it holds the
+/// lock)? Then why this process could not reach it. `None`: stopped.
+fn daemon_unreached(runtime_dir: &Path) -> Option<(u32, String)> {
+    let pid = runtime::lock_holder(runtime_dir)?;
+    let why = match std::os::unix::net::UnixStream::connect(runtime::socket_path(runtime_dir)) {
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::PermissionDenied) || e.raw_os_error() == Some(libc::EPERM) => {
+            "this process may not connect to its socket (a sandbox may block it)".to_string()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "its socket file is missing".to_string(),
+        Err(_) => "its socket refused the connection".to_string(),
+        Ok(_) => "it did not answer in time (busy?)".to_string(),
+    };
+    Some((pid, why))
 }
 
 /// `bird help` (human), `bird help --json` (every command, from the same
