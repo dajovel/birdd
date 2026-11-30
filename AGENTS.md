@@ -90,6 +90,13 @@ still up, so read it again before answering again.
 
 Turns: every `bird prompt` starts a turn and returns its id (`"turn": N`);
 `bird answer` continues the open turn (or starts one) and returns it too.
+Enter typed in an attach (or sent with `send`/`keys`) starts one as well
+(kind `input`). A `done` event (webhook and inbox) is sent once per turn,
+when that turn ends, or when the agent's own hook reports a completion;
+never for a screen that moved and went still without a turn (a start, a
+resume, a redraw, a resize by an attach or the app's preview), and never
+twice for the same turn. Screen changes within 2 s of a resize are the
+redraw for it and do not make the agent `working`.
 `bird state`, `bird reply`, `bird get`, `wait --turn N`, and the `done`
 inbox entry and webhook all carry
 `"turn": {"id","kind","done","done_by","started_ms","done_ms"}` (inbox
@@ -163,7 +170,9 @@ bird config guard.refuse_mid_turn on|off # default on
 
 So a remote assistant is woken without polling, birdd can POST to a webhook
 when an agent starts waiting for an answer (`waiting`), finishes a turn
-(`done`: working to idle), or exits (`exited`), and when anyone runs
+(`done`: once per turn, see "Turns"), or exits (`exited`; not when Bird
+itself stops it to relaunch it: `daemon restart`, `restart --stop`,
+`resume --stop`), and when anyone runs
 `bird notify` (`notify`). It is an on/off switch and is **off by default**:
 a config with no `notify.enabled` field is off. While off birdd sends
 nothing, neither events nor `bird notify` notes, and keeps `notify.url` and

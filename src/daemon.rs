@@ -64,6 +64,8 @@ const MOVING_FOR: Duration = Duration::from_millis(1_500);
 const STILL_FOR: Duration = Duration::from_secs(3);
 /// Screen changes this soon after input are the echo of that input.
 const ECHO_FOR: Duration = Duration::from_millis(1_200);
+/// Screen changes this soon after a resize are the redraw for it.
+const REDRAW_FOR: Duration = Duration::from_millis(2_000);
 /// Screens are not judged this soon after spawn: the first draw is not work.
 const SAMPLE_GRACE: Duration = Duration::from_secs(2);
 
@@ -149,8 +151,19 @@ struct Meta {
     /// kept in memory only) and the line it was typed on: `pane.reply`
     /// returns what came after it.
     last_prompt: Option<(String, u64)>,
-    /// The current turn: started by a prompt or an answer through Bird.
+    /// When the PTY was last resized: the redraw that follows is no work.
+    resized: Option<Instant>,
+    /// The current turn: started by a prompt or an answer through Bird,
+    /// or by Enter typed in an attach.
     turn: Turn,
+    /// The last turn whose `done` was sent: one per turn, never again.
+    done_reported: u64,
+    /// The hook completion count already reported (None until first
+    /// seen, so marks from before a restart never fire).
+    completion_reported: Option<u64>,
+    /// Stopped by Bird itself to relaunch it (a daemon restart, `restart`
+    /// or `resume --stop`): its exit is not an event.
+    quiet_exit: bool,
     /// A bot's lease on this pane (`bird claim`): bot id, until (unix ms).
     claim: Option<(String, u64)>,
     /// How this process was started: `fresh`, `restarted`, `resumed` (the
@@ -342,6 +355,8 @@ struct Proc {
 struct Pane {
     /// Changed only by `pane.rename`, under the pane map and memory locks.
     name: Mutex<String>,
+    /// When the PTY was last resized (a leaf lock: taken under the vt lock).
+    resized: Mutex<Option<Instant>>,
     id: String,
     pid: i32,
     writer: Mutex<OwnedFd>,
@@ -384,6 +399,8 @@ struct Server {
     panes: Mutex<HashMap<String, Arc<Pane>>>,
     memory: Mutex<BTreeMap<String, Record>>,
     shutdown: AtomicBool,
+    /// The daemon is stopping its panes to exit: their exits are no events.
+    stopping: AtomicBool,
     clients: AtomicUsize,
     started_ms: u64,
     /// Set by `daemon.restart`: the panes live at shutdown are marked to be
@@ -460,6 +477,7 @@ pub fn run() -> Result<(), BirdError> {
         panes: Mutex::new(HashMap::new()),
         memory: Mutex::new(memory),
         shutdown: AtomicBool::new(false),
+        stopping: AtomicBool::new(false),
         clients: AtomicUsize::new(0),
         started_ms: unix_ms(),
         relaunch: AtomicBool::new(false),
@@ -695,6 +713,8 @@ fn peer_uid(fd: i32) -> Option<u32> {
 }
 
 fn finish_shutdown(server: &Arc<Server>) -> ! {
+    // From here on, panes exit because the daemon stops them: no events.
+    server.stopping.store(true, Ordering::SeqCst);
     let panes: Vec<Arc<Pane>> = {
         let map = lock_map(&server.panes);
         map.values().cloned().collect()
@@ -1026,6 +1046,7 @@ fn install_pane(
     meta.run_argv = run_argv.to_vec();
     let pane = Arc::new(Pane {
         name: Mutex::new(name.to_string()),
+        resized: Mutex::new(None),
         id,
         pid: pty.pid,
         writer: Mutex::new(writer),
@@ -1085,7 +1106,11 @@ fn new_meta(cwd: &str, argv: &[String], status: Status, start_sec: u64) -> Meta 
         background: false,
         session_checked: None,
         last_prompt: None,
+        resized: None,
         turn: Turn::default(),
+        done_reported: 0,
+        completion_reported: None,
+        quiet_exit: false,
         claim: None,
         launch: ("fresh", String::new()),
         telemetry: (agentapi::Telemetry::default(), 0),
@@ -1206,6 +1231,8 @@ fn resize_locked(pane: &Pane, vt: &mut Vt, cols: u16, rows: u16) {
     unsafe { libc::ioctl(writer.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
     drop(writer);
     vt.resize(cols as usize, rows as usize);
+    // The agent redraws for the new size: that is not work.
+    *pane.resized.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
 }
 
 /// Run one attach on `conn` until the client detaches, the pane exits, the
@@ -1329,6 +1356,9 @@ fn attach_input(pane: &Pane, conn: &mut Conn, attach_id: u64, writable: bool) {
                     if writable && write_pane(pane, &payload).is_err() {
                         return;
                     }
+                    if writable && payload.contains(&b'\r') {
+                        typed_enter(pane);
+                    }
                 }
                 attach::FRAME_RESIZE => {
                     let Some((cols, rows)) = attach::parse_resize(&payload) else {
@@ -1362,6 +1392,26 @@ fn attach_input(pane: &Pane, conn: &mut Conn, attach_id: u64, writable: bool) {
             {}
             Err(_) => return,
         }
+    }
+}
+
+/// Enter typed in an attach is a turn too, so the person's own prompt
+/// ends in one `done` like a bot's: an answer while a question waits,
+/// else a new turn when none is open.
+fn typed_enter(pane: &Pane) {
+    let mut meta = lock_meta(&pane.meta);
+    if pane_agent(&meta).is_none() {
+        return;
+    }
+    let open = meta.turn.id > 0 && meta.turn.done.is_none();
+    match bot_state(&meta) {
+        "waiting" => {
+            start_turn(&mut meta, "answer");
+        }
+        "idle" if !open => {
+            start_turn(&mut meta, "input");
+        }
+        _ => {}
     }
 }
 
@@ -1563,6 +1613,9 @@ fn send_text(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     }
     check_mid_turn(&pane)?;
     let bytes = write_pane(&pane, text.as_bytes())?;
+    if text.contains('\r') {
+        typed_enter(&pane);
+    }
     server.log.event(
         "pane_send",
         &[
@@ -1643,6 +1696,9 @@ fn send_keys(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let mut bytes = 0usize;
     for seq in seqs {
         bytes += write_pane(&pane, seq)?;
+        if seq.contains(&b'\r') {
+            typed_enter(&pane);
+        }
     }
     server.log.event(
         "pane_keys",
@@ -2094,7 +2150,9 @@ fn sample_screens(server: &Arc<Server>) {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         std::hash::Hash::hash(&lines, &mut hasher);
         let hash = std::hash::Hasher::finish(&hasher);
+        let resized = *pane.resized.lock().unwrap_or_else(|e| e.into_inner());
         let mut meta = lock_meta(&pane.meta);
+        meta.resized = resized;
         if let Some(next) = judge_screen(&mut meta, &lines, hash, Instant::now()) {
             if activity::note_screen(&mut meta.status, next) {
                 meta.last_change_ms = unix_ms();
@@ -2107,11 +2165,12 @@ fn sample_screens(server: &Arc<Server>) {
 /// waiting, an "esc to interrupt" line is working). Otherwise a screen the
 /// agent keeps changing, or a terminal title that keeps flipping (a spinner),
 /// is working, and one that stays still is idle. Changes right after input
-/// are typing echo and do not count. `None` keeps the current state.
+/// are typing echo, and changes right after a resize are the redraw for the
+/// new size (an app opening, a window resized): neither counts. `None` keeps
+/// the current state.
 fn judge_screen(meta: &mut Meta, lines: &[String], hash: u64, now: Instant) -> Option<Activity> {
-    let typed = meta
-        .last_input
-        .is_some_and(|at| now.saturating_duration_since(at) < ECHO_FOR);
+    let typed = meta.last_input.is_some_and(|at| now.saturating_duration_since(at) < ECHO_FOR)
+        || meta.resized.is_some_and(|at| now.saturating_duration_since(at) < REDRAW_FOR);
     if hash != meta.screen_hash {
         meta.screen_hash = hash;
         meta.screen_changed = now;
@@ -2176,6 +2235,7 @@ fn remove_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError>
                     "pane is still running; stop it first",
                 ));
             }
+            lock_meta(&pane.meta).quiet_exit = true;
             stop_pane(server, pane)?;
             stopped = true;
         }
@@ -2285,6 +2345,7 @@ fn relaunch_pane(
                     "pane is still running; stop it first",
                 ));
             }
+            lock_meta(&pane.meta).quiet_exit = true;
             stop_pane(server, pane)?;
         }
     }
@@ -2851,9 +2912,16 @@ fn pane_answer(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError>
 /// Record state changes: called from the accept loop every SAMPLE_EVERY.
 fn watch_states(server: &Arc<Server>) {
     let panes: Vec<Arc<Pane>> = lock_map(&server.panes).values().cloned().collect();
+    let mut done = Vec::new();
     for p in &panes {
-        update_turn(&mut lock_meta(&p.meta));
+        let mut meta = lock_meta(&p.meta);
+        update_turn(&mut meta);
+        if take_done(&mut meta) {
+            done.push(p.name());
+        }
     }
+    let quiet: Vec<String> = panes.iter().filter(|p| lock_meta(&p.meta).quiet_exit).map(|p| p.name()).collect();
+    let stopping = server.stopping.load(Ordering::SeqCst);
     let now: Vec<(String, String, &'static str)> = panes
         .iter()
         .map(|p| (p.id.clone(), p.name(), bot_state(&lock_meta(&p.meta))))
@@ -2864,7 +2932,8 @@ fn watch_states(server: &Arc<Server>) {
         let prev = ev.last.get(id).map(|(_, s)| *s);
         if prev != Some(*state) {
             push_event(&mut ev, name, prev, state);
-            if let Some(from) = prev {
+            let relaunched = *state == "exited" && (stopping || quiet.contains(name));
+            if let (Some(from), false) = (prev, relaunched) {
                 changes.push(NotifyMsg::Transition { name: name.clone(), from, to: state });
             }
         }
@@ -2882,6 +2951,7 @@ fn watch_states(server: &Arc<Server>) {
         }
     }
     drop(ev);
+    changes.extend(done.into_iter().map(|name| NotifyMsg::Done { name }));
     if !changes.is_empty() {
         if let Some(tx) = server.notifier.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             for change in changes {
@@ -2895,6 +2965,8 @@ fn watch_states(server: &Arc<Server>) {
 
 enum NotifyMsg {
     Transition { name: String, from: &'static str, to: &'static str },
+    /// A turn ended (or the agent's hook reported a completion): `done`.
+    Done { name: String },
     Note { name: Option<String>, text: String },
     /// Inbox entries to POST again (`bird notify replay`).
     Replay(Vec<Value>),
@@ -2924,13 +2996,30 @@ fn spawn_notifier(server: Arc<Server>) -> Option<mpsc::Sender<NotifyMsg>> {
     Some(tx)
 }
 
+/// The event a state change sends. `done` is not one: a still screen
+/// after startup or a redraw is no finished turn. It comes from
+/// `take_done`, once per turn.
 fn notify_event(from: &str, to: &str) -> Option<&'static str> {
     match (from, to) {
         (_, "waiting") => Some("waiting"),
-        ("working", "idle") => Some("done"),
         (_, "exited") => Some("exited"),
         _ => None,
     }
+}
+
+/// Whether a `done` is due now: the open turn (a prompt, an answer, or
+/// Enter typed in an attach) has ended and was not reported yet, or the
+/// agent's own hook reported a new completion. Each is reported once.
+fn take_done(meta: &mut Meta) -> bool {
+    let completion = meta.status.completion_id;
+    let seen = *meta.completion_reported.get_or_insert(completion);
+    let turn_over = meta.turn.id > meta.done_reported && matches!(meta.turn.done, Some((by, _)) if by != "exited");
+    let hook = completion > seen;
+    if turn_over {
+        meta.done_reported = meta.turn.id;
+    }
+    meta.completion_reported = Some(completion);
+    turn_over || hook
 }
 
 fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
@@ -2967,6 +3056,12 @@ fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
                                 NotifyPending { event, name, from: Some(from), to: Some(to), text: None, due: now + wait, inbox: None },
                             );
                         }
+                    }
+                    NotifyMsg::Done { name } => {
+                        held.insert(
+                            name.clone(),
+                            NotifyPending { event: "done", name, from: Some("working"), to: Some("idle"), text: None, due: now + settings.hold, inbox: None },
+                        );
                     }
                     NotifyMsg::Note { name, text } => notes.push(NotifyPending {
                         event: "notify",
@@ -3053,6 +3148,9 @@ fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
             hour.pop_front();
         }
         for mut p in due {
+            if p.event == "exited" && server.stopping.load(Ordering::SeqCst) {
+                continue; // the daemon itself is stopping it
+            }
             if let Some(to) = p.to {
                 let current = lock_map(&server.panes)
                     .get(&p.name)
@@ -3788,6 +3886,7 @@ mod tests {
         meta.lifecycle = Lifecycle::Running;
         Pane {
             name: Mutex::new("t".into()),
+            resized: Mutex::new(None),
             id: "t".into(),
             pid,
             writer: Mutex::new(OwnedFd::from(null)),
@@ -3796,6 +3895,26 @@ mod tests {
             proc: Mutex::new(Proc::default()),
             attach: Mutex::new(Attachers::default()),
         }
+    }
+
+    #[test]
+    fn a_resize_redraw_is_not_work() {
+        let t0 = Instant::now();
+        let mut meta = new_meta("/", &[], Status::new(), 0);
+        meta.started_at = t0;
+        let plain = vec!["> ".to_string()];
+        judge_screen(&mut meta, &plain, 1, t0);
+        let at = t0 + SAMPLE_GRACE + STILL_FOR;
+        assert_eq!(judge_screen(&mut meta, &plain, 1, at), Some(Activity::Idle));
+        // Resized, and the agent redraws (several frames): never working.
+        meta.resized = Some(at);
+        for (i, ms) in [100u64, 600, 1200, 1800].iter().enumerate() {
+            let got = judge_screen(&mut meta, &plain, 10 + i as u64, at + Duration::from_millis(*ms));
+            assert_ne!(got, Some(Activity::Working), "frame {i}");
+        }
+        // Long after the resize, a change is work again.
+        let later = at + Duration::from_secs(10);
+        assert_eq!(judge_screen(&mut meta, &plain, 99, later), Some(Activity::Working));
     }
 
     #[test]
