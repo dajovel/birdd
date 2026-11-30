@@ -212,6 +212,24 @@ fn strip_bullet(line: &str) -> String {
     line.to_string()
 }
 
+/// One choice of a question: its key (`1`, `2`, `z`), its label, the
+/// description after it, and how it is drawn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    /// What to press: a number, or a letter (Grok's `z` text field).
+    pub key: String,
+    pub label: String,
+    /// Grok's description after the label (`Yes  Yes, I heard it.`).
+    pub about: String,
+    /// Drawn as chosen: `(●)`, `[x]`, or the cursor glyph sits on it.
+    pub selected: bool,
+    /// A free-text field (`Type something.`, `z (○) Type your answer here`):
+    /// answered with `bird answer --text`.
+    pub text: bool,
+    /// Drawn as a checkbox (`[ ]`): several may be chosen.
+    pub checkbox: bool,
+}
+
 /// A question an agent is waiting on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Question {
@@ -219,36 +237,122 @@ pub struct Question {
     pub text: String,
     /// Numbered options, as `(number, label)`, in screen order.
     pub options: Vec<(u32, String)>,
+    /// Every choice in screen order, numbered and lettered.
+    pub choices: Vec<Choice>,
+    /// Checkboxes: several options may be chosen before Enter.
+    pub multi: bool,
 }
 
-/// `(number, label)` for a menu line: `❯ 1. Allow`, `│ 2. Deny │`,
-/// `› 1. Yes, proceed (y)`, Grok's `1 [ ] Lifecycle keys` or `2 No, reject`.
-fn option_line(line: &str) -> Option<(u32, String)> {
-    let t = unboxed(line).trim_start_matches(|c: char| " \t❯›>▶►●○◯*".contains(c));
-    let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() || digits.len() > 2 {
-        return None;
+impl Question {
+    /// A short id for this question: the same text and choices give the
+    /// same id, so an answer can name the question it means.
+    pub fn id(&self) -> String {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut eat = |s: &str| {
+            for b in s.bytes().chain([0u8]) {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        };
+        eat(&self.text);
+        for c in &self.choices {
+            eat(&c.key);
+            eat(&c.label);
+        }
+        format!("{:012x}", h & 0xffff_ffff_ffff)
     }
-    let rest = &t[digits.len()..];
-    let rest = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')')).unwrap_or(rest);
+
+    /// The key of the selected choice, if one is drawn as selected.
+    pub fn selected(&self) -> Option<&str> {
+        self.choices.iter().find(|c| c.selected).map(|c| c.key.as_str())
+    }
+
+    /// The free-text choice, when the question has exactly one.
+    pub fn text_choice(&self) -> Option<&Choice> {
+        let mut it = self.choices.iter().filter(|c| c.text);
+        let first = it.next()?;
+        it.next().is_none().then_some(first)
+    }
+}
+
+const CURSOR_GLYPHS: [char; 5] = ['❯', '›', '>', '▶', '►'];
+
+/// A choice line: `❯ 1. Allow`, `│ 2. Deny │`, `› 1. Yes, proceed (y)`,
+/// Grok's `1 [ ] Lifecycle keys`, `1 (○) Yes  Yes, I heard it.`, and
+/// lettered ones like `z (○) Type your answer here`.
+fn choice_line(line: &str) -> Option<Choice> {
+    let u = unboxed(line);
+    let cursor = u.starts_with(CURSOR_GLYPHS);
+    let t = u.trim_start_matches(|c: char| " \t❯›>▶►●○◯*".contains(c));
+    let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let (key, rest) = if !digits.is_empty() {
+        if digits.len() > 2 {
+            return None;
+        }
+        let rest = &t[digits.len()..];
+        (digits.clone(), rest.strip_prefix('.').or_else(|| rest.strip_prefix(')')).unwrap_or(rest))
+    } else {
+        // A letter key only with a radio or checkbox mark after it.
+        let mut chars = t.chars();
+        let c = chars.next().filter(|c| c.is_ascii_alphabetic())?;
+        let rest = chars.as_str();
+        let after = rest.trim_start();
+        if !rest.starts_with(' ') || !(after.starts_with('(') || after.starts_with('[')) {
+            return None;
+        }
+        (c.to_string(), rest)
+    };
     if !rest.starts_with(' ') {
         return None;
     }
     let mut label = rest.trim();
-    for box_mark in ["[ ] ", "[x] ", "[X] ", "[✓] ", "[✔] "] {
-        if let Some(stripped) = label.strip_prefix(box_mark) {
+    let mut selected = cursor;
+    let mut checkbox = false;
+    let mut marked = false;
+    for (mark, on, boxy) in [
+        ("[ ] ", false, true),
+        ("[x] ", true, true),
+        ("[X] ", true, true),
+        ("[✓] ", true, true),
+        ("[✔] ", true, true),
+        ("(○) ", false, false),
+        ("(◯) ", false, false),
+        ("( ) ", false, false),
+        ("(●) ", true, false),
+        ("(◉) ", true, false),
+        ("(•) ", true, false),
+        ("(x) ", true, false),
+    ] {
+        if let Some(stripped) = label.strip_prefix(mark) {
             label = stripped.trim_start();
+            selected = on;
+            checkbox = boxy;
+            marked = true;
+            break;
         }
     }
-    let label = strip_right_marks(label);
+    if digits.is_empty() && !marked {
+        return None;
+    }
+    let full = strip_right_marks(label);
+    let (label, about) = match full.find("  ") {
+        Some(at) => (full[..at].trim().to_string(), full[at..].trim().to_string()),
+        None => (full.clone(), String::new()),
+    };
     if label.is_empty() || !label.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '`') {
         return None;
     }
-    Some((digits.parse().ok()?, label))
+    let lower = label.to_lowercase();
+    let text = lower.starts_with("type something")
+        || lower.starts_with("type your answer")
+        || lower.starts_with("type here")
+        || lower == "other";
+    Some(Choice { key, label, about, selected, text, checkbox })
 }
 
 /// The question at the bottom of a waiting agent's screen: the last run of
-/// numbered options (numbers rising), and the text just above it.
+/// numbered options (numbers rising, lettered choices may follow), and the
+/// text just above it.
 pub fn question(lines: &[String]) -> Option<Question> {
     let tail: Vec<&String> = {
         let mut kept: Vec<&String> = lines.iter().filter(|l| !l.trim().is_empty()).collect();
@@ -256,16 +360,25 @@ pub fn question(lines: &[String]) -> Option<Question> {
         kept.drain(..skip);
         kept
     };
-    let mut run: Vec<(usize, u32, String)> = Vec::new();
+    let mut run: Vec<(usize, Choice)> = Vec::new();
+    let mut last_num: Option<u32> = None;
     for (i, line) in tail.iter().enumerate() {
-        if let Some((n, label)) = option_line(line) {
-            if run.last().is_some_and(|(_, last, _)| n <= *last) {
-                run.clear();
+        let Some(c) = choice_line(line) else { continue };
+        match c.key.parse::<u32>() {
+            Ok(n) => {
+                let lettered = run.last().is_some_and(|(_, l)| l.key.parse::<u32>().is_err());
+                if last_num.is_some_and(|last| n <= last) || lettered {
+                    run.clear();
+                }
+                last_num = Some(n);
+                run.push((i, c));
             }
-            run.push((i, n, label));
+            Err(_) if !run.is_empty() => run.push((i, c)),
+            Err(_) => {}
         }
     }
-    if run.len() < 2 {
+    let numbered = run.iter().filter(|(_, c)| c.key.parse::<u32>().is_ok()).count();
+    if run.len() < 2 || numbered == 0 {
         return None;
     }
     let first = run[0].0;
@@ -287,34 +400,105 @@ pub fn question(lines: &[String]) -> Option<Question> {
         }
     }
     text.reverse();
+    let choices: Vec<Choice> = run.into_iter().map(|(_, c)| c).collect();
+    // Only one choice can carry the selection: radio marks win over a
+    // cursor glyph; with no marks, the cursor shows it.
+    let mut choices = choices;
+    if choices.iter().filter(|c| c.selected).count() > 1 && !choices.iter().any(|c| c.checkbox) {
+        let first_sel = choices.iter().position(|c| c.selected);
+        for (i, c) in choices.iter_mut().enumerate() {
+            c.selected = Some(i) == first_sel;
+        }
+    }
     Some(Question {
         text: text.join("\n"),
-        options: run.into_iter().map(|(_, n, label)| (n, label)).collect(),
+        options: choices.iter().filter_map(|c| Some((c.key.parse().ok()?, c.label.clone()))).collect(),
+        multi: choices.iter().any(|c| c.checkbox),
+        choices,
     })
 }
 
-/// The option `choice` names: its number, or a label (exact, then the first
-/// label that starts with it), case-insensitive.
-pub fn choose(options: &[(u32, String)], choice: &str) -> Option<u32> {
-    let choice = choice.trim();
-    if let Ok(n) = choice.parse::<u32>() {
-        return options.iter().any(|(m, _)| *m == n).then_some(n);
-    }
-    let want = choice.to_lowercase();
+/// Why `pick` found no single answer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PickError {
+    /// No choice matches.
+    NoMatch,
+    /// More than one choice matches a label prefix.
+    Ambiguous(Vec<String>),
+    /// Several were named, but this question takes one.
+    NotMulti,
+    /// A free-text field was named: use `--text`.
+    NeedsText,
+}
+
+/// The choice `want` names: its key (`1`, `z`), its label (exact, any
+/// case), a shortcut in parentheses at the label's end (Codex's `(y)`), or
+/// the only label that starts with it as a whole word. More than one such
+/// label is refused, never guessed.
+fn pick_one<'a>(q: &'a Question, want: &str) -> Result<&'a Choice, PickError> {
+    let want = want.trim();
     if want.is_empty() {
-        return None;
+        return Err(PickError::NoMatch);
     }
-    let lower: Vec<(u32, String)> = options.iter().map(|(n, l)| (*n, l.to_lowercase())).collect();
-    if let Some((n, _)) = lower.iter().find(|(_, l)| *l == want) {
-        return Some(*n);
+    if let Some(c) = q.choices.iter().find(|c| c.key == want) {
+        return Ok(c);
     }
-    lower
+    let lower = want.to_lowercase();
+    if let Some(c) = q.choices.iter().find(|c| c.label.to_lowercase() == lower) {
+        return Ok(c);
+    }
+    let short = format!("({lower})");
+    let shortcut: Vec<&Choice> = q.choices.iter().filter(|c| c.label.to_lowercase().ends_with(&short)).collect();
+    if shortcut.len() == 1 {
+        return Ok(shortcut[0]);
+    }
+    let prefix: Vec<&Choice> = q
+        .choices
         .iter()
-        .find(|(_, l)| {
-            l.starts_with(&want)
-                && l[want.len()..].chars().next().is_none_or(|c| !c.is_alphanumeric())
+        .filter(|c| {
+            let l = c.label.to_lowercase();
+            l.starts_with(&lower) && l[lower.len()..].chars().next().is_none_or(|ch| !ch.is_alphanumeric())
         })
-        .map(|(n, _)| *n)
+        .collect();
+    match prefix.len() {
+        0 => Err(PickError::NoMatch),
+        1 => Ok(prefix[0]),
+        _ => Err(PickError::Ambiguous(prefix.iter().map(|c| c.key.clone()).collect())),
+    }
+}
+
+/// The choices `answer` names: one, or several separated by commas when the
+/// question takes several (checkboxes).
+pub fn pick<'a>(q: &'a Question, answer: &str) -> Result<Vec<&'a Choice>, PickError> {
+    let parts: Vec<&str> = answer.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
+    if parts.len() > 1 && !q.multi {
+        return Err(PickError::NotMulti);
+    }
+    let mut out: Vec<&Choice> = Vec::new();
+    for part in if parts.is_empty() { vec![answer] } else { parts } {
+        let c = pick_one(q, part)?;
+        if c.text {
+            return Err(PickError::NeedsText);
+        }
+        if !out.iter().any(|o| o.key == c.key) {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+/// The option `choice` names, by number or label (see `pick`).
+pub fn choose(options: &[(u32, String)], choice: &str) -> Option<u32> {
+    let q = Question {
+        text: String::new(),
+        options: options.to_vec(),
+        choices: options
+            .iter()
+            .map(|(n, l)| Choice { key: n.to_string(), label: l.clone(), about: String::new(), selected: false, text: false, checkbox: false })
+            .collect(),
+        multi: false,
+    };
+    pick_one(&q, choice).ok()?.key.parse().ok()
 }
 
 #[cfg(test)]
@@ -430,6 +614,9 @@ mod tests {
         assert_eq!(choose(&q.options, "2"), Some(2));
         assert_eq!(choose(&q.options, "9"), None);
         assert_eq!(choose(&q.options, "type"), Some(3));
+        assert_eq!(q.text_choice().map(|c| c.key.as_str()), Some("3"));
+        assert_eq!(q.selected(), Some("1"), "the cursor sits on Allow");
+        assert!(!q.multi);
     }
 
     #[test]
@@ -445,7 +632,11 @@ mod tests {
         let q = question(&codex).unwrap();
         assert_eq!(q.text, "Would you like to run the following command?\n$ rm -rf build");
         assert_eq!(q.options.len(), 3);
-        assert_eq!(choose(&q.options, "yes"), Some(1), "Yes, not Yes and don't ask again");
+        // Two labels start with Yes: refused, never guessed.
+        assert_eq!(pick(&q, "yes").map(|v| v.len()), Err(PickError::Ambiguous(vec!["1".into(), "2".into()])));
+        assert_eq!(choose(&q.options, "y"), Some(1), "the (y) shortcut");
+        assert_eq!(choose(&q.options, "a"), Some(2), "the (a) shortcut");
+        assert_eq!(choose(&q.options, "yes, proceed"), Some(1));
         assert_eq!(choose(&q.options, "no"), Some(3));
         let grok = v(&[
             "◆ Waiting for answers: 3 questions…                 [stop]",
@@ -458,6 +649,40 @@ mod tests {
         let q = question(&grok).unwrap();
         assert_eq!(q.text, "Which parts of this pane do you want to try?");
         assert_eq!(q.options, vec![(1, "Waiting detection".into()), (2, "Lifecycle keys".into())]);
+        assert!(q.multi, "checkboxes take several");
+        assert_eq!(q.choices[2].key, "z");
+        assert!(q.choices[2].text);
+        assert_eq!(pick(&q, "1, 2").unwrap().len(), 2);
+        assert_eq!(pick(&q, "z").err(), Some(PickError::NeedsText));
         assert_eq!(question(&v(&["just text", "> "])), None);
+    }
+
+    /// The real screen of a Grok agent asking a yes/no question.
+    #[test]
+    fn grok_radio_question_from_a_live_screen() {
+        let screen: Vec<String> = include_str!("../tests/fixtures/grok-question.txt").lines().map(str::to_string).collect();
+        let q = question(&screen).expect("a question");
+        assert_eq!(q.text, "Did you hear the birdd sound?");
+        assert_eq!(q.options, vec![(1, "Yes".into()), (2, "No".into())]);
+        assert_eq!(q.choices.len(), 3);
+        assert_eq!(q.choices[0].about, "Yes, I heard the birdd sound.");
+        assert_eq!(q.choices[2].key, "z");
+        assert!(q.choices[2].text && !q.choices[0].text);
+        assert!(!q.multi);
+        assert_eq!(q.selected(), None, "no radio is filled yet");
+        assert_eq!(choose(&q.options, "yes"), Some(1));
+        assert_eq!(choose(&q.options, "No"), Some(2));
+        assert_eq!(q.text_choice().map(|c| c.key.as_str()), Some("z"));
+        assert_eq!(pick(&q, "1,2").err(), Some(PickError::NotMulti));
+        // The same question keeps its id; once a radio is filled it is
+        // still the same question (the id ignores the selection).
+        let id = q.id();
+        assert_eq!(id.len(), 12);
+        let filled: Vec<String> = screen.iter().map(|l| l.replace("1 (○) Yes", "1 (●) Yes")).collect();
+        let q2 = question(&filled).unwrap();
+        assert_eq!(q2.id(), id);
+        assert_eq!(q2.selected(), Some("1"));
+        let other: Vec<String> = screen.iter().map(|l| l.replace("birdd sound", "other sound")).collect();
+        assert_ne!(question(&other).unwrap().id(), id);
     }
 }

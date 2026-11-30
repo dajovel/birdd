@@ -1351,10 +1351,18 @@ fn prompt(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
 fn send_keys(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let pane = lookup(server, params)?;
     let keys = required_strings(params, "keys")?;
-    let mut bytes = 0usize;
+    // Check every name first, so a typo sends nothing.
+    let mut seqs = Vec::new();
     for key in &keys {
-        let seq = key_bytes(key)
-            .ok_or_else(|| BirdError::new(code::INVALID_REQUEST, "unknown key"))?;
+        seqs.push(key_bytes(key).ok_or_else(|| {
+            BirdError::new(
+                code::INVALID_REQUEST,
+                format!("unknown key {key:?}: use a letter or digit, or one of {}", crate::keys::NAMES.join(" ")),
+            )
+        })?);
+    }
+    let mut bytes = 0usize;
+    for seq in seqs {
         bytes += write_pane(&pane, seq)?;
     }
     server.log.event(
@@ -2269,8 +2277,22 @@ fn ready_for_prompt(pane: &Pane) -> Result<(), BirdError> {
 
 fn question_json(q: &agentapi::Question) -> Value {
     json!({
+        "id": q.id(),
         "text": q.text,
         "options": q.options.iter().map(|(n, label)| json!([n, label])).collect::<Vec<_>>(),
+        "multi": q.multi,
+        "selected": q.selected(),
+        "free_text": q.text_choice().map(|c| json!({"key": c.key, "label": c.label})),
+        "choices": q.choices.iter().map(|c| {
+            let mut v = json!({"key": c.key, "label": c.label});
+            if !c.about.is_empty() {
+                v["about"] = json!(c.about);
+            }
+            if c.text {
+                v["text"] = json!(true);
+            }
+            v
+        }).collect::<Vec<_>>(),
     })
 }
 
@@ -2389,13 +2411,20 @@ fn pane_pending(server: &Arc<Server>) -> Value {
     json!({"pending": out})
 }
 
-/// `pane.answer {name, choice}`: pick an option of the question the agent is
-/// waiting on, by number or label. The number key is sent; when the menu
-/// only moved its selection to that option (it wants Enter too), Enter
-/// follows. Nothing is chosen for the caller: no default, no auto-approve.
+/// `pane.answer {name, choice | text, question?}`: answer the question the
+/// agent waits on. `choice` picks options by key or label (several, comma
+/// separated, only for checkboxes); `text` fills the free-text field.
+/// `question` (an id from `pane.state`) refuses an answer meant for another
+/// question. An ambiguous label is refused, never guessed. Nothing is chosen
+/// for the caller: no default, no auto-approve. The reply says whether the
+/// question moved on (`advanced`).
 fn pane_answer(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let pane = lookup(server, params)?;
-    let choice = required_str(params, "choice")?;
+    let choice = params.get("choice").and_then(Value::as_str);
+    let text = params.get("text").and_then(Value::as_str);
+    if choice.is_some() == text.is_some() {
+        return Err(BirdError::new(code::INVALID_REQUEST, "give a choice or --text, not both"));
+    }
     if bot_state(&lock_meta(&pane.meta)) != "waiting" {
         return Err(BirdError::new(code::NOT_WAITING, "the agent is not waiting for an answer"));
     }
@@ -2403,32 +2432,111 @@ fn pane_answer(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError>
     let q = agentapi::question(&screen).ok_or_else(|| {
         BirdError::new(
             code::INVALID_REQUEST,
-            "no numbered options on screen: read it (bird read) and use bird keys",
+            "no options on screen: read it (bird read) and use bird keys",
         )
     })?;
-    let n = agentapi::choose(&q.options, choice).ok_or_else(|| {
-        BirdError::new(code::INVALID_REQUEST, "no option matches that choice")
-    })?;
-    let label = q.options.iter().find(|(m, _)| *m == n).map(|(_, l)| l.clone()).unwrap_or_default();
-    write_pane(&pane, n.to_string().as_bytes())?;
-    let mut entered = false;
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(1500) {
-        thread::sleep(Duration::from_millis(100));
-        let now = lock_vt(&pane.vt).screen_lines();
-        match agentapi::question(&now) {
-            Some(again) if again == q || again.options == q.options => {
-                // Same menu still up: Enter only once the selection sits on n.
-                if start.elapsed() >= Duration::from_millis(400) && selected_option(&now) == Some(n) {
-                    write_pane(&pane, b"\r")?;
-                    entered = true;
-                    break;
-                }
-            }
-            _ => break,
+    let qid = q.id();
+    if let Some(want) = params.get("question").and_then(Value::as_str) {
+        if want != qid {
+            return Err(BirdError::new(
+                code::STALE_QUESTION,
+                format!("the open question is {qid}, not {want}: read it again (bird state)"),
+            ));
         }
     }
-    {
+    let same = |now: &[String]| agentapi::question(now).is_some_and(|a| a.id() == qid);
+    let selected = |now: &[String]| agentapi::question(now).and_then(|a| a.selected().map(str::to_string));
+    let mut entered = false;
+    let chose: Value;
+    let label: String;
+    if let Some(text) = text {
+        let field = q.text_choice().ok_or_else(|| {
+            BirdError::new(code::INVALID_REQUEST, "this question has no free-text field: pick an option")
+        })?;
+        let clean = crate::keys::answer_text(text);
+        if clean.is_empty() {
+            return Err(BirdError::new(code::INVALID_REQUEST, "the text is empty"));
+        }
+        write_pane(&pane, field.key.as_bytes())?;
+        // Let the field open (or the selection move) before typing.
+        let start = Instant::now();
+        let before = screen.clone();
+        while start.elapsed() < Duration::from_millis(1200) {
+            thread::sleep(Duration::from_millis(100));
+            if lock_vt(&pane.vt).screen_lines() != before {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(150));
+        let paste = lock_vt(&pane.vt).mode(2004);
+        write_pane(&pane, &prompt_body(&clean, paste))?;
+        thread::sleep(Duration::from_millis(150));
+        write_pane(&pane, b"\r")?;
+        entered = true;
+        chose = json!(field.key);
+        label = field.label.clone();
+    } else {
+        let picked = agentapi::pick(&q, choice.unwrap_or("")).map_err(|e| match e {
+            agentapi::PickError::NoMatch => BirdError::new(code::INVALID_REQUEST, "no option matches that choice"),
+            agentapi::PickError::Ambiguous(keys) => BirdError::new(
+                code::AMBIGUOUS,
+                format!("that matches options {}: give the number", keys.join(", ")),
+            ),
+            agentapi::PickError::NotMulti => BirdError::new(code::INVALID_REQUEST, "this question takes one option"),
+            agentapi::PickError::NeedsText => {
+                BirdError::new(code::INVALID_REQUEST, "that is the free-text field: use --text \"...\"")
+            }
+        })?;
+        let keys: Vec<String> = picked.iter().map(|c| c.key.clone()).collect();
+        for key in &keys {
+            write_pane(&pane, key.as_bytes())?;
+            if keys.len() > 1 {
+                thread::sleep(Duration::from_millis(150));
+            }
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1500) {
+            thread::sleep(Duration::from_millis(100));
+            let now = lock_vt(&pane.vt).screen_lines();
+            if !same(&now) {
+                break;
+            }
+            if start.elapsed() < Duration::from_millis(400) {
+                continue;
+            }
+            // Same question still up: Enter only once the selection shows
+            // exactly what was asked for.
+            let ok = if q.multi {
+                agentapi::question(&now).is_some_and(|a| {
+                    a.choices.iter().all(|c| c.selected == keys.contains(&c.key))
+                })
+            } else {
+                selected(&now).as_deref() == Some(keys[0].as_str())
+            };
+            if ok {
+                write_pane(&pane, b"\r")?;
+                entered = true;
+                break;
+            }
+        }
+        chose = if keys.len() == 1 {
+            keys[0].parse::<u32>().map(|n| json!(n)).unwrap_or_else(|_| json!(keys[0]))
+        } else {
+            json!(keys)
+        };
+        label = picked.iter().map(|c| c.label.as_str()).collect::<Vec<_>>().join(", ");
+    }
+    // Did the question move on? Wait a little for it to go (or change).
+    let start = Instant::now();
+    let mut advanced = false;
+    while start.elapsed() < Duration::from_millis(2500) {
+        if !same(&lock_vt(&pane.vt).screen_lines()) {
+            advanced = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    if advanced {
         let mut meta = lock_meta(&pane.meta);
         if meta.status.source != Source::Hook {
             meta.status.activity = Activity::Working;
@@ -2437,18 +2545,15 @@ fn pane_answer(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError>
             meta.last_change_ms = unix_ms();
         }
     }
-    server.log.event("pane_answer", &[("name", &pane.name()), ("option", &n.to_string())]);
-    Ok(json!({"name": pane.name(), "chose": n, "label": label, "enter": entered}))
-}
-
-/// The number of the menu option the cursor glyph sits on, if any.
-fn selected_option(lines: &[String]) -> Option<u32> {
-    lines.iter().rev().filter(|l| !l.trim().is_empty()).take(30).find_map(|line| {
-        let t = line.trim().trim_start_matches(['│', '┃']).trim_start();
-        let rest = ["❯", "›", ">", "▶", "►"].iter().find_map(|g| t.strip_prefix(g))?;
-        let digits: String = rest.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
-        digits.parse().ok()
-    })
+    server.log.event("pane_answer", &[("name", &pane.name()), ("option", &chose.to_string()), ("advanced", if advanced { "true" } else { "false" })]);
+    let mut out = json!({"name": pane.name(), "question": qid, "chose": chose, "label": label, "enter": entered, "advanced": advanced});
+    if text.is_some() {
+        out["text"] = json!(true);
+    }
+    if !advanced {
+        out["warning"] = json!("the question is still on screen: read it (bird state) before answering again");
+    }
+    Ok(out)
 }
 
 /// Record state changes: called from the accept loop every SAMPLE_EVERY.
@@ -3502,7 +3607,8 @@ mod answer_tests {
             .map(|s| s.to_string())
             .collect();
         lines.extend(std::iter::repeat_n(String::new(), 40));
-        assert_eq!(super::selected_option(&lines), Some(1));
-        assert_eq!(super::selected_option(&["  1. Yes".to_string()]), None);
+        let sel = |l: &[String]| crate::agentapi::question(l).and_then(|q| q.selected().map(str::to_string));
+        assert_eq!(sel(&lines).as_deref(), Some("1"));
+        assert_eq!(sel(&["  1. Yes".to_string(), "  2. No".to_string()]), None);
     }
 }

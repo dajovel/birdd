@@ -47,4 +47,8 @@ pub mod code {
     pub const HARNESS_DISABLED: &str = "harness_disabled";
     /// `bird rename --self` outside a Bird pane.
     pub const NOT_IN_PANE: &str = "not_in_pane";
+    /// `bird answer --question ID` when another question is open now.
+    pub const STALE_QUESTION: &str = "stale_question";
+    /// `bird answer` with a label that matches several options.
+    pub const AMBIGUOUS: &str = "ambiguous";
 }
