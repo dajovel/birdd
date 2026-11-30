@@ -84,6 +84,16 @@ fn ensure_dir(dir: &Path) -> Result<(), BirdError> {
     crate::persist::ensure_data_dir(dir)
 }
 
+/// `ensure_dir` for the delivery queue next to the inbox.
+pub fn ensure_dir_pub(dir: &Path) -> Result<(), BirdError> {
+    ensure_dir(dir)
+}
+
+/// `write_atomic` for the delivery queue next to the inbox.
+pub fn write_atomic_pub(dir: &Path, name: &str, body: &[u8]) -> Result<(), BirdError> {
+    write_atomic(dir, name, body)
+}
+
 /// What is kept: every entry (oldest first), read from `entries.jsonl`. A
 /// line that does not parse (a write cut short) is skipped.
 pub fn read_entries(dir: &Path) -> Vec<Value> {

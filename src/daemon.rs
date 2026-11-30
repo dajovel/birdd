@@ -683,6 +683,7 @@ fn dispatch(server: &Arc<Server>, line: &str, peer: Option<i32>) -> (Value, bool
         "events.list" => Ok(events_list(server, &params)),
         "notify.send" => notify_send(server, &params, peer),
         "notify.test" => notify_test(),
+        "notify.replay" => notify_replay(server, &params),
         "config.set" => config_set(&params),
         "daemon.stop" => {
             return (ok_response(id, json!({"stopping": true})), true);
@@ -2700,6 +2701,8 @@ fn watch_states(server: &Arc<Server>) {
 enum NotifyMsg {
     Transition { name: String, from: &'static str, to: &'static str },
     Note { name: Option<String>, text: String },
+    /// Inbox entries to POST again (`bird notify replay`).
+    Replay(Vec<Value>),
 }
 
 /// A transition waiting out its hold, or a note to send.
@@ -2714,19 +2717,6 @@ struct NotifyPending {
     inbox: Option<u64>,
 }
 
-struct NotifyOut {
-    event: &'static str,
-    name: String,
-    body: String,
-    attempt: u32,
-    next_at: Instant,
-}
-
-const NOTIFY_BACKOFF: [Duration; 3] = [
-    Duration::from_secs(2),
-    Duration::from_secs(8),
-    Duration::from_secs(30),
-];
 
 /// The notifier runs on its own thread: holds, rate limits, retries, and the
 /// curl POSTs never block the daemon's accept loop.
@@ -2752,7 +2742,14 @@ fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
     // Transitions by pane name (the newest replaces an older one), notes in order.
     let mut held: HashMap<String, NotifyPending> = HashMap::new();
     let mut notes: Vec<NotifyPending> = Vec::new();
-    let mut outbox: Vec<NotifyOut> = Vec::new();
+    // The delivery queue lives on disk: what a restart interrupted is sent now.
+    let qdir = crate::inbox::dir().ok();
+    let mut outbox: Vec<crate::outbox::Item> = qdir.as_deref().map(crate::outbox::load).unwrap_or_default();
+    let mut health = qdir.as_deref().map(crate::outbox::load_health).unwrap_or_else(|| json!({}));
+    let mut eids: u64 = 0;
+    if !outbox.is_empty() {
+        server.log.event("notify_requeued", &[("count", &outbox.len().to_string())]);
+    }
     let mut last_sent: HashMap<String, Instant> = HashMap::new();
     let mut hour: std::collections::VecDeque<Instant> = std::collections::VecDeque::new();
     let mut warned: Option<&'static str> = None;
@@ -2785,6 +2782,28 @@ fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
                         due: now,
                         inbox: None,
                     }),
+                    NotifyMsg::Replay(entries) => {
+                        let now_ms = unix_ms();
+                        for e in entries {
+                            let event = e["kind"].as_str().unwrap_or("notify").to_string();
+                            let eid = crate::outbox::new_eid(now_ms, &mut eids);
+                            let mut body = json!({
+                                "event": event, "name": e["name"], "agent": e["agent"], "from": e["from"], "to": e["to"],
+                                "question": e["question"], "reply_tail": e["text"], "cursor": e["cursor"], "ts": e["ts"],
+                                "inbox": e["seq"], "turn": e["turn"], "done_by": e["done_by"], "replay": true, "event_id": eid,
+                            });
+                            if event == "notify" {
+                                body["text"] = e["text"].clone();
+                            }
+                            outbox.push(crate::outbox::Item {
+                                eid, event, name: e["name"].as_str().unwrap_or("").to_string(), route: "default".into(),
+                                body: body.to_string(), attempt: 0, next_ms: now_ms, created_ms: now_ms,
+                            });
+                        }
+                        if let Some(d) = qdir.as_deref() {
+                            let _ = crate::outbox::save(d, &outbox);
+                        }
+                    }
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -2800,12 +2819,23 @@ fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
         if !notify_on && !inbox.enabled {
             held.clear();
             notes.clear();
-            outbox.clear();
+            if !outbox.is_empty() {
+                outbox.clear();
+                if let Some(d) = qdir.as_deref() {
+                    let _ = crate::outbox::save(d, &outbox);
+                }
+            }
             continue;
         }
-        if !notify_on {
+        if !notify_on && !outbox.is_empty() {
+            // Off sends nothing: the queue goes too (a question asked while
+            // off is still in the inbox).
             outbox.clear();
+            if let Some(d) = qdir.as_deref() {
+                let _ = crate::outbox::save(d, &outbox);
+            }
         }
+        let mut dirty = false;
         // Due transitions and notes become POSTs, within the rate limits.
         let mut due: Vec<NotifyPending> = Vec::new();
         let names: Vec<String> = held.iter().filter(|(_, p)| p.due <= now).map(|(n, _)| n.clone()).collect();
@@ -2850,24 +2880,64 @@ fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
                 }
             }
             if hour.len() >= settings.max_per_hour {
-                server.log.event("notify_dropped", &[("event", p.event), ("name", &p.name), ("why", "rate")]);
-                continue;
+                if !crate::outbox::must_deliver(p.event) {
+                    server.log.event("notify_dropped", &[("event", p.event), ("name", &p.name), ("why", "rate")]);
+                    crate::outbox::note(&mut health, "dropped", p.event, "rate limit", unix_ms());
+                    dirty = true;
+                    continue;
+                }
+                // A question always goes out, over the hourly limit too.
+                server.log.event("notify_over_rate", &[("event", p.event), ("name", &p.name)]);
             }
+            let now_ms = unix_ms();
+            let eid = crate::outbox::new_eid(now_ms, &mut eids);
             let mut body = notify_body(&server, p.event, &p.name, p.from, p.to, p.text.as_deref());
             if inbox.enabled {
                 body["inbox"] = json!(p.inbox);
             }
+            body["event_id"] = json!(eid);
             last_sent.insert(p.name.clone(), now);
             hour.push_back(now);
-            outbox.push(NotifyOut { event: p.event, name: p.name, body: body.to_string(), attempt: 0, next_at: now });
+            outbox.push(crate::outbox::Item {
+                eid,
+                event: p.event.to_string(),
+                name: p.name,
+                route: "default".into(),
+                body: body.to_string(),
+                attempt: 0,
+                next_ms: now_ms,
+                created_ms: now_ms,
+            });
+            dirty = true;
         }
-        // Send what is due; retry network errors with backoff.
+        // Send what is due; retry network errors with backoff. Questions
+        // keep retrying; the rest give up after a few tries.
         let mut keep = Vec::new();
-        for mut out in outbox.drain(..) {
-            if out.next_at > Instant::now() {
+        let mut pending: std::collections::VecDeque<crate::outbox::Item> = std::mem::take(&mut outbox).into();
+        while let Some(mut out) = pending.pop_front() {
+            let now_ms = unix_ms();
+            if out.next_ms > now_ms || !notify_on {
                 keep.push(out);
                 continue;
             }
+            dirty = true;
+            let age = now_ms.saturating_sub(out.created_ms);
+            let retry = |out: &mut crate::outbox::Item, why: &str, health: &mut Value| -> bool {
+                match crate::outbox::backoff(&out.event, out.attempt, age) {
+                    Some(wait) => {
+                        out.attempt += 1;
+                        out.next_ms = now_ms + wait.as_millis() as u64;
+                        server.log.event("notify_retry", &[("event", &out.event), ("name", &out.name), ("why", why)]);
+                        crate::outbox::note(health, "retry", &out.event, why, now_ms);
+                        true
+                    }
+                    None => {
+                        server.log.event("notify_dropped", &[("event", &out.event), ("name", &out.name), ("why", why)]);
+                        crate::outbox::note(health, "dropped", &out.event, why, now_ms);
+                        false
+                    }
+                }
+            };
             let secret = match crate::notify::read_secret(&settings.secret_file) {
                 Ok(secret) => {
                     warned = None;
@@ -2878,31 +2948,45 @@ fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
                         warned = Some(problem.code());
                         server.log.event("notify_secret", &[("problem", problem.code())]);
                     }
-                    server.log.event("notify_dropped", &[("event", out.event), ("name", &out.name), ("why", "secret")]);
+                    // The secret file may be fixed: a question waits for it.
+                    if crate::outbox::must_deliver(&out.event) && retry(&mut out, "secret", &mut health) {
+                        keep.push(out);
+                    } else if !crate::outbox::must_deliver(&out.event) {
+                        server.log.event("notify_dropped", &[("event", &out.event), ("name", &out.name), ("why", "secret")]);
+                        crate::outbox::note(&mut health, "dropped", &out.event, "secret", now_ms);
+                    }
                     continue;
                 }
             };
             let url = settings.url.clone().unwrap_or_default();
             match crate::notify::post(&url, &secret, &out.body) {
                 crate::notify::Outcome::Sent(code) => {
-                    server.log.event("notify_sent", &[("event", out.event), ("name", &out.name), ("status", &code.to_string())]);
+                    server.log.event("notify_sent", &[("event", &out.event), ("name", &out.name), ("status", &code.to_string())]);
+                    crate::outbox::note(&mut health, "sent", &out.event, &code.to_string(), unix_ms());
                 }
                 crate::notify::Outcome::Retry(why) => {
-                    if let Some(wait) = NOTIFY_BACKOFF.get(out.attempt as usize) {
-                        out.attempt += 1;
-                        out.next_at = Instant::now() + *wait;
-                        server.log.event("notify_retry", &[("event", out.event), ("name", &out.name), ("why", &why)]);
+                    if retry(&mut out, &why, &mut health) {
                         keep.push(out);
-                    } else {
-                        server.log.event("notify_dropped", &[("event", out.event), ("name", &out.name), ("why", &why)]);
                     }
                 }
                 crate::notify::Outcome::Fail(why) => {
-                    server.log.event("notify_dropped", &[("event", out.event), ("name", &out.name), ("why", &why)]);
+                    server.log.event("notify_dropped", &[("event", &out.event), ("name", &out.name), ("why", &why)]);
+                    crate::outbox::note(&mut health, "dropped", &out.event, &why, now_ms);
                 }
+            }
+            // Keep the queue on disk current after every attempt.
+            if let Some(d) = qdir.as_deref() {
+                let rest: Vec<_> = keep.iter().chain(pending.iter()).cloned().collect();
+                let _ = crate::outbox::save(d, &rest);
             }
         }
         outbox = keep;
+        if dirty {
+            if let Some(d) = qdir.as_deref() {
+                let _ = crate::outbox::save(d, &outbox);
+                crate::outbox::save_health(d, &health);
+            }
+        }
     }
 }
 
@@ -3034,6 +3118,24 @@ fn inbox_record(
             None
         }
     }
+}
+
+/// `notify.replay {since}`: POST the inbox entries numbered above `since`
+/// again (at most 100), each with `replay: true` and a new `event_id`.
+fn notify_replay(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
+    let since = params.get("since").and_then(Value::as_u64).unwrap_or(0);
+    notify_ready()?;
+    let dir = crate::inbox::dir()?;
+    let page = crate::inbox::query(&dir, since, 100);
+    let entries = page["entries"].as_array().cloned().unwrap_or_default();
+    let n = entries.len();
+    if n > 0 {
+        let tx = server.notifier.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        tx.ok_or_else(|| BirdError::new(code::UNAVAILABLE, "the notifier is not running"))?
+            .send(NotifyMsg::Replay(entries))
+            .map_err(|_| BirdError::new(code::UNAVAILABLE, "the notifier is not running"))?;
+    }
+    Ok(json!({"queued": n, "more": page["more"], "gap": page["gap"]}))
 }
 
 fn notify_ready() -> Result<(crate::notify::Settings, String, String), BirdError> {

@@ -492,12 +492,25 @@ fn cmd_wait(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
 /// <text>` sends a note (event `notify`), named after the pane it runs in
 /// unless `--agent` says otherwise.
 fn cmd_notify(args: &[&str], right: &[String], has_dd: bool, json_out: bool) -> Result<Outcome, BirdError> {
-    let notify_usage = "usage: bird notify <text> [--agent NAME] | bird notify on|off|status|test";
+    let notify_usage = "usage: bird notify <text> [--agent NAME] | bird notify on|off|status|test | bird notify replay --since N";
     if !has_dd {
         match args {
             ["on"] | ["off"] | ["status"] => return notify_switch(args[0], json_out),
             _ => {}
         }
+    }
+    if !has_dd && args.first() == Some(&"replay") {
+        let replay_usage = "usage: bird notify replay --since N [--json]";
+        let since = match args {
+            ["replay", "--since", n] => n.parse::<u64>().map_err(|_| usage(replay_usage))?,
+            _ => return Err(usage(replay_usage)),
+        };
+        let runtime_dir = prepared_runtime()?;
+        let result = call(&runtime_dir, "notify.replay", json!({"since": since}), Duration::from_secs(10))?;
+        if json_out {
+            return Ok(ok(result.to_string()));
+        }
+        return Ok(ok(format!("queued {} inbox entries for the webhook", result["queued"])));
     }
     if args == ["test"] && !has_dd {
         let runtime_dir = prepared_runtime()?;
@@ -558,21 +571,40 @@ fn notify_switch(action: &str, json_out: bool) -> Result<Outcome, BirdError> {
         "off" => config::set_notify_key("enabled", json!(false))?,
         _ => {}
     }
-    let status = crate::notify::Settings::load().status();
+    let mut status = crate::notify::Settings::load().status();
+    let delivery = crate::inbox::dir().map(|d| crate::outbox::status(&d, now_ms())).unwrap_or(Value::Null);
+    status["delivery"] = delivery.clone();
     if json_out {
         return Ok(ok(status.to_string()));
     }
-    Ok(ok(format!(
+    let mut text = format!(
         "notify: {}\nurl: {}\nsecret: {}",
         if status["enabled"] == true { "on" } else { "off" },
         status["url"].as_str().unwrap_or(""),
         status["secret"].as_str().unwrap_or(""),
-    )))
+    );
+    if delivery.is_object() {
+        let ago = |key: &str| delivery[key].as_u64().map(|ms| format!("{}s ago", now_ms().saturating_sub(ms) / 1000)).unwrap_or_else(|| "never".into());
+        text.push_str(&format!(
+            "\ndelivery: {} (queued {}, of which questions {}; sent {}, retried {}, dropped {})\nlast ok: {}",
+            if delivery["ok"] == true { "ok" } else { "failing" },
+            delivery["queued"],
+            delivery["queued_waiting"],
+            delivery["sent"],
+            delivery["retried"],
+            delivery["dropped"],
+            ago("last_ok_ms"),
+        ));
+        if let Some(err) = delivery["last_error"].as_str() {
+            text.push_str(&format!("\nlast error: {err} ({})", ago("last_error_ms")));
+        }
+    }
+    Ok(ok(text))
 }
 
 // Inbox: what birdd recorded, read from its files. See inbox.rs. ------------
 
-const INBOX_USAGE: &str = "usage: bird inbox [--since N | --unread] [--limit N] | bird inbox ack N | bird inbox clear [<agent>] | bird inbox on|off|status";
+const INBOX_USAGE: &str = "usage: bird inbox [--since N | --unread] [--limit N] [--wait 25s] | bird inbox ack N | bird inbox clear [<agent>] | bird inbox on|off|status";
 
 /// `bird inbox on|off|status`, `bird inbox ack N`, and the read: entries
 /// after `--since N` (or after the acknowledged number with `--unread`; the
@@ -624,12 +656,18 @@ fn cmd_inbox(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     let mut since = None;
     let mut unread = false;
     let mut limit = None;
+    let mut wait_ms = None;
     let mut index = 0;
     while index < args.len() {
         match args[index] {
             "--since" => {
                 let v = args.get(index + 1).ok_or_else(|| usage(INBOX_USAGE))?;
                 since = Some(parse_u64(v, "--since")?);
+                index += 2;
+            }
+            "--wait" => {
+                let v = args.get(index + 1).ok_or_else(|| usage(INBOX_USAGE))?;
+                wait_ms = Some(parse_duration_ms(v)?.min(120_000));
                 index += 2;
             }
             "--limit" => {
@@ -667,6 +705,19 @@ fn cmd_inbox(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
         }
     };
     let mut result = crate::inbox::query(&dir, since, limit.unwrap_or(100));
+    // --wait: a short long-poll. Returns as soon as an entry above `since`
+    // arrives, or empty when the time is up; call again with the same
+    // --since (or the last seq) to resume.
+    if let Some(ms) = wait_ms {
+        let start = std::time::Instant::now();
+        while result["entries"].as_array().is_some_and(|e| e.is_empty()) && start.elapsed() < Duration::from_millis(ms) {
+            std::thread::sleep(Duration::from_millis(250));
+            result = crate::inbox::query(&dir, since, limit.unwrap_or(100));
+        }
+        if result["entries"].as_array().is_some_and(|e| e.is_empty()) {
+            result["timed_out"] = json!(true);
+        }
+    }
     result["enabled"] = json!(crate::inbox::Settings::load().enabled);
     if json_out {
         return Ok(ok(result.to_string()));

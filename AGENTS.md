@@ -148,7 +148,20 @@ bird config notify.events waiting,done,exited,notify          # the default
 bird config --json                                            # "notify": {..., "secret": "ok"}
 bird notify test --json                                       # one test POST now, even while off: {"sent":true,"status":200,"enabled":false}
 bird notify "build is green" [--agent NAME] --json            # a note; inside a pane it is named after that pane (refused while off)
+bird notify replay --since N --json                           # POST inbox entries above N again (replay: true)
+bird inbox --since N --wait 25s --json                        # long-poll the inbox; resume with the same --since
 ```
+
+Delivery is durable: every POST has an `event_id` (the same on each retry,
+so a bot can drop duplicates) and waits in a queue on disk
+(`outbox.jsonl` next to the inbox, 0600, no URL or secret in it) until it is
+delivered, so a daemon restart sends what was still pending. A `waiting`
+event (a question) is never dropped for the rate limits: it goes out over
+`notify.max_per_hour` too and keeps retrying (2 s up to every 5 min, for a
+day). `done`, `exited`, and notes give up after three retries, as before.
+`bird notify status` adds `delivery`:
+`{"ok","queued","queued_waiting","oldest_age_s","sent","retried","dropped","last_ok_ms","last_error",...}`
+(`ok` is false while something waits for a retry or the last try failed).
 
 `bird notify status` never prints the URL or the secret. `bird status`
 shows `notify: on|off` (`"notify": true|false` with `--json`).
@@ -170,9 +183,10 @@ characters of the reply (or the screen's text), `cursor` works with
 - One POST per transition, after the state has lasted `notify.hold_s`
   (2 s): a state that flaps back sooner is not sent. At most one POST per
   agent per `notify.agent_gap_s` (10 s; the newest state waits its turn) and
-  `notify.max_per_hour` (30) in all; beyond that events are dropped and
-  logged. Network errors, 429, and 5xx are retried after 2, 8, and 30 s.
-  Sending never blocks the daemon.
+  `notify.max_per_hour` (30) in all; beyond that `done`, `exited`, and notes
+  are dropped and logged, while a `waiting` question is still sent. Network
+  errors, 429, and 5xx are retried after 2, 8, and 30 s (a question keeps
+  going). Sending never blocks the daemon.
 - The URL must be https (plain http only to 127.0.0.1 or localhost).
 
 ## Inbox

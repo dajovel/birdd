@@ -28,6 +28,7 @@ pub mod keys;
 pub mod logbuf;
 pub mod name;
 pub mod notify;
+pub mod outbox;
 pub mod persist;
 pub mod protocol;
 pub mod pty;
