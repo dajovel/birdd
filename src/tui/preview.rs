@@ -1,6 +1,7 @@
 //! The live preview: an observe-mode `pane.attach` fed into a local `Vt`
-//! (the emulator birdd itself uses), drawn into the preview rect. Observe
-//! never sends a size, so the preview never resizes the agent.
+//! (the emulator birdd itself uses), drawn into the preview rect. The
+//! preview asks for its own size, so the agent fills it; birdd applies an
+//! observer's size only while nobody has the pane attached for writing.
 
 use super::render::{Buffer, Color, Rect, Style};
 use super::theme;
@@ -64,20 +65,27 @@ pub struct Preview {
     pub error: Option<String>,
     /// Opened for an exited pane (shows its last screen, or nothing).
     pub exited: bool,
+    /// The last size this preview asked birdd for.
+    pub asked: (u16, u16),
 }
 
 impl Preview {
-    pub fn open(rt: &Path, name: &str, id: &str) -> Self {
-        match handshake(rt, json!({"name": name, "mode": "observe"})) {
+    pub fn open(rt: &Path, name: &str, id: &str, size: (u16, u16)) -> Self {
+        let mut params = json!({"name": name, "mode": "observe"});
+        if size.0 > 0 && size.1 > 0 {
+            params["cols"] = json!(size.0);
+            params["rows"] = json!(size.1);
+        }
+        match handshake(rt, params) {
             Ok((stream, rest, reply)) => {
                 let cols = reply["cols"].as_u64().unwrap_or(120) as usize;
                 let rows = reply["rows"].as_u64().unwrap_or(40) as usize;
                 let mut vt = Vt::new(cols.max(1), rows.max(1));
                 vt.feed(&rest);
                 let _ = stream.set_nonblocking(true);
-                Self { name: name.into(), id: id.into(), stream: Some(stream), vt, frozen: None, error: None, exited: false }
+                Self { name: name.into(), id: id.into(), stream: Some(stream), vt, frozen: None, error: None, exited: false, asked: size }
             }
-            Err(e) => Self { name: name.into(), id: id.into(), stream: None, vt: Vt::new(1, 1), frozen: None, error: Some(e), exited: false },
+            Err(e) => Self { name: name.into(), id: id.into(), stream: None, vt: Vt::new(1, 1), frozen: None, error: Some(e), exited: false, asked: size },
         }
     }
 
@@ -91,7 +99,7 @@ impl Preview {
         } else {
             None
         };
-        Self { name: name.into(), id: id.into(), stream: None, vt: Vt::new(1, 1), frozen: lines, error: None, exited: true }
+        Self { name: name.into(), id: id.into(), stream: None, vt: Vt::new(1, 1), frozen: lines, error: None, exited: true, asked: (0, 0) }
     }
 
     pub fn fd(&self) -> Option<i32> {
@@ -118,6 +126,27 @@ impl Preview {
                     return false;
                 }
             }
+        }
+    }
+
+    /// Ask birdd to size the pane to `size` (once per new size). The local
+    /// screen follows at once; if birdd kept the old size (someone is
+    /// attached for writing), the next snapshot shows it and the preview
+    /// reopens at the pane's real size.
+    pub fn fit(&mut self, size: (u16, u16)) {
+        if size == self.asked || size.0 == 0 || size.1 == 0 {
+            return;
+        }
+        self.asked = size;
+        let Some(stream) = self.stream.as_mut() else {
+            return;
+        };
+        let frame = crate::attach::resize_frame(size.0, size.1);
+        let _ = stream.set_nonblocking(false);
+        let ok = stream.write_all(&frame).is_ok();
+        let _ = stream.set_nonblocking(true);
+        if ok {
+            self.vt.resize(size.0 as usize, size.1 as usize);
         }
     }
 

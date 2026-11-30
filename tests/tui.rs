@@ -671,3 +671,38 @@ fn mouse_is_off_by_default_and_clicks_tabs_when_on() {
     assert_eq!(t.wait_exit(5), Some(0));
     assert!(!t.vt.mode(1000) && !t.vt.mode(1006), "mouse reporting off after quit");
 }
+
+/// The previewed agent is sized to the preview: when it opens, after a
+/// window resize, and again after an attach used the full window.
+#[test]
+fn preview_sizes_the_agent_to_fill_it() {
+    let env = Env::new(true);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    ok(&env.bird(&["run", "w1", "--", "/bin/sh", "-c", "printf 'FIT-MARK\\n'; stty raw -echo; cat -v"]));
+    assert!(t.wait_for("FIT-MARK", 10), "{}", t.screen());
+    let size = |env: &Env| {
+        let get: serde_json::Value = serde_json::from_slice(&env.bird(&["get", "w1", "--json"]).stdout).unwrap();
+        (get["cols"].as_u64().unwrap_or(0), get["rows"].as_u64().unwrap_or(0))
+    };
+    let until = |t: &mut Term, env: &Env, want: (u64, u64)| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while size(env) != want && Instant::now() < end {
+            t.pump(100);
+        }
+        size(env)
+    };
+    // 120x40: the preview is 77 wide (inner 75) and 38 high (inner 36).
+    assert_eq!(until(&mut t, &env, (75, 36)), (75, 36));
+    t.resize(100, 30);
+    assert_eq!(until(&mut t, &env, (62, 26)), (62, 26));
+    // An attach takes the full window; back in the app, the preview fits again.
+    t.send(b"\r");
+    assert!(t.wait_for("ATTACHED", 5), "{}", t.screen());
+    assert_eq!(until(&mut t, &env, (100, 29)), (100, 29));
+    t.send(b"\x1dd");
+    assert!(t.wait_for("▸ Agents", 5), "{}", t.screen());
+    assert_eq!(until(&mut t, &env, (62, 26)), (62, 26));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}
