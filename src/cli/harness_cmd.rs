@@ -8,7 +8,7 @@ pub(super) const HARNESS_USAGE: &str = "usage: bird harness list [--enabled] [--
        bird harness edit <name> [--command CMD] [--label L] [--shell SH|none] [--env K=V]... [--clear-env] [--waiting TEXT]... [--permission TEXT]... [--clear-hints] [--args ARG...]
        bird harness remove|enable|disable <name>";
 
-pub(super) const NEW_USAGE: &str = "usage: bird new <harness> [--name NAME] [--cwd PATH] [--json]";
+pub(super) const NEW_USAGE: &str = "usage: bird new <harness> [--name NAME] [--cwd PATH] [--model M] [--json] [-- ARGS...]";
 
 fn shell_env() -> Option<String> {
     env::var("SHELL").ok().filter(|s| !s.is_empty())
@@ -275,22 +275,29 @@ pub(super) fn free_name(harness: &str, cwd: &Path, taken: &[String]) -> String {
     name
 }
 
-pub(super) fn cmd_new(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
+pub(super) fn cmd_new(args: &[&str], extra: &[String], json_out: bool) -> Result<Outcome, BirdError> {
     let which = *args.first().ok_or_else(|| usage(NEW_USAGE))?;
     if which.starts_with('-') {
         return Err(usage(NEW_USAGE));
     }
     let mut name_arg = None;
     let mut cwd_arg = None;
+    let mut model = None;
     let mut i = 1;
     while i < args.len() {
         let v = args.get(i + 1).copied();
         match (args[i], v) {
             ("--name", Some(v)) => name_arg = Some(v),
             ("--cwd", Some(v)) => cwd_arg = Some(v),
+            ("--model", Some(v)) => model = Some(v),
             _ => return Err(usage(NEW_USAGE)),
         }
         i += 2;
+    }
+    if let Some(m) = model {
+        if m.is_empty() || m.starts_with('-') || m.len() > 128 || m.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(usage("--model takes one model name, such as opus or gpt-5.5"));
+        }
     }
     let list = harness::load()?;
     let h = harness::find(&list, which).ok_or_else(|| not_found(which))?;
@@ -300,7 +307,14 @@ pub(super) fn cmd_new(args: &[&str], json_out: bool) -> Result<Outcome, BirdErro
             format!("harness {which} is disabled (bird harness enable {which})"),
         ));
     }
-    let argv = h.argv(shell_env().as_deref())?;
+    let mut argv = h.argv(shell_env().as_deref())?;
+    // Per launch: --model (each agent takes --model M) and anything after
+    // `--`, appended as plain arguments (never through a shell script).
+    if let Some(m) = model {
+        argv.push("--model".into());
+        argv.push(m.to_string());
+    }
+    argv.extend(extra.iter().cloned());
     let cwd = match cwd_arg {
         Some(path) => runtime::absolute(Path::new(path)),
         None => env::current_dir(),
@@ -332,10 +346,17 @@ pub(super) fn cmd_new(args: &[&str], json_out: bool) -> Result<Outcome, BirdErro
     )?;
     if json_out {
         result["harness"] = json!(h.name);
+        if let Some(m) = model {
+            result["model_requested"] = json!(m);
+        }
         return Ok(ok(result.to_string()));
     }
     let pid = result.get("pid").and_then(|v| v.as_u64()).unwrap_or(0);
-    Ok(ok(format!("name: {name}\nharness: {}\npid: {pid}", h.name)))
+    let mut text = format!("name: {name}\nharness: {}\npid: {pid}", h.name);
+    if let Some(m) = model {
+        text.push_str(&format!("\nmodel: {m}"));
+    }
+    Ok(ok(text))
 }
 
 #[cfg(test)]

@@ -212,6 +212,74 @@ fn strip_bullet(line: &str) -> String {
     line.to_string()
 }
 
+/// What the agent's own footer says about its model and context, read
+/// from the bottom of the screen (Codex `gpt-5.5 high · 80% left`, Grok's
+/// box edge `Grok 4.7 (high) · plan`, Claude's `Context left until
+/// auto-compact: 12%`). Either may be missing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Telemetry {
+    pub model: Option<String>,
+    /// Percent of the context window left.
+    pub context_left: Option<u8>,
+}
+
+fn percent_before(t: &str, at: usize) -> Option<u8> {
+    let head = t[..at].trim_end();
+    let digits: String = head.chars().rev().take_while(|c| c.is_ascii_digit()).collect::<Vec<_>>().into_iter().rev().collect();
+    digits.parse::<u8>().ok().filter(|n| *n <= 100)
+}
+
+pub fn telemetry(lines: &[String]) -> Telemetry {
+    let tail: Vec<&String> = {
+        let kept: Vec<&String> = lines.iter().filter(|l| !l.trim().is_empty()).collect();
+        let skip = kept.len().saturating_sub(12);
+        kept[skip..].to_vec()
+    };
+    let mut out = Telemetry::default();
+    for line in tail.iter().rev() {
+        let t = line.trim();
+        let lower = t.to_lowercase();
+        if out.context_left.is_none() {
+            if let Some(at) = lower.find("% context left").or_else(|| lower.find("% left")) {
+                out.context_left = percent_before(t, at);
+                // Codex: the model is the first part of the same footer line.
+                if out.model.is_none() {
+                    let first = t.split(" · ").next().unwrap_or("").trim();
+                    if !first.is_empty() && !first.contains('%') && first.chars().count() <= 40 {
+                        out.model = Some(first.to_string());
+                    }
+                }
+            } else if let Some(at) = lower.find("context left") {
+                let rest = &t[at..];
+                if let Some(pct) = rest.find('%') {
+                    out.context_left = percent_before(rest, pct);
+                }
+            }
+        }
+        if out.model.is_none() && is_rule(t) && t.contains("Grok ") {
+            let inner: String = t.chars().filter(|c| !FRAME.contains(*c)).collect();
+            if let Some(m) = inner.split(" · ").map(str::trim).find(|p| p.starts_with("Grok ")) {
+                out.model = Some(m.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// The model asked for on the command line: `--model M`, `--model=M`, `-m M`.
+pub fn requested_model(argv: &[String]) -> Option<String> {
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        if a == "--model" || a == "-m" {
+            return it.next().cloned();
+        }
+        if let Some(m) = a.strip_prefix("--model=") {
+            return Some(m.to_string());
+        }
+    }
+    None
+}
+
 /// One choice of a question: its key (`1`, `2`, `z`), its label, the
 /// description after it, and how it is drawn.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -507,6 +575,24 @@ mod tests {
 
     fn v(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn model_and_context_from_each_footer() {
+        let codex = v(&["› Implement {feature}", "", "  gpt-5.5 high · 80% left · ~/src"]);
+        assert_eq!(telemetry(&codex), Telemetry { model: Some("gpt-5.5 high".into()), context_left: Some(80) });
+        let codex2 = v(&["  gpt-5.5 · 64% context left"]);
+        assert_eq!(telemetry(&codex2).context_left, Some(64));
+        let grok = v(&[" ╭──────╮", " │ ❯    │", " ╰──────────────── Grok 4.7 (high) · plan ─╯", " Ctrl+x:shortcuts"]);
+        assert_eq!(telemetry(&grok).model.as_deref(), Some("Grok 4.7 (high)"));
+        let claude = v(&["────", "❯ ", "────", "  Context left until auto-compact: 12%"]);
+        assert_eq!(telemetry(&claude), Telemetry { model: None, context_left: Some(12) });
+        assert_eq!(telemetry(&v(&["nothing here"])), Telemetry::default());
+        let argv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(requested_model(&argv(&["claude", "--model", "opus"])).as_deref(), Some("opus"));
+        assert_eq!(requested_model(&argv(&["codex", "-m", "gpt-5.5"])).as_deref(), Some("gpt-5.5"));
+        assert_eq!(requested_model(&argv(&["grok", "--model=grok-4"])).as_deref(), Some("grok-4"));
+        assert_eq!(requested_model(&argv(&["grok"])), None);
     }
 
     #[test]

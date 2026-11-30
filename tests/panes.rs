@@ -1784,3 +1784,69 @@ fn several_bots_routes_cursors_claims_and_guards() {
     must(guard.run(&["config", "guard.refuse_mid_turn", "off"]));
     assert_eq!(code("send cw --json -- typed"), "ok");
 }
+
+/// bird new --model M -- ARGS: the launch argv carries them; list, state,
+/// and agents show the requested model, the model and context left seen on
+/// the agent's footer; restart and resume say what they did.
+#[test]
+fn new_with_a_model_shows_model_and_context_and_clear_relaunches() {
+    let guard = Guard::new(None);
+    let dir = guard.base.join("bin-codex");
+    fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("codex");
+    fs::write(&script, "#!/bin/sh\nprintf 'ARGS: %s\\n\\n› Implement {feature}\\n\\n  gpt-5.5 high · 80%% left · ~/src\\n' \"$*\"\nexec sleep 60\n").unwrap();
+    let _ = Command::new("/bin/chmod").args(["755"]).arg(&script).status();
+    let added = guard.zsh(&format!("harness add fakecodex --command '{}' --json", script.display()));
+    assert!(added.status.success(), "{}", explain(&added));
+    let made = guard.zsh_json("new fakecodex --name nc --model gpt-5.5 --json -- --sandbox read-only");
+    let argv: Vec<String> = made["argv"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    assert!(argv.ends_with(&["--model".into(), "gpt-5.5".into(), "--sandbox".into(), "read-only".into()]), "{argv:?}");
+    assert_eq!(made["harness"], "fakecodex", "{made}");
+    assert_eq!(made["launch"]["mode"], "fresh", "{made}");
+    let bad = guard.zsh("new fakecodex --name nd --model '-x' --json");
+    assert!(!bad.status.success(), "a model is one plain word");
+    wait_for("footer read", Duration::from_secs(10), || {
+        let st = guard.zsh_json("state nc --json");
+        (st["context_left"] != 80).then(|| st.to_string())
+    });
+    let st = guard.zsh_json("state nc --json");
+    assert_eq!(st["model"], "gpt-5.5 high", "seen beats requested: {st}");
+    assert_eq!(st["model_requested"], "gpt-5.5", "{st}");
+    assert_eq!(st["model_seen"], "gpt-5.5 high", "{st}");
+    assert!(st["telemetry_ms"].as_u64().is_some(), "{st}");
+    let list = guard.zsh_json("list --json");
+    let p = list.as_array().unwrap().iter().find(|p| p["name"] == "nc").unwrap().clone();
+    assert_eq!((p["model"].clone(), p["context_left"].clone()), ("gpt-5.5 high".into(), Value::from(80)), "{p}");
+    assert_eq!(p["harness"], "fakecodex", "a harness launch with more arguments still matches");
+    let agents = guard.zsh_json("agents --json");
+    assert_eq!(agents[0]["context_left"], 80, "{agents}");
+
+    // Restart and resume say what happened.
+    must(guard.run(&["stop", "nc"]));
+    let r = guard.zsh_json("restart nc --json");
+    assert_eq!(r["launch"]["mode"], "restarted", "{r}");
+    let text = String::from_utf8_lossy(&guard.zsh("resume nc --stop").stdout).to_string();
+    assert!(text.contains("launch: started clean: no session id known"), "{text}");
+    let g = guard.zsh_json("get nc --json");
+    assert_eq!(g["launch"]["mode"], "clean", "{g}");
+    assert!(g["launch"]["why"].as_str().unwrap().contains("no session id"), "{g}");
+}
+
+/// A running birdd this process cannot reach is not "stopped".
+#[test]
+fn status_says_unreachable_not_stopped_when_the_socket_refuses() {
+    use std::os::unix::fs::PermissionsExt;
+    let guard = Guard::new(None);
+    must(guard.run(&["daemon", "start"]));
+    assert_eq!(guard.zsh_json("status --json")["daemon"], "running");
+    let sock = guard.base.join("rt/bird.sock");
+    fs::set_permissions(&sock, fs::Permissions::from_mode(0o000)).unwrap();
+    let st = guard.zsh_json("status --json");
+    fs::set_permissions(&sock, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(st["daemon"], "unreachable", "{st}");
+    assert!(st["pid"].as_u64().unwrap_or(0) > 0, "{st}");
+    assert!(st["daemon_note"].as_str().unwrap().contains("may not connect"), "{st}");
+    assert_eq!(guard.zsh_json("status --json")["daemon"], "running");
+    must(guard.run(&["daemon", "stop"]));
+    assert_eq!(guard.zsh_json("status --json")["daemon"], "stopped");
+}

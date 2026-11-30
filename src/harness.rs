@@ -96,10 +96,12 @@ impl Harness {
 
     /// Is `argv` what this harness starts? The shell program itself may
     /// differ (`login` follows `$SHELL`); every other item must match.
+    /// Started from this harness: its argv, possibly with more arguments
+    /// after it (`bird new --model M -- ARGS`).
     pub fn matches(&self, argv: &[String]) -> bool {
         let shell_at = if self.env.is_empty() { 0 } else { 1 + self.env.len() };
         let login = argv.get(shell_at).map(String::as_str);
-        self.argv(login).is_ok_and(|mine| mine == argv)
+        self.argv(login).is_ok_and(|mine| argv.starts_with(&mine))
     }
 
     /// Can this harness start here? A plain command must be on `PATH` (or

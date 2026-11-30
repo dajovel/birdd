@@ -226,6 +226,29 @@ fn check_dir_fd(dir: DirFd) -> Result<(), BirdError> {
     Ok(())
 }
 
+/// The pid of the birdd holding the single-instance lock, when one does
+/// (whether or not this process can reach its socket). `Some(0)` when the
+/// lock is held but its pid is unreadable.
+pub fn lock_holder(runtime: &Path) -> Option<u32> {
+    let path = runtime.join(LOCK_NAME);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .ok()?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+    if rc == 0 {
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        return None;
+    }
+    if io::Error::last_os_error().raw_os_error() != Some(libc::EWOULDBLOCK) {
+        return None;
+    }
+    let mut text = String::new();
+    let _ = std::io::Read::read_to_string(&mut std::io::Read::take(&file, 32), &mut text);
+    Some(text.trim().parse().unwrap_or(0))
+}
+
 /// Advisory single-instance lock. The returned file must stay open.
 pub fn try_lock(runtime: &Path) -> io::Result<Option<std::fs::File>> {
     let path = runtime.join(LOCK_NAME);
