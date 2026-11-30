@@ -463,13 +463,16 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn scratch() -> PathBuf {
+        // A counter too: two tests can read the same nanosecond.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "bird-cfg-{}-{}",
+            "bird-cfg-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
         path
