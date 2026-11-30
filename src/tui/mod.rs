@@ -11,6 +11,7 @@ pub mod dialog;
 pub mod form;
 pub mod inboxtab;
 pub mod input;
+pub mod keys;
 pub mod preview;
 pub mod render;
 pub mod settings;
@@ -114,7 +115,8 @@ pub struct App {
     pub h: u16,
     pub opts: Opts,
     pub inbox_on: bool,
-    pub help: bool,
+    /// The keys panel (`?`), docked in place of the left pane.
+    pub panel: Option<keys::Panel>,
     pub quit: bool,
     pub toast: Option<Toast>,
     pub agents: agents::Agents,
@@ -149,7 +151,7 @@ impl App {
             h,
             opts: Opts::default(),
             inbox_on: false,
-            help: false,
+            panel: None,
             quit: false,
             toast: None,
             agents: agents::Agents::default(),
@@ -176,7 +178,7 @@ impl App {
     /// A mouse report (only arrives while tui.mouse is on).
     fn mouse(&mut self, m: input::Mouse) -> bool {
         use input::MouseKind;
-        if self.dialog.is_some() || self.help {
+        if self.dialog.is_some() || self.panel.is_some() {
             return false;
         }
         let scroll = match m.kind {
@@ -454,8 +456,19 @@ impl App {
 
     /// Handle one key. Returns true when the screen should be redrawn.
     pub fn key(&mut self, key: Key) -> bool {
-        if self.help {
-            self.help = false;
+        if let Some(p) = self.panel.as_mut() {
+            if let Key::Mouse(_) = key {
+                return false;
+            }
+            match p.key(&key) {
+                keys::Outcome::Stay => {}
+                keys::Outcome::Close => self.panel = None,
+                keys::Outcome::Info(t) => self.toast(t, false),
+                keys::Outcome::Send(k) => {
+                    self.panel = None;
+                    return self.key(k) || true;
+                }
+            }
             return true;
         }
         if let Some(d) = self.dialog.as_mut() {
@@ -485,7 +498,7 @@ impl App {
                     self.tab = *t;
                 }
             }
-            Key::Char('?') => self.help = true,
+            Key::Char('?') => self.panel = Some(keys::Panel::new(self.tab)),
             Key::Char('q') | Key::Ctrl('c') => self.quit = true,
             key => return self.tab_key(key),
         }
@@ -538,15 +551,14 @@ impl App {
         }
         self.draw_tabbar(&mut buf);
         let body = Rect::new(0, 1, self.w, self.h - 2);
-        let cursor = self.draw_body(&mut buf, body);
+        let mut cursor = self.draw_body(&mut buf, body);
+        if let Some(p) = &self.panel {
+            p.draw(&mut buf, self.left_rect(body), self.opts.ascii);
+            cursor = None;
+        }
         self.draw_footer(&mut buf);
-        let mut cursor = cursor;
         if let Some(d) = &self.dialog {
             cursor = d.draw(&mut buf, self.opts.ascii);
-        }
-        if self.help {
-            self.draw_help(&mut buf);
-            cursor = None;
         }
         if self.color == ColorMode::None {
             // No color: the focused tab and focus blocks read as reverse video.
@@ -634,9 +646,19 @@ impl App {
                 None
             }
             Tab::Inbox => {
-                self.inbox.draw(buf, body, ascii);
+                let r = if self.panel.is_some() { agents::Agents::layout(body).1 } else { body };
+                self.inbox.draw(buf, r, ascii);
                 None
             }
+        }
+    }
+
+    /// The left pane of the current tab: where the keys panel docks.
+    fn left_rect(&self, body: Rect) -> Rect {
+        match self.tab {
+            Tab::Agents | Tab::Inbox => agents::Agents::layout(body).0,
+            Tab::Commands => cmds::Commands::layout(body).0,
+            Tab::Config => settings::Settings::layout(body).0,
         }
     }
 
@@ -668,12 +690,16 @@ impl App {
         }
     }
 
+    /// The bottom bar stays minimal: `? keys` (the keys panel has the rest),
+    /// except while a search field or a command is live.
     fn footer_items(&self) -> Vec<(&'static str, &'static str)> {
+        if self.panel.is_some() {
+            return vec![("Enter", "run"), ("?", "close")];
+        }
         match self.tab {
-            Tab::Agents => self.agents.footer(),
-            Tab::Commands => self.commands.footer(),
-            Tab::Config => settings::Settings::footer(),
-            Tab::Inbox => inboxtab::Inbox::footer(),
+            Tab::Agents if self.agents.typing() => self.agents.footer(),
+            Tab::Commands if self.commands.typing() || self.commands.running.is_some() => self.commands.footer(),
+            _ => vec![("?", "keys")],
         }
     }
 
@@ -686,50 +712,6 @@ impl App {
             return;
         }
         ui::footer(buf, y, &self.footer_items(), &[("q", "quit")]);
-    }
-
-    fn help_lines(&self) -> Vec<(&'static str, &'static str)> {
-        if matches!(self.tab, Tab::Config | Tab::Inbox) {
-            let mut v = if self.tab == Tab::Config { settings::Settings::help() } else { inboxtab::Inbox::help() };
-            v.push(("Tab / Shift-Tab", "next / previous tab"));
-            v.push(("q", "quit"));
-            return v;
-        }
-        if self.tab == Tab::Commands {
-            let mut v = cmds::Commands::help();
-            v.push(("Tab / Shift-Tab", "next / previous tab"));
-            v.push(("q", "quit"));
-            return v;
-        }
-        if self.tab == Tab::Agents {
-            let mut v = agents::Agents::help();
-            v.push(("Tab / Shift-Tab", "next / previous tab"));
-            v.push(("q", "quit; agents keep running"));
-            return v;
-        }
-        vec![
-            ("Tab / Shift-Tab", "next / previous tab"),
-            ("1 2 3 4", "jump to a tab"),
-            ("← → / h l", "focus the pane left / right"),
-            ("↑ ↓ / k j", "move the selection"),
-            ("PgUp PgDn g G", "page, first, last"),
-            ("/", "search the focused list"),
-            ("Enter", "the main action"),
-            ("Esc / Ctrl-C", "close a dialog"),
-            ("Ctrl-L", "redraw"),
-            ("Ctrl-Z", "suspend (fg to return)"),
-            ("q", "quit; agents keep running"),
-        ]
-    }
-
-    fn draw_help(&self, buf: &mut Buffer) {
-        let lines = self.help_lines();
-        let inner = ui::dialog(buf, 64, lines.len() as u16 + 4, "KEYS", self.opts.ascii);
-        for (i, (k, v)) in lines.iter().enumerate() {
-            let y = inner.y + 1 + i as u16;
-            buf.put(inner.x, y, k, Style::new(theme::TEXT, theme::DIALOG).bold(), 18);
-            buf.put(inner.x + 19, y, v, Style::new(theme::TEXT2, theme::DIALOG), inner.w.saturating_sub(19));
-        }
     }
 
     /// Milliseconds until something on screen changes by itself.
@@ -1021,14 +1003,26 @@ mod tests {
     }
 
     #[test]
-    fn help_overlay_opens_and_any_key_closes_it() {
+    fn keys_panel_docks_left_runs_and_closes() {
         let mut app = App::new(100, 30);
-        app.key(Key::Char('?'));
-        assert!(app.help);
         let (buf, _) = app.draw();
-        assert!((0..30).any(|y| buf.row_text(y).contains("KEYS")));
-        app.key(Key::Char('x'));
-        assert!(!app.help);
+        assert!(!buf.row_text(29).contains("attach"), "footer is minimal: {}", buf.row_text(29));
+        assert!(buf.row_text(29).contains("? keys"));
+        app.key(Key::Char('?'));
+        assert!(app.panel.is_some());
+        let (buf, _) = app.draw();
+        assert!(buf.row_text(1).starts_with("╭─ KEYS"), "{}", buf.row_text(1));
+        assert!(buf.row_text(1).contains("PREVIEW"), "the right pane stays: {}", buf.row_text(1));
+        app.key(Key::Char('?'));
+        assert!(app.panel.is_none());
+        // Enter runs the selected action: Tab moves to the next tab.
+        app.key(Key::Char('?'));
+        for c in "next tab".chars() {
+            app.key(Key::Char(c));
+        }
+        app.key(Key::Enter);
+        assert!(app.panel.is_none());
+        assert_eq!(app.tab, Tab::Commands);
     }
 
     #[test]
