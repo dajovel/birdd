@@ -4,9 +4,11 @@
 //! binary. See docs/TUI-DESIGN.md.
 
 pub mod agents;
+pub mod attach;
 pub mod data;
 pub mod dialog;
 pub mod input;
+pub mod preview;
 pub mod render;
 pub mod term;
 pub mod theme;
@@ -94,6 +96,10 @@ pub struct App {
     pub running: Vec<(String, String)>,
     /// An attach the event loop should start.
     pub attach: Option<(String, bool)>,
+    pub rt: Option<std::path::PathBuf>,
+    pub preview: Option<preview::Preview>,
+    /// The pane the preview should show, and since when it was wanted.
+    pub preview_want: Option<(String, Instant)>,
 }
 
 impl App {
@@ -115,12 +121,71 @@ impl App {
             refresh: None,
             running: Vec::new(),
             attach: None,
+            rt: None,
+            preview: None,
+            preview_want: None,
         }
+    }
+
+    /// Check what the preview shows against the selection; schedule a
+    /// (re)connect after a short pause so scrolling does not reconnect per row.
+    pub fn sync_preview(&mut self) {
+        let Some(p) = self.agents.selected() else {
+            self.preview = None;
+            self.preview_want = None;
+            return;
+        };
+        let id = p["id"].as_str().unwrap_or("").to_string();
+        let exited = agents::state_of(p) == theme::State::Exited;
+        let size = (p["cols"].as_u64(), p["rows"].as_u64());
+        let ok = match &self.preview {
+            Some(pv) if pv.id == id && pv.exited == exited => {
+                exited
+                    || (pv.stream.is_some()
+                        && match size {
+                            (Some(c), Some(r)) => pv.size() == (c as u16, r as u16),
+                            _ => true,
+                        })
+            }
+            _ => false,
+        };
+        if ok {
+            self.preview_want = None;
+        } else if self.preview_want.as_ref().map(|(w, _)| w != &id).unwrap_or(true) {
+            self.preview_want = Some((id, Instant::now()));
+        }
+    }
+
+    /// Open the wanted preview once its pause has passed. True if opened.
+    pub fn open_preview(&mut self) -> bool {
+        let Some((id, since)) = &self.preview_want else {
+            return false;
+        };
+        if since.elapsed() < Duration::from_millis(150) {
+            return false;
+        }
+        let id = id.clone();
+        self.preview_want = None;
+        let Some(p) = self.agents.panes.iter().find(|p| p["id"].as_str() == Some(&id)).cloned() else {
+            return false;
+        };
+        let Some(rt) = self.rt.clone() else {
+            return false;
+        };
+        let name = agents::name_of(&p).to_string();
+        let show = self.settings["show_last_screen"] != false;
+        self.preview = Some(if agents::state_of(&p) == theme::State::Exited {
+            preview::Preview::frozen(&rt, &name, &id, show)
+        } else {
+            preview::Preview::open(&rt, &name, &id)
+        });
+        true
     }
 
     /// Start reading from birdd. Returns the channel the loop drains.
     pub fn connect(&mut self) -> Receiver<data::Msg> {
         let (tx, rx) = channel();
+        self.rt = data::runtime_dir();
         let f = data::start(tx.clone());
         self.refresh = Some(f.refresh);
         self.tx = Some(tx);
@@ -143,6 +208,7 @@ impl App {
                     self.tab = Tab::Agents;
                 }
                 self.agents.set(snap.panes, snap.pending);
+                self.sync_preview();
             }
             data::Msg::Done(done) => {
                 self.running.retain(|(t, _)| t != &done.tag);
@@ -265,7 +331,11 @@ impl App {
             Tab::Agents => self.agents.key(&key, page),
             _ => Action::None,
         };
-        self.act(action)
+        let changed = self.act(action);
+        if self.tab == Tab::Agents {
+            self.sync_preview();
+        }
+        changed
     }
 
     /// Draw the whole screen. Returns the buffer and the cursor, if shown.
@@ -367,6 +437,23 @@ impl App {
         let st = agents::state_of(p);
         let title = format!("{} · {} · {}", agents::name_of(p), st.word(), dialog::tilde(p["cwd"].as_str().unwrap_or("")));
         ui::draw_box(buf, r, &ui::clip(&title, r.w.saturating_sub(6) as usize), focused, self.opts.ascii);
+        let inner = Rect::new(r.x + 1, r.y + 1, r.w.saturating_sub(2), r.h.saturating_sub(2));
+        let id = p["id"].as_str().unwrap_or("");
+        match &self.preview {
+            Some(pv) if pv.id == id => {
+                if let Some(err) = &pv.error {
+                    buf.put(inner.x + 1, inner.y, &ui::clip(err, inner.w as usize - 2), theme::dim(), inner.w - 1);
+                } else if pv.exited && pv.frozen.is_none() {
+                    let code = p["exit_code"].as_i64().map(|c| format!("exited {c}")).unwrap_or_else(|| "exited".into());
+                    buf.put(inner.x + 1, inner.y, &format!("{code} · r resume · R restart"), theme::dim(), inner.w - 1);
+                } else {
+                    pv.draw(buf, inner, self.opts.ascii);
+                }
+            }
+            _ => {
+                buf.put(inner.x + 1, inner.y, "…", theme::dim(), 1);
+            }
+        }
     }
 
     fn footer_items(&self) -> Vec<(&'static str, &'static str)> {
@@ -467,6 +554,9 @@ fn event_loop(app: &mut App, wake: i32, rx: &Receiver<data::Msg>) -> i32 {
     let mut renderer = Renderer::new(ColorMode::detect());
     let mut cursor_was = None;
     let mut dirty = true;
+    let mut key_dirty = true;
+    let mut last_frame = Instant::now() - Duration::from_secs(1);
+    let mut frame_wait: Option<i32>;
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         if term::QUIT.load(std::sync::atomic::Ordering::SeqCst) || app.quit {
@@ -484,21 +574,44 @@ fn event_loop(app: &mut App, wake: i32, rx: &Receiver<data::Msg>) -> i32 {
             dirty = true;
         }
         if let Some((name, observe)) = app.attach.take() {
-            app.toast(format!("attach {name}{}: not available yet", if observe { " (observe)" } else { "" }), false);
+            run_attach(app, name, observe, wake);
+            renderer.invalidate();
+            cursor_was = None;
+            dirty = true;
+            continue;
+        }
+        if app.open_preview() {
             dirty = true;
         }
-        if dirty {
+        // At most 30 frames a second: a burst of agent output is one frame.
+        let since_frame = last_frame.elapsed();
+        if dirty && since_frame < Duration::from_millis(33) && !key_dirty {
+            frame_wait = Some((Duration::from_millis(33) - since_frame).as_millis() as i32 + 1);
+        } else {
+            frame_wait = None;
+        }
+        if dirty && frame_wait.is_none() {
             let (frame, cursor) = app.draw();
             let bytes = renderer.frame(&frame, cursor, &mut cursor_was);
             if !bytes.is_empty() && term::write_all(&bytes).is_err() {
                 return 1;
             }
             dirty = false;
+            key_dirty = false;
+            last_frame = Instant::now();
         }
-        let timeout = if dec.pending() { 25 } else { app.next_tick() };
+        let mut timeout = if dec.pending() { 25 } else { app.next_tick() };
+        if let Some(w) = frame_wait {
+            timeout = timeout.min(w);
+        }
+        if let Some((_, since)) = &app.preview_want {
+            timeout = timeout.min(150i32.saturating_sub(since.elapsed().as_millis() as i32).max(1));
+        }
+        let pfd = app.preview.as_ref().and_then(|p| p.fd()).unwrap_or(-1);
         let mut fds = [
             libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: wake, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: pfd, events: libc::POLLIN, revents: 0 },
         ];
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if rc < 0 {
@@ -519,6 +632,16 @@ fn event_loop(app: &mut App, wake: i32, rx: &Receiver<data::Msg>) -> i32 {
         if fds[1].revents != 0 {
             term::drain(wake);
         }
+        if pfd >= 0 && fds[2].revents != 0 {
+            if let Some(p) = app.preview.as_mut() {
+                if !p.pump() {
+                    app.poke();
+                }
+            }
+            if app.tab == Tab::Agents {
+                dirty = true;
+            }
+        }
         if fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 && fds[0].revents & libc::POLLIN == 0 {
             return 0;
         }
@@ -528,7 +651,10 @@ fn event_loop(app: &mut App, wake: i32, rx: &Receiver<data::Msg>) -> i32 {
                 Ok(n) => {
                     dec.push(&buf[..n]);
                     while let Some(key) = dec.next() {
-                        dirty |= handle_key(app, key, &mut renderer, &mut cursor_was);
+                        if handle_key(app, key, &mut renderer, &mut cursor_was) {
+                            dirty = true;
+                            key_dirty = true;
+                        }
                     }
                 }
                 Err(err) if err.raw_os_error() == Some(libc::EINTR) || err.raw_os_error() == Some(libc::EAGAIN) => {}
@@ -537,6 +663,53 @@ fn event_loop(app: &mut App, wake: i32, rx: &Receiver<data::Msg>) -> i32 {
         }
         dirty |= app.tick();
     }
+}
+
+/// Attach until detach; follow Ctrl-] n / p to the neighbors.
+fn run_attach(app: &mut App, mut name: String, observe: bool, wake: i32) {
+    let Some(rt) = app.rt.clone() else {
+        app.toast("not connected", true);
+        return;
+    };
+    // The preview's observe connection is not needed meanwhile.
+    app.preview = None;
+    loop {
+        match attach::passthrough(&rt, &name, observe, app.opts.leader, wake) {
+            Ok(attach::End::Switch(d)) => {
+                term::reenter();
+                match app.agents.neighbor(&name, d) {
+                    Some(next) if next != name => name = next,
+                    _ => break,
+                }
+            }
+            Ok(attach::End::Detached) => {
+                term::reenter();
+                break;
+            }
+            Ok(attach::End::Ended) => {
+                term::reenter();
+                app.toast(format!("{name}: the attach ended (the agent exited, or Bird was disabled)"), false);
+                break;
+            }
+            Ok(attach::End::Quit) => {
+                term::reenter();
+                app.quit = true;
+                break;
+            }
+            Err(e) => {
+                let busy = e.starts_with("attach_busy");
+                let msg = if busy {
+                    format!("{name} already has a writable attach (Neovim or another bird attach); o observes")
+                } else {
+                    format!("attach {name}: {e}")
+                };
+                app.toast(msg, true);
+                break;
+            }
+        }
+    }
+    app.poke();
+    app.sync_preview();
 }
 
 fn handle_key(app: &mut App, key: Key, renderer: &mut Renderer, cursor_was: &mut Option<(u16, u16)>) -> bool {

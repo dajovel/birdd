@@ -84,6 +84,16 @@ pub fn enter(mouse: bool) -> io::Result<()> {
     write_all(out.as_bytes())
 }
 
+/// Back to the app's screen after an attach handed the terminal over
+/// (raw mode stays on).
+pub fn reenter() {
+    let mut out = String::from(ENTER);
+    if MOUSE.load(Ordering::SeqCst) {
+        out.push_str(MOUSE_ON);
+    }
+    let _ = write_all(out.as_bytes());
+}
+
 /// Put the terminal back as it was. Idempotent; safe from a panic hook.
 pub fn leave() {
     if !ACTIVE.swap(false, Ordering::SeqCst) {

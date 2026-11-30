@@ -380,3 +380,55 @@ fn agents_tab_lists_answers_stops_renames_and_removes() {
     // The daemon keeps running after the app quits.
     assert!(env.socket().exists());
 }
+
+#[test]
+fn preview_attach_detach_observe_and_leader() {
+    let env = Env::new(true);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    ok(&env.bird(&["run", "w1", "--", "/bin/sh", "-c", "printf 'PREVIEW-MARK\\n'; stty raw -echo; cat -v"]));
+    assert!(t.wait_for("PREVIEW-MARK", 10), "the preview shows the pane: {}", t.screen());
+
+    // Attach, type, and an Escape the person types does not detach.
+    t.send(b"\r");
+    let end = Instant::now() + Duration::from_secs(5);
+    while t.screen().contains("▸ Agents") && Instant::now() < end {
+        t.pump(50);
+    }
+    assert!(!t.screen().contains("▸ Agents"), "attached: {}", t.screen());
+    t.send(b"hi");
+    t.send(b"\x1b");
+    t.send(b"\x1d\x1d");
+    t.pump(600);
+    assert!(!t.screen().contains("▸ Agents"), "Escape and a doubled leader stay attached");
+    let read = String::from_utf8_lossy(&env.bird(&["read", "w1"]).stdout).to_string();
+    assert!(read.contains("hi^[^]"), "keys, Escape, and one real Ctrl-] reached the pane: {read}");
+    t.send(b"\x1dd");
+    assert!(t.wait_for("▸ Agents", 5), "detached: {}", t.screen());
+    assert!(t.vt.alt_screen());
+    let get = String::from_utf8_lossy(&env.bird(&["get", "w1", "--json"]).stdout).to_string();
+    assert!(get.contains("\"lifecycle\":\"running\""), "the pane keeps running");
+
+    // Observe: input is ignored.
+    t.send(b"o");
+    let end = Instant::now() + Duration::from_secs(5);
+    while t.screen().contains("▸ Agents") && Instant::now() < end {
+        t.pump(50);
+    }
+    t.send(b"zzz");
+    t.pump(400);
+    t.send(b"\x1dq");
+    assert!(t.wait_for("▸ Agents", 5));
+    let read = String::from_utf8_lossy(&env.bird(&["read", "w1"]).stdout).to_string();
+    assert!(!read.contains("zzz"), "observe ignores input: {read}");
+
+    // A writable attach elsewhere: Enter says so instead of fighting it.
+    let mut other = Term::spawn(&env, &[env!("CARGO_BIN_EXE_bird"), "attach", "w1"]);
+    other.pump(800);
+    t.send(b"\r");
+    assert!(t.wait_for("already has a writable attach", 5), "{}", t.screen());
+    other.send(b"\x04");
+    drop(other);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}
