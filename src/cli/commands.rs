@@ -465,6 +465,17 @@ pub(super) static COMMANDS: &[CommandDef] = &[
         run: |c| cmd_daemon(c.args, c.json),
     },
     CommandDef {
+        name: "tui",
+        aliases: &["ui"],
+        usage: &["tui"],
+        purpose: "Open the birdd app for a person: agents with live state, a live preview, attach, every command with a form, the inbox, and every setting. Bare `birdd` in a terminal opens the same app. Needs a terminal; not for bots.",
+        args: &[],
+        output: "nothing (full-screen app; exit status 0 on quit)",
+        example: "bird tui",
+        ask_first: false,
+        run: |c| cmd_tui(c.args),
+    },
+    CommandDef {
         name: "socket-path",
         aliases: &[],
         usage: &["socket-path"],

@@ -1847,6 +1847,14 @@ fn cmd_help(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     }
 }
 
+fn cmd_tui(args: &[&str]) -> Result<Outcome, BirdError> {
+    if !args.is_empty() {
+        return Err(usage("usage: bird tui"));
+    }
+    let exit = crate::tui::run_main();
+    Ok(Outcome { text: String::new(), exit })
+}
+
 fn cmd_socket_path(args: &[&str]) -> Result<Outcome, BirdError> {
     if !args.is_empty() {
         return Err(usage("usage: bird socket-path"));
@@ -2089,6 +2097,7 @@ Bird is off until `bird enable`.
   bird remove <id|name> [--stop]
   bird daemon start|stop|restart|status
   bird socket-path
+  bird tui                            (alias: ui; bare birdd in a terminal opens it too)
   bird help [<command>] [--json]
   bird help --agent
 
