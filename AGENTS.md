@@ -95,8 +95,10 @@ Enter typed in an attach (or sent with `send`/`keys`) starts one as well
 when that turn ends, or when the agent's own hook reports a completion;
 never for a screen that moved and went still without a turn (a start, a
 resume, a redraw, a resize by an attach or the app's preview), and never
-twice for the same turn. Screen changes within 2 s of a resize are the
-redraw for it and do not make the agent `working`.
+twice for the same turn. After a resize (an attach, the app's preview)
+the agent redraws for the new size, Codex for seconds: until its screen
+has been still for 1 s (at most 10 s), nothing on it counts as work and
+the state stays as it was; only a question shows.
 `bird state`, `bird reply`, `bird get`, `wait --turn N`, and the `done`
 inbox entry and webhook all carry
 `"turn": {"id","kind","done","done_by","started_ms","done_ms"}` (inbox

@@ -1795,6 +1795,76 @@ fn done_only_ends_a_real_turn_once_and_restarts_stay_quiet() {
     mock.wait_event("exited", 1, Duration::from_secs(8));
 }
 
+/// A stand-in agent that, like Codex, redraws for seconds (3.5 s, in
+/// frames) whenever its terminal size changes, and otherwise draws `ctl`.
+fn slow_redraw_agent(guard: &Guard, name: &str, program: &str, idle: &str) -> PathBuf {
+    let dir = guard.base.join(format!("bin-{name}"));
+    fs::create_dir_all(&dir).unwrap();
+    let ctl = guard.base.join(format!("{name}.ctl"));
+    fs::write(&ctl, idle).unwrap();
+    let path = dir.join(program);
+    let script = format!(
+        "#!/bin/sh\nstty -echo\n( last=; size=$(stty size </dev/tty); while :; do now=$(stty size </dev/tty); if [ \"$now\" != \"$size\" ]; then size=$now; i=0; while [ $i -lt 14 ]; do printf '\\033[2J\\033[H~ reflow %s frame %s\\n%s' \"$size\" $i \"$(cat '{ctl}')\"; i=$((i+1)); sleep 0.25; done; last=; fi; s=$(cat '{ctl}'); if [ \"$s\" != \"$last\" ]; then printf '\\033[2J\\033[H%s' \"$s\"; last=$s; fi; sleep 0.1; done ) &\nwhile IFS= read -r line; do :; done\n",
+        ctl = ctl.display()
+    );
+    fs::write(&path, script).unwrap();
+    let _ = Command::new("/bin/chmod").args(["755"]).arg(&path).status();
+    must(guard.run(&["run", name, "--", path.to_str().unwrap()]));
+    ctl
+}
+
+const CODEX_IDLE: &str = "╭───────────────────────────────────────╮\n│ >_ OpenAI Codex (v0.130.0)            │\n╰───────────────────────────────────────╯\n\n› Ask Codex to do anything\n\n  gpt-5.5 high · 80% left · ~/herd";
+
+/// Scrolling the app's agent list previews each agent: its pane is resized
+/// and the agent redraws for the new size, for seconds with Codex. That is
+/// never `working`, for claude, codex, and grok alike; a real spinner
+/// afterwards still is.
+#[test]
+fn previewing_agents_never_shows_working_for_any_harness() {
+    let guard = Guard::new(None);
+    let agents = [("pc", "claude", CLAUDE_IDLE), ("px", "codex", CODEX_IDLE), ("pg", "grok", GROK_IDLE)];
+    let ctls: Vec<PathBuf> = agents.iter().map(|(n, p, idle)| slow_redraw_agent(&guard, n, p, idle)).collect();
+    for (n, p, _) in &agents {
+        let st = wait_state(&guard, n, "idle");
+        assert_eq!(st["agent"], *p, "{st}");
+    }
+    std::thread::sleep(Duration::from_secs(4));
+    let cursor = guard.zsh_json("events --json")["cursor"].as_str().unwrap().to_string();
+    // Scroll the list twice: each agent previewed in turn, at a new size.
+    let mut reflowed = std::collections::HashSet::new();
+    for (cols, rows) in [("100", "30"), ("132", "41")] {
+        for (n, _, _) in &agents {
+            let mut child = guard
+                .command()
+                .args(["attach", n, "--observe", "--cols", cols, "--rows", rows])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            if guard.zsh_json(&format!("read {n} --json")).to_string().contains("~ reflow") {
+                reflowed.insert(n.to_string());
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    // Long enough for every redraw to finish and settle.
+    std::thread::sleep(Duration::from_secs(7));
+    let after = guard.zsh_json(&format!("events --since {cursor} --json"));
+    let busy: Vec<&Value> = after["events"].as_array().unwrap().iter().filter(|e| e["to"] != "idle").collect();
+    assert!(busy.is_empty(), "a preview redraw is not work: {after}");
+    assert_eq!(reflowed.len(), 3, "every agent redrew for its preview: {reflowed:?}");
+    // Real work still shows: each agent's own spinner line.
+    let spin = ["✻ Thinking… (3s · esc to interrupt)", "• Working (3s • esc to interrupt)", "⠋ Thinking… esc to interrupt"];
+    for (((n, _, idle), ctl), line) in agents.iter().zip(&ctls).zip(spin) {
+        fs::write(ctl, format!("{line}\n{idle}")).unwrap();
+        wait_state(&guard, n, "working");
+    }
+}
+
 /// Several bots: routes by pane name (the url as fallback), a read cursor
 /// per bot, claims that refuse other bots' input, and the input guards.
 #[test]
