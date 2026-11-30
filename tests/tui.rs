@@ -649,3 +649,25 @@ fn rendered_attach_draws_under_a_top_bar_and_follows_the_panes_modes() {
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
 }
+
+#[test]
+fn mouse_is_off_by_default_and_clicks_tabs_when_on() {
+    let env = Env::new(true);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    assert!(!t.vt.mode(1000) && !t.vt.mode(1006), "mouse reporting is off by default");
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+
+    ok(&env.bird(&["config", "tui.mouse", "on"]));
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    assert!(t.vt.mode(1000) && t.vt.mode(1006), "mouse reporting on");
+    let top = t.vt.screen_lines()[0].clone();
+    let x = top.find("Commands").map(|b| top[..b].chars().count()).unwrap() + 1;
+    t.send(format!("\x1b[<0;{x};1M\x1b[<0;{x};1m").as_bytes());
+    assert!(t.wait_for("▸ Commands", 3), "{}", t.screen());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+    assert!(!t.vt.mode(1000) && !t.vt.mode(1006), "mouse reporting off after quit");
+}

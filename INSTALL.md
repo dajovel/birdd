@@ -173,6 +173,10 @@ bird remove install-check
 
 **Verify**: the `grep` prints `bird-ok`.
 
+The person can now open the app by typing `birdd` in their terminal (or
+`bird tui`); `q` quits it and stops nothing. An agent following this guide
+does not open it: it needs an interactive terminal.
+
 ## 8. Optional: start birdd at login (launchd)
 
 Only when the user asks for it. This writes a LaunchAgent that runs
