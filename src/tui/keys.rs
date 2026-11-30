@@ -159,7 +159,7 @@ impl Panel {
             }
         }
         let hy = r.y + r.h.saturating_sub(2);
-        let hint = if self.filter.is_empty() { "↑↓ move · Enter run · type to filter · ? close" } else { "↑↓ move · Enter run · ⌫ edit · ? close" };
+        let hint = if self.filter.is_empty() { "↑↓ Enter · type to filter · ? close" } else { "↑↓ Enter · ⌫ edit · ? close" };
         let hint = if ascii { hint.replace("↑↓", "up/down").replace('·', "|").replace('⌫', "bksp") } else { hint.to_string() };
         buf.put(r.x + 2, hy, &ui::clip(&hint, iw.saturating_sub(2) as usize), Style::new(theme::DIM, theme::SURFACE), iw.saturating_sub(2));
         None
