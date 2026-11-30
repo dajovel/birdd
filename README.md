@@ -120,7 +120,7 @@ A state file remembers each pane's name, id, launch argv and cwd, completion mar
 
 ## Environment
 
-Pane processes are started from an argv list. Bird does not pass the command through a shell. The child environment is an allowlist (`HOME`, `USER`, `LOGNAME`, `PATH`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `LC_MESSAGES`, `TMPDIR`, `TZ`) plus `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=bird`, `BIRD_INSTANCE_ID`, and `BIRD_SOCKET`. Host terminal identifiers are not copied.
+Pane processes are started from an argv list. Bird does not pass the command through a shell. The child environment is an allowlist (`HOME`, `USER`, `LOGNAME`, `PATH`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `LC_MESSAGES`, `TMPDIR`, `TZ`) plus `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=bird`, `BIRD_INSTANCE_ID`, `BIRD_SOCKET`, and `BIRD_PANE` (the pane's stable id, for `bird rename --self`). Host terminal identifiers are not copied.
 
 The default screen is 120 columns by 40 rows. Scrollback keeps 2,000 rows or about 3 MiB per pane, whichever is reached first.
 

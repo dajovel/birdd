@@ -584,6 +584,7 @@ fn dispatch(server: &Arc<Server>, line: &str, peer: Option<i32>) -> (Value, bool
         "pane.stop" => stop_method(server, &params),
         "pane.seen" => seen_pane(server, &params),
         "pane.seen_all" => Ok(seen_all(server)),
+        "pane.rename" if params.get("self") == Some(&Value::Bool(true)) => rename_self(server, &params, peer),
         "pane.rename" => rename_pane(server, &params),
         "pane.remove" => remove_pane(server, &params),
         "pane.restart" => restart_method(server, &params, false),
@@ -703,7 +704,15 @@ fn launch(
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     let socket = server.socket.to_string_lossy().into_owned();
-    let env = pty::build_child_env(&pairs, &server.instance, &socket);
+    let mut env = pty::build_child_env(&pairs, &server.instance, &socket);
+    // The pane's stable id, so an agent can name its own pane
+    // (`bird rename --self`). Decided here so the child sees it.
+    let planned_id = lock_memory(&server.memory)
+        .get(name)
+        .map(|rec| rec.id.clone())
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(new_pane_id);
+    env.push(("BIRD_PANE".to_string(), planned_id.clone()));
     let pty = match pty::spawn(&run_argv, Path::new(cwd), &env) {
         Ok(pty) => pty,
         Err(err) => {
@@ -714,7 +723,7 @@ fn launch(
         }
     };
     let session = if resumed { resume_session } else { None };
-    let pane = install_pane(server, name, cwd, argv, &run_argv, pty, session)?;
+    let pane = install_pane(server, name, cwd, argv, &run_argv, pty, session, planned_id)?;
     Ok((pane, resumed))
 }
 
@@ -738,6 +747,7 @@ fn install_pane(
     run_argv: &[String],
     pty: Pty,
     session: Option<&str>,
+    planned_id: String,
 ) -> Result<Arc<Pane>, BirdError> {
     let writer = pty.master.try_clone().map_err(|_| {
         let _ = pty::kill_ladder(pty.pid);
@@ -754,7 +764,7 @@ fn install_pane(
         let id = rec
             .map(|rec| rec.id.clone())
             .filter(|id| !id.is_empty())
-            .unwrap_or_else(new_pane_id);
+            .unwrap_or(planned_id);
         (restore_status(rec, pty.pid, start_sec), id)
     };
     if status.cwd.is_empty() {
@@ -2058,6 +2068,32 @@ fn remember_pane(server: &Arc<Server>, pane: &Pane) {
     if let Some(dir) = &server.data_dir {
         let _ = persist::store(dir, &snapshot);
     }
+}
+
+/// `pane.rename {"self": true, "new_name", "pane_id"?}`: rename the pane the
+/// caller runs in, found from the connecting process's ancestors (as for
+/// `notify.send`). Refused with `not_in_pane` outside a pane, or when
+/// `pane_id` (the caller's `BIRD_PANE`) names another pane.
+fn rename_self(server: &Arc<Server>, params: &Value, peer: Option<i32>) -> Result<Value, BirdError> {
+    let new = required_str(params, "new_name")?;
+    let ancestors = peer.map(ancestry::ancestors).unwrap_or_default();
+    let pane = find_live(server, &ancestors, "")
+        .ok_or_else(|| BirdError::new(code::NOT_IN_PANE, "not running inside a Bird pane"))?;
+    if let Some(want) = params.get("pane_id").and_then(Value::as_str).filter(|v| !v.is_empty()) {
+        if want != pane.id {
+            return Err(BirdError::new(code::NOT_IN_PANE, "BIRD_PANE names another pane"));
+        }
+    }
+    let old = pane.name();
+    if old == new {
+        let meta = lock_meta(&pane.meta);
+        let mut body = status_fields(&old, &meta);
+        body["old_name"] = json!(old);
+        return Ok(body);
+    }
+    let mut p = json!({"name": old, "new_name": new});
+    p["self"] = json!(true);
+    rename_pane(server, &p)
 }
 
 fn rename_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {

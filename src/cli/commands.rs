@@ -339,9 +339,9 @@ pub(super) static COMMANDS: &[CommandDef] = &[
     CommandDef {
         name: "rename",
         aliases: &[],
-        usage: &["rename <old> <new>"],
-        purpose: "Rename a live or remembered pane. Only when the user asked.",
-        args: &[("<old>", "current name"), ("<new>", "new name")],
+        usage: &["rename <old> <new>", "rename --self <new>"],
+        purpose: "Rename a live or remembered pane. Another pane only when the user asked; --self (inside a Bird pane) renames your own pane and needs no question: keep it current with your task.",
+        args: &[("<old>", "current name"), ("<new>", "new name: [A-Za-z0-9._-], 1 to 64, not starting with -"), ("--self", "the pane this command runs in (refused with not_in_pane elsewhere)")],
         output: "the pane state",
         example: "bird rename api api-2 --json",
         ask_first: true,
@@ -522,7 +522,7 @@ pub(super) fn help_json() -> Value {
         "about": "Headless agent panes on this Mac. One-shot commands; add --json for one line of compact JSON.",
         "errors": {
             "shape": "{\"error\":{\"code\",\"message\"}} with exit status 1",
-            "codes": ["busy", "waiting", "not_waiting", "not_found", "disabled", "unavailable", "invalid_request", "timeout", "harness_disabled", "name_taken", "invalid_name"],
+            "codes": ["busy", "waiting", "not_waiting", "not_found", "disabled", "unavailable", "invalid_request", "timeout", "harness_disabled", "name_taken", "invalid_name", "not_in_pane"],
         },
         "durations": "500ms, 25s, 2m; a bare number is seconds",
         "bot_flow": [

@@ -45,4 +45,6 @@ pub mod code {
     pub const NOT_WAITING: &str = "not_waiting";
     /// `bird new` with a harness that is disabled.
     pub const HARNESS_DISABLED: &str = "harness_disabled";
+    /// `bird rename --self` outside a Bird pane.
+    pub const NOT_IN_PANE: &str = "not_in_pane";
 }
