@@ -1165,8 +1165,8 @@ fn daemon_dot_and_a_new_agent_without_a_model() {
 }
 
 /// Waiting panes: a diamond and an amber border (amber even when focused;
-/// focus shows as the bold name), the footer names the next one, and
-/// Ctrl-] a cycles the focus through them.
+/// focus shows as the bold name), no waiting hint in the bottom border,
+/// and Ctrl-] a cycles the focus through them.
 #[test]
 fn waiting_panes_are_amber_and_ctrl_bracket_a_cycles_through_them() {
     let env = Env::new(true);
@@ -1191,12 +1191,12 @@ fn waiting_panes_are_amber_and_ctrl_bracket_a_cycles_through_them() {
     fs::write(env.base.join("cfg/bird/tui-layout.json"), layout).unwrap();
     let mut t = Term::spawn(&env, &[BIRDD]);
     assert!(t.wait_panes(3, 8), "{}", t.screen());
-    // The footer: the first-run hint, then the next waiting pane (q1 after i1).
+    // Wait until both waiting panes show their diamond.
     let end = Instant::now() + Duration::from_secs(12);
-    while !(t.screen().contains("q1 is waiting") || t.screen().contains("Ctrl-] then")) && Instant::now() < end {
+    while !(t.screen().contains("◆ q1 ") && t.screen().contains("◆ q2 ")) && Instant::now() < end {
         t.pump(200);
     }
-    assert!(t.screen().contains("q1 is waiting") || t.screen().contains("Ctrl-] then"), "{}", t.screen());
+    assert!(t.screen().contains("◆ q1 ") && t.screen().contains("◆ q2 "), "{}", t.screen());
     // The title row of each pane, and its first cell's colour.
     let title = |t: &Term, name: &str| -> (usize, usize) {
         for r in 0..40 {
@@ -1225,16 +1225,22 @@ fn waiting_panes_are_amber_and_ctrl_bracket_a_cycles_through_them() {
             assert_eq!(t.vt.cell(r, c).bold, n == focus, "{n}: bold only when focused: {}", t.screen());
         }
     };
-    // Any key ends the first-run hint; the footer then names the next waiting pane.
+    // Two panes wait: no waiting hint anywhere, only the amber borders;
+    // the bottom-right border has only the key list's key.
+    check(&t, "i1");
+    let no_hint = |t: &Term| {
+        assert!(!t.screen().contains("is waiting") && !t.screen().contains("jump"), "{}", t.screen());
+        assert!(steady_keys(&t.vt.screen_lines()[39]), "{}", t.screen());
+    };
+    // Ctrl-] a still cycles through the waiting panes (q1, q2, q1).
     t.send(b"\x1da");
     t.pump(600);
     check(&t, "q1");
-    let footer = t.vt.screen_lines()[39].clone();
-    assert!(footer.contains("◆ q2 is waiting  Ctrl-] a jump"), "{footer:?}");
+    no_hint(&t);
     t.send(b"\x1da");
     t.pump(600);
     check(&t, "q2");
-    assert!(t.vt.screen_lines()[39].contains("◆ q1 is waiting  Ctrl-] a jump"), "{}", t.screen());
+    no_hint(&t);
     t.send(b"\x1da");
     t.pump(600);
     check(&t, "q1");

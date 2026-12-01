@@ -1280,12 +1280,12 @@ impl Workspace {
     }
 
     /// The bottom border of the bottom-right pane: LEADER while the leader
-    /// is pending, else a note, else the first-run hint, else the next
-    /// waiting pane and `Ctrl-] ?`. Right-aligned, ending in `─╯`. The
-    /// steady status stays inside this pane's border (the waiting hint goes
-    /// first when both do not fit); LEADER, a note, or the first-run hint
-    /// may run left along the bottom row so it can be read whole.
-    fn draw_status(&self, buf: &mut Buffer, app: &App, r: Rect, edge: Style, ascii: bool) {
+    /// is pending, else a note, else the first-run hint, else only
+    /// `Ctrl-] ? keys` (no waiting hint: the amber borders show which panes
+    /// wait). Right-aligned, ending in `─╯`. The keys stay inside this
+    /// pane's border; LEADER, a note, or the first-run hint may run left
+    /// along the bottom row so it can be read whole.
+    fn draw_status(&self, buf: &mut Buffer, app: &App, r: Rect, _edge: Style, _ascii: bool) {
         if r.w < 6 || r.h < 2 {
             return;
         }
@@ -1303,23 +1303,11 @@ impl Workspace {
         } else if self.hint.is_some() {
             (vec![(format!(" {} ", FIRST_HINT.replace("Ctrl-]", lname)), st(theme::TEXT2))], wide)
         } else {
+            // Only the key list's key: the amber borders show which panes
+            // wait, and leader a jumps to the next one.
             let keys = vec![(format!(" {lname} ?"), st(theme::TEXT).bold()), (" keys ".to_string(), st(theme::DIM))];
-            let waiting = |n: &str| waiting_on(app, n);
-            let wait = next_waiting(&self.layout.leaves(), &self.layout.focus, &waiting).map(|n| {
-                let g = theme::State::Waiting.glyph(ascii);
-                vec![(format!(" {g} {n} is waiting  "), st(theme::WAITING)), (format!("{lname} a"), st(theme::TEXT).bold()), (" jump ".to_string(), st(theme::DIM))]
-            });
-            let h = theme::lines(ascii).h.to_string();
-            let mut options = Vec::new();
-            if let Some(wait) = &wait {
-                let mut both = wait.clone();
-                both.push((h.repeat(2), edge));
-                both.extend(keys.clone());
-                options.push(both);
-                options.push(wait.clone());
-            }
-            options.push(keys);
-            (options.into_iter().find(|o| segs_width(o) <= own).unwrap_or_default(), own)
+            let fits = segs_width(&keys) <= own;
+            (if fits { keys } else { Vec::new() }, own)
         };
         if segs.is_empty() || room == 0 {
             return;
@@ -2127,16 +2115,26 @@ mod tests {
     /// The waiting hint, a note, the first-run hint, and LEADER all show in
     /// the bottom-right pane's bottom border; never in a row of their own.
     #[test]
-    fn waiting_hint_notes_and_leader_are_in_the_border() {
+    fn keys_notes_and_leader_are_in_the_border_and_no_waiting_hint() {
         let grid = layouts().pop().unwrap().1;
+        // No waiting hint in the border, with 0, 1, or 2 panes waiting
+        // (and the focused one waiting); waiting panes keep amber borders.
+        for waiting in [&[][..], &["b"], &["b", "c"], &["a", "d"]] {
+            let (ws, app) = ws_app(grid.clone(), 166, 46, waiting);
+            let (buf, _) = ws.draw(&app, false);
+            let screen: Vec<String> = (0..46).map(|y| buf.row_text(y)).collect();
+            let bottom = &screen[45];
+            assert!(bottom.starts_with("╰") && bottom.ends_with("─ Ctrl-] ? keys ─╯"), "{waiting:?}: {bottom:?}");
+            assert_eq!(bottom.matches("Ctrl-]").count(), 1, "{bottom:?}");
+            assert!(!screen.iter().any(|l| l.contains("is waiting") || l.contains("jump") || l.contains('◆') && !l.contains("╭")), "{waiting:?}: {screen:#?}");
+            for (n, r) in ws.layout.rects(ws.area()) {
+                let fg = buf.get(r.x, r.y + 1).unwrap().style.fg;
+                assert_eq!(fg == theme::WAITING, waiting.contains(&n.as_str()), "{waiting:?}: {n}'s border");
+            }
+        }
         let (mut ws, app) = ws_app(grid, 166, 46, &["b"]);
         let last = |ws: &Workspace| ws.draw(&app, false).0.row_text(45);
-        let row = last(&ws);
-        assert!(row.starts_with("╰") && row.ends_with(" ◆ b is waiting  Ctrl-] a jump ── Ctrl-] ? keys ─╯"), "{row:?}");
-        let (buf, _) = ws.draw(&app, false);
-        let x = row.find('◆').map(|b| row[..b].chars().count()).unwrap() as u16;
-        assert_eq!(buf.get(x, 45).unwrap().style.fg, theme::WAITING);
-        // A note takes the place of both, then goes.
+        // A note takes the place of the keys, then goes.
         ws.say("no pane is waiting", false);
         let row = last(&ws);
         assert!(row.ends_with(" no pane is waiting ─╯") && !row.contains("keys"), "{row:?}");
@@ -2157,10 +2155,10 @@ mod tests {
         let row = last(&ws);
         assert!(row.contains("LEADER: s split") && row.ends_with("? keys ─╯"), "{row:?}");
         ws.pending = false;
-        // Narrow: the waiting hint goes first, then the keys alone.
+        // Narrow, with a pane waiting: still only the keys.
         let (ws, app) = ws_app(layouts().pop().unwrap().1, 80, 24, &["b"]);
         let row = ws.draw(&app, false).0.row_text(23);
-        assert!(row.ends_with(" ◆ b is waiting  Ctrl-] a jump ─╯") && !row.contains("keys"), "{row:?}");
+        assert!(row.ends_with("─ Ctrl-] ? keys ─╯") && !row.contains("waiting"), "{row:?}");
         // One pane: birdd and the keys on the same pane.
         let (ws, app) = ws_app(Layout::single("a"), 120, 40, &[]);
         let (buf, _) = ws.draw(&app, false);
@@ -2169,7 +2167,7 @@ mod tests {
         let (ws, app) = ws_app(layouts().pop().unwrap().1, 166, 46, &["b"]);
         let (buf, _) = ws.draw(&app, true);
         assert!(buf.row_text(0).starts_with("+- birdd * - o a "), "{}", buf.row_text(0));
-        assert!(buf.row_text(45).ends_with(" ! b is waiting  Ctrl-] a jump -- Ctrl-] ? keys -+"), "{}", buf.row_text(45));
+        assert!(buf.row_text(45).ends_with("- Ctrl-] ? keys -+") && !buf.row_text(45).contains('!'), "{}", buf.row_text(45));
     }
 
     /// The pane menu: Split right, Split down, Swap agent, Close pane; no
@@ -2204,10 +2202,10 @@ mod tests {
         let (mut ws, mut app) = ws_app(grid, 166, 46, &["b"]);
         let screen = |ws: &Workspace, app: &App| -> String { let (buf, _) = ws.draw(app, false); (0..46).map(|y| buf.row_text(y)).collect::<Vec<_>>().join("\n") };
         // Default: Ctrl-].
-        assert!(screen(&ws, &app).contains("Ctrl-] a jump ── Ctrl-] ? keys ─╯"));
+        assert!(screen(&ws, &app).lines().last().unwrap().ends_with("─ Ctrl-] ? keys ─╯"));
         app.opts.leader = 0x02;
         let s = screen(&ws, &app);
-        assert!(s.lines().last().unwrap().ends_with(" ◆ b is waiting  Ctrl-b a jump ── Ctrl-b ? keys ─╯"), "{s}");
+        assert!(s.lines().last().unwrap().ends_with("─ Ctrl-b ? keys ─╯") && !s.contains("jump"), "{s}");
         ws.hint = Some(Instant::now());
         let s = screen(&ws, &app);
         assert!(s.contains("Ctrl-b then s split") && !s.contains("Ctrl-]"), "{s}");

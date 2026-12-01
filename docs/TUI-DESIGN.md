@@ -385,7 +385,7 @@ No header and no footer: every row goes to the panes. `birdd` and the
 daemon status lead the top border of the top-left pane
 (`╭─ birdd ● ─ ● name ───╮`; `╭─ birdd ● zoom ─ ...` while zoomed); the status line sits at the right end of the
 bottom border of the pane that owns the bottom-right corner
-(`──── ◆ NAME is waiting  Ctrl-] a jump ── Ctrl-] ? keys ─╯`), whatever
+(`──── Ctrl-] ? keys ─╯`), whatever
 the layout (1 to 4 panes, or zoomed). Each pane has a
 rounded border on all four corners (`#525252`, teal when focused), like a
 Neovim float with `border = "rounded"`, and its title in the top border:
@@ -400,9 +400,10 @@ No harness, model, or state word: the model can change mid-session. No
 filled title bar and no half blocks (macOS Terminal.app draws those from
 the font, with a notch). Panes sit next to each other with no blank cells:
 the borders of neighbours are in adjacent columns or rows. The status
-line shows only `Ctrl-] ? keys`; the key list has every binding. While a
-pane waits, `◆ NAME is waiting  Ctrl-] a jump` comes before it (when both
-do not fit in that pane's border, the waiting hint stays). The first time
+line shows only `Ctrl-] ? keys`; the key list has every binding. It never
+names a waiting pane: the amber borders show which panes wait (a hint on
+one pane naming another, and only one of several, misled), and `Ctrl-] a`
+jumps to the next one. The first time
 the split view opens (once per install: `tui-split-hint` next to the
 layout), the status line lists every split key for 8 s or until a key is
 pressed; right after `Ctrl-]` it shows the leader's keys in amber; a note
