@@ -194,6 +194,14 @@ pub fn rows(s: &Value, harnesses: &[Value]) -> Vec<Row> {
         &["config", "tui.attach", "passthrough"],
         &["On: the attached agent is drawn under a top bar that names it.", "Off: the whole terminal goes to the agent, exactly like bird attach."],
     ));
+    out.push(toggle(
+        "  Agents › state labels as words",
+        t["labels"] != "shapes",
+        false,
+        &["config", "tui.labels", "words"],
+        &["config", "tui.labels", "shapes"],
+        &["On: waiting, idle, done… beside each agent.", "Off: only the coloured shapes (◆ ● ○ ✓ ✕)."],
+    ));
     let leader = t["leader"].as_str().unwrap_or("C-]").to_string();
     out.push(value("  attach leader", leader.clone(), "tui.leader", leader, "C-] or C-^ or C-_", &["The key that starts leader commands while attached: leader d detaches."]));
     out
@@ -227,7 +235,7 @@ impl Settings {
     }
 
     pub fn footer() -> Vec<(&'static str, &'static str)> {
-        vec![("Space", "toggle"), ("Enter", "edit"), ("Tab", "next tab"), ("?", "keys")]
+        vec![("Space", "toggle"), ("Enter", "edit"), ("Tab", "birdd menu"), ("?", "keys")]
     }
 
     pub fn help() -> Vec<(&'static str, &'static str)> {
