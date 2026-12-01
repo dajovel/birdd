@@ -414,7 +414,7 @@ fn wait_activity(guard: &Guard, want: &str, limit: Duration) -> Value {
     got
 }
 
-/// David's checks, as faithful Claude Code screens.
+/// The user's checks, as faithful Claude Code screens.
 /// "count to 20 with sleep 0.5": working while it counts, idle once done.
 /// "count to 20 in the background": the agent is free (idle) while the
 /// shell keeps counting, with `background: true`, even though the footer
@@ -506,7 +506,7 @@ fn a_spinner_line_without_esc_to_interrupt_is_working() {
     must(guard.run(&["stop", "agent"]));
 }
 
-/// David's acceptance flow: "i need you to wait 10 seconds then ask me for
+/// The user's acceptance flow: "i need you to wait 10 seconds then ask me for
 /// permissions for something". Working while the background sleep runs
 /// (spinner, "1 shell" footer), waiting at the permission question, idle
 /// (with the background note) once Claude is done but a shell still runs.

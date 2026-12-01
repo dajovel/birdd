@@ -666,7 +666,7 @@ mod tests {
 
     #[test]
     fn a_spinner_verb_line_is_working_and_the_finished_line_is_not() {
-        // Exactly the two lines from David's screen (Claude Code 2.1.331, auto mode).
+        // Exactly the two lines from the user's screen (Claude Code 2.1.331, auto mode).
         let working = lines(&[
             "* Shenaniganing…",
             "  Tip: Use /voice for push-to-talk dictation",
