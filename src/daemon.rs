@@ -4074,7 +4074,7 @@ mod tests {
         at += STILL_FOR + STILL_FOR;
         assert_eq!(judge_screen(&mut meta, &spin("*"), 24, at), Some(Activity::Working));
         // A "Running in the background" line left in the transcript does
-        // not turn a spinning turn into idle (the regression David hit).
+        // not turn a spinning turn into idle (the regression the user hit).
         let mixed = vec![
             "⏺ Bash(sleep 10)".to_string(),
             "  ⎿  Running in the background (↓ to manage)".to_string(),
