@@ -45,6 +45,8 @@ pub enum Cmd {
     Close,
     Swap,
     Model,
+    /// Focus the next pane whose agent waits for an answer.
+    NextWaiting,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +133,7 @@ impl LeaderFilter {
                     b'x' => Leader::Cmd(Cmd::Close),
                     b'w' => Leader::Cmd(Cmd::Swap),
                     b'm' => Leader::Cmd(Cmd::Model),
+                    b'a' => Leader::Cmd(Cmd::NextWaiting),
                     x if x == self.leader => Leader::Send(vec![self.leader]),
                     _ => Leader::Unknown,
                 });
@@ -508,6 +511,7 @@ mod tests {
         assert_eq!(f.feed(b"\x1d\x1bOA"), vec![Leader::Cmd(Cmd::Focus(Arrow::Up))]);
         assert_eq!(f.feed(b"\x1d\x1b"), vec![Leader::Unknown], "a lone Escape after the leader sends nothing");
         assert_eq!(f.feed(b"\x1dz\x1dw\x1dm"), vec![Leader::Cmd(Cmd::Zoom), Leader::Cmd(Cmd::Swap), Leader::Cmd(Cmd::Model)]);
+        assert_eq!(f.feed(b"\x1da"), vec![Leader::Cmd(Cmd::NextWaiting)]);
         assert_eq!(f.feed(b"\x1d?"), vec![Leader::Help]);
     }
 

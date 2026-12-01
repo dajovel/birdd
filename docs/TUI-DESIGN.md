@@ -352,14 +352,25 @@ Up to four agents on screen at once (mockups: `docs/tui-mockup-splits-*.svg`).
 The tab bar says `split N/4` (`· zoom` while zoomed). Each pane has a
 rounded border on all four corners (`#525252`, teal when focused), like a
 Neovim float with `border = "rounded"`, and its title in the top border:
-`╭─ ● name ───╮`, a dot in the state's colour (working blue, waiting
-amber, idle grey-blue, done green, exited plum) and the agent name, bold
-when focused (`observe` when another client holds the writable attach).
+`╭─ ● name ───╮`: a shape per state, in the state's colour, so it reads
+without colour too (`●` working blue, `◆` waiting amber, `○` idle
+grey-blue, `✓` done green, `✕` exited plum; ASCII `* ! o + x`), and the
+agent name, bold when focused (`observe` when another client holds the
+writable attach; a long name is cut with `…` so `observe` always fits).
+A waiting pane's border is amber, even when focused (focus then shows as
+the bold name).
 No harness, model, or state word: the model can change mid-session. No
 filled title bar and no half blocks (macOS Terminal.app draws those from
 the font, with a notch). Panes sit next to each other with no blank cells:
 the borders of neighbours are in adjacent columns or rows. The footer
-shows only `Ctrl-] ? keys`; the key list has every binding. The Model
+shows only `Ctrl-] ? keys`; the key list has every binding. While a pane
+waits, its right end says `◆ NAME is waiting  Ctrl-] a jump`. The first
+time the split view opens (once per install: `tui-split-hint` next to the
+layout), the footer lists every split key for 8 s or until a key is
+pressed; right after `Ctrl-]` it shows the leader's keys in amber. The
+daemon status at the tab bar's right end is a shape too: `●` running
+(green), `✕` stopped (red), `↑` a newer birdd on disk (amber), `○`
+connecting (dim). The Model
 field in the new-pane form is optional: empty starts the agent on its own
 default (no `--model`). Typing goes to the focused pane.
 
@@ -370,6 +381,7 @@ default (no `--model`). Typing goes to the focused pane.
 | `Ctrl-]` then an arrow | focus the pane in that direction |
 | `Ctrl-]` then `z` | zoom the focused pane to the whole area / back |
 | `Ctrl-]` then `x` | close the pane; the agent keeps running (the last pane goes back to the app) |
+| `Ctrl-]` then `a` | focus the next waiting pane (wrapping; nothing waits: a note, the focus stays) |
 | `Ctrl-]` then `w` | swap another agent into this pane (the picker) |
 | `Ctrl-]` then `m` | change model: pick or type one, then confirm; runs `bird resume NAME --stop --model M` |
 | `Ctrl-]` then `n` / `p` | focus the next / previous pane |
@@ -508,11 +520,11 @@ socket. Helper threads only do blocking I/O and send messages over
   stderr, with the timeout.
 - **inbox**: re-read when an event arrives or every 5 s while the tab shows.
 
-The daemon's status is one dot at the tab bar's right end, no words:
-green running, red stopped, amber when a newer birdd is on disk, dim while
-connecting.
+The daemon's status is one shape at the tab bar's right end, no words:
+`●` running (green), `✕` stopped (red), `↑` a newer birdd on disk (amber),
+`○` connecting (dim); ASCII `* x ^ o`.
 
-If the socket goes away, the dot turns red and the TUI
+If the socket goes away, the status turns into a red ✕ and the TUI
 keeps the last list (dimmed); it never starts or restarts the daemon on its
 own (`bird status` rules). Config still works, since config is files.
 

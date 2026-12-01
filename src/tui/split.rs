@@ -35,6 +35,12 @@ use std::time::{Duration, Instant};
 /// At most this many panes.
 pub const MAX: usize = 4;
 pub const FILE: &str = "tui-layout.json";
+/// Saved once the first-run key hint has been shown (next to the layout).
+pub const HINT_FILE: &str = "tui-split-hint";
+/// How long the first-run key hint stays in the footer (a key ends it).
+const HINT_FOR: Duration = Duration::from_secs(8);
+/// The first-run footer: every split key, once per install.
+pub const FIRST_HINT: &str = "Ctrl-] then s split · ←↑↓→ focus · z zoom · x close · a next waiting · d back · ? all keys";
 const MIN_W: u16 = 16;
 const MIN_H: u16 = 6;
 
@@ -345,16 +351,49 @@ pub fn content(r: Rect) -> Rect {
     Rect::new(r.x + 1, r.y + 1, r.w.saturating_sub(2), r.h.saturating_sub(2))
 }
 
+/// Is this agent waiting for an answer?
+fn waiting_on(app: &App, name: &str) -> bool {
+    app.agents.panes.iter().any(|p| agents::name_of(p) == name && agents::state_of(p) == theme::State::Waiting)
+}
+
+/// The next waiting pane after the focused one, in layout order, wrapping
+/// around; the focused pane itself comes last. None when none waits.
+pub fn next_waiting(leaves: &[String], focus: &str, waiting: &dyn Fn(&str) -> bool) -> Option<String> {
+    let at = leaves.iter().position(|n| n == focus).unwrap_or(0);
+    (1..=leaves.len()).map(|i| &leaves[(at + i) % leaves.len()]).find(|n| waiting(n)).cloned()
+}
+
+/// The first-run key hint: true (and remembered) the first time only.
+pub fn first_hint() -> bool {
+    let Ok(dir) = crate::config::dir() else { return false };
+    if std::fs::symlink_metadata(dir.join(HINT_FILE)).is_ok() {
+        return false;
+    }
+    crate::config::write_private_file(HINT_FILE, b"shown\n").is_ok()
+}
+
+/// A pane's border colour: amber while its agent waits (even when
+/// focused: focus still shows as the bold name), teal when focused, grey.
+pub fn border_color(st: theme::State, focused: bool) -> Color {
+    if st == theme::State::Waiting {
+        theme::WAITING
+    } else if focused {
+        theme::FOCUS
+    } else {
+        theme::BORDER
+    }
+}
+
 /// A pane's frame: a rounded border on all four corners (teal when
 /// focused), like a Neovim float with `border = "rounded"`; the title sits
 /// in the top border (`╭─ ● name ───╮`), drawn by `draw_pane`. Only box
 /// drawing, no half blocks. Panes next to each other have their borders in
 /// adjacent columns (or rows): no blank cells between them.
-pub fn draw_frame(buf: &mut Buffer, r: Rect, focused: bool, ascii: bool) {
+pub fn draw_frame(buf: &mut Buffer, r: Rect, color: Color, ascii: bool) {
     if r.w < 2 || r.h < 2 {
         return;
     }
-    let border = Style::new(if focused { theme::FOCUS } else { theme::BORDER }, theme::SURFACE);
+    let border = Style::new(color, theme::SURFACE);
     let (x0, y0, x1, y1) = (r.x, r.y, r.right() - 1, r.bottom() - 1);
     let (v, h, tl, tr, bl, br) = if ascii { ('|', '-', '+', '+', '+', '+') } else { ('│', '─', '╭', '╮', '╰', '╯') };
     for y in y0 + 1..y1 {
@@ -371,14 +410,32 @@ pub fn draw_frame(buf: &mut Buffer, r: Rect, focused: bool, ascii: bool) {
     buf.set(x1, y1, br, border);
 }
 
+/// The whole title in the top border, at most `room` columns: ` ● name `,
+/// with `  observe` when observing. A long name is cut with `…` so that
+/// `observe` always fits.
+pub fn title_line(name: &str, st: theme::State, gone: bool, focused: bool, observe: bool, room: u16, ascii: bool) -> Vec<(String, Style)> {
+    let bg = theme::SURFACE;
+    let tail = if observe { "  observe" } else { "" };
+    // " ● " before the name, the tail and one space after it.
+    let fixed = 3 + tail.len() + 1;
+    let max = (room as usize).saturating_sub(fixed).max(1);
+    let shown = ui::clip(name, max);
+    let mut segs = title_segs(&shown, st, gone, focused, bg, ascii);
+    if observe {
+        segs.push((tail.into(), Style::new(theme::WAITING, bg)));
+    }
+    segs.push((" ".into(), Style::new(theme::TEXT, bg)));
+    segs
+}
+
 /// The title bar's text: the state dot in the state's colour, then the
 /// agent name (bold when focused). No harness, model, or state word: the
 /// model can change mid-session, and the colour says the state.
 pub fn title_segs(name: &str, st: theme::State, gone: bool, focused: bool, bg: Color, ascii: bool) -> Vec<(String, Style)> {
-    let dot = if ascii { "*" } else { "●" };
-    let color = if gone { theme::DIM } else { st.color() };
+    let (dot, color) = if gone { (theme::State::Unknown.glyph(ascii), theme::DIM) } else { (st.glyph(ascii), st.color()) };
+    let dot = dot.to_string();
     let name_style = if focused { Style::new(theme::TEXT, bg).bold() } else { Style::new(theme::TEXT2, bg) };
-    vec![(" ".into(), Style::new(theme::TEXT, bg)), (dot.into(), Style::new(color, bg)), (" ".into(), Style::new(theme::TEXT, bg)), (name.to_string(), name_style)]
+    vec![(" ".into(), Style::new(theme::TEXT, bg)), (dot, Style::new(color, bg)), (" ".into(), Style::new(theme::TEXT, bg)), (name.to_string(), name_style)]
 }
 
 // Connections ---------------------------------------------------------------
@@ -482,6 +539,7 @@ pub enum Act {
     Detach,
     Menu,
     Keys,
+    NextWaiting,
 }
 
 /// The pane menu's rows: (glyph, label, key shown, action).
@@ -500,6 +558,7 @@ pub fn key_rows(lname: &str) -> Vec<(String, &'static str, Option<Act>)> {
         (format!("{lname} ←↑↓→"), "move focus to the next pane", Some(Act::Focus(Arrow::Right))),
         (format!("{lname} z"), "zoom this pane / back", Some(Act::Zoom)),
         (format!("{lname} x"), "close pane (the agent keeps running)", Some(Act::Close)),
+        (format!("{lname} a"), "jump to the next waiting pane", Some(Act::NextWaiting)),
         (format!("{lname} w"), "swap in another agent", Some(Act::Swap)),
         (format!("{lname} m"), "change model (asks: restarts)", Some(Act::Model)),
         (format!("{lname} d"), "detach: back to the agent list", Some(Act::Detach)),
@@ -589,6 +648,8 @@ pub struct Workspace {
     pub drag: Option<Vec<bool>>,
     /// Agents just started here, not in the app's list yet: kept a while.
     pub fresh: Vec<(String, Instant)>,
+    /// The first-run key hint in the footer, until then (a key ends it).
+    pub hint: Option<Instant>,
 }
 
 pub enum End {
@@ -598,7 +659,7 @@ pub enum End {
 
 impl Workspace {
     pub fn new(layout: Layout, w: u16, h: u16) -> Self {
-        Self { layout, conns: HashMap::new(), overlay: None, note: None, pending: false, w, h, drag: None, fresh: Vec::new() }
+        Self { layout, conns: HashMap::new(), overlay: None, note: None, pending: false, w, h, drag: None, fresh: Vec::new(), hint: None }
     }
 
     pub fn area(&self) -> Rect {
@@ -654,6 +715,17 @@ impl Workspace {
             }
             Act::Detach => return Some(End::Detached),
             Act::Keys => self.overlay = Some(Overlay::Keys { sel: 0 }),
+            Act::NextWaiting => {
+                let waiting = |n: &str| waiting_on(app, n);
+                match next_waiting(&self.layout.leaves(), &self.layout.focus, &waiting) {
+                    Some(n) if n != self.layout.focus => {
+                        self.layout.focus = n;
+                        self.changed();
+                    }
+                    Some(_) => {}
+                    None => self.say("no pane is waiting", false),
+                }
+            }
         }
         None
     }
@@ -1058,16 +1130,12 @@ pub fn draw_pane(buf: &mut Buffer, r: Rect, name: &str, p: Option<&Value>, conn:
     if r.w < 4 || r.h < 4 {
         return;
     }
-    let bg = theme::SURFACE;
-    draw_frame(buf, r, focused, ascii);
+    let st = p.map(agents::state_of).unwrap_or(theme::State::Unknown);
+    draw_frame(buf, r, border_color(st, focused), ascii);
     // The title in the top border: `╭─ ● name ───╮`.
     let tr = Rect::new(r.x + 2, r.y, r.w.saturating_sub(4), 1);
-    let st = p.map(agents::state_of).unwrap_or(theme::State::Unknown);
-    let mut segs = title_segs(name, st, p.is_none(), focused, bg, ascii);
-    if conn.is_some_and(|c| c.stream.is_some() && !c.write) {
-        segs.push(("  observe".into(), Style::new(theme::WAITING, bg)));
-    }
-    segs.push((" ".into(), Style::new(theme::TEXT, bg)));
+    let observe = conn.is_some_and(|c| c.stream.is_some() && !c.write);
+    let segs = title_line(name, st, p.is_none(), focused, observe, tr.w, ascii);
     put_segs(buf, tr.x, tr.y, tr.w, &segs);
     let inner = content(r);
     match conn {
@@ -1157,15 +1225,33 @@ impl Workspace {
         let lname = "Ctrl-]";
         if self.pending {
             buf.fill(Rect::new(0, y, w, 1), theme::bar());
-            let text = " LEADER: s split · ←↑↓→ focus · z zoom · x close pane · w swap · m model · d back · ? keys";
+            let text = " LEADER: s split · ←↑↓→ focus · z zoom · x close pane · a next waiting · w swap · m model · d back · ? keys";
             buf.put(0, y, &ui::clip(text, w as usize), Style::new(theme::WAITING, theme::BAR).bold(), w);
         } else if let Some((t, err, _)) = &self.note {
             buf.fill(Rect::new(0, y, w, 1), theme::bar());
             let st = if *err { Style::new(theme::ERROR, theme::BAR).bold() } else { theme::bar() };
             buf.put(1, y, &ui::clip(t, w as usize - 2), st, w - 2);
+        } else if self.hint.is_some() {
+            // First run: every split key, once.
+            buf.fill(Rect::new(0, y, w, 1), theme::bar());
+            buf.put(1, y, &ui::clip(FIRST_HINT, w as usize - 2), theme::bar(), w - 2);
         } else {
             // Only the key list's key; the list itself has every binding.
             ui::footer(&mut buf, y, &[(&format!("{lname} ?"), "keys")], &[]);
+            // While a pane waits: which one, and the key that jumps there.
+            let waiting = |n: &str| waiting_on(app, n);
+            if let Some(n) = next_waiting(&self.layout.leaves(), &self.layout.focus, &waiting) {
+                let g = theme::State::Waiting.glyph(ascii);
+                let text = format!("{g} {n} is waiting  ");
+                let (key, word) = (format!("{lname} a"), " jump");
+                let need = crate::width::str_width(&text) + crate::width::str_width(&key) + word.len() + 1;
+                if (w as usize) > need + 16 {
+                    let mut x = w - need as u16;
+                    x += buf.put(x, y, &text, Style::new(theme::WAITING, theme::BAR), w - x);
+                    x += buf.put(x, y, &key, theme::bar_key(), w - x);
+                    buf.put(x, y, word, theme::bar_dim(), w - x);
+                }
+            }
         }
         if let Some(ov) = &self.overlay {
             cursor = self.draw_overlay(&mut buf, app, ov, ascii);
@@ -1366,6 +1452,9 @@ pub fn run(app: &mut App, rx: &Receiver<data::Msg>, wake: i32, layout: Layout, m
     let (w, h) = term::size();
     let mut ws = Workspace::new(layout, w, h);
     save(&ws.layout, true);
+    if first_hint() {
+        ws.hint = Some(Instant::now() + HINT_FOR);
+    }
     if menu {
         ws.act(app, Act::Menu);
     }
@@ -1441,6 +1530,10 @@ pub fn run(app: &mut App, rx: &Receiver<data::Msg>, wake: i32, layout: Layout, m
             ws.note = None;
             dirty = true;
         }
+        if ws.hint.is_some_and(|t| Instant::now() >= t) {
+            ws.hint = None;
+            dirty = true;
+        }
         let since = last.elapsed();
         if dirty && since >= Duration::from_millis(33) {
             let (frame, cursor) = ws.draw(app, ascii);
@@ -1498,6 +1591,8 @@ pub fn run(app: &mut App, rx: &Receiver<data::Msg>, wake: i32, layout: Layout, m
                 Err(_) => continue,
             };
             dirty = true;
+            // Any key (or click) ends the first-run hint.
+            ws.hint = None;
             let (bytes, events) = if mouse { take_mouse(&buf[..n]) } else { (buf[..n].to_vec(), Vec::new()) };
             for m in events {
                 ws.mouse(app, m);
@@ -1549,6 +1644,7 @@ pub fn run(app: &mut App, rx: &Receiver<data::Msg>, wake: i32, layout: Layout, m
                             Cmd::Close => Act::Close,
                             Cmd::Swap => Act::Swap,
                             Cmd::Model => Act::Model,
+                            Cmd::NextWaiting => Act::NextWaiting,
                         };
                         out = ws.act(app, a);
                     }
@@ -1632,7 +1728,7 @@ mod tests {
                     // The title is in the top border (`╭─ ● name ───╮`): no
                     // filled bar, no half blocks.
                     assert_eq!(ch(a.x + 1, a.y), '─', "{at}");
-                    assert!(buf.row_text(a.y)[..].contains(&format!("─ ● {} ─", ["a", "b", "c", "d"].iter().find(|n| rects.iter().any(|(m, r)| m == *n && r == a)).unwrap())), "{at}");
+                    assert!(buf.row_text(a.y)[..].contains(&format!("─ · {} ─", ["a", "b", "c", "d"].iter().find(|n| rects.iter().any(|(m, r)| m == *n && r == a)).unwrap())), "{at}");
                     for x in a.x..a.right() {
                         assert!(!('\u{2580}'..='\u{259f}').contains(&ch(x, a.y)), "{at}: half block at {x}");
                         assert_eq!(buf.get(x, a.y).unwrap().style.bg, theme::SURFACE, "{at}: no filled title bar at {x}");
@@ -1677,43 +1773,115 @@ mod tests {
         assert_eq!((ch(2, 1), ch(31, 1), ch(2, 8), ch(31, 8)), ('╭', '╮', '╰', '╯'));
     }
 
+    fn pane_json(activity: &str, lifecycle: &str) -> Value {
+        serde_json::json!({"name": "codex-rating", "agent": "codex", "harness": "codex", "model": "gpt-5.5", "lifecycle": lifecycle, "activity": activity})
+    }
+
+    /// Each state has its own shape in the border title (and its colour),
+    /// in Unicode and in ASCII; nothing else is in the title row.
     #[test]
-    fn title_bar_is_the_state_dot_and_the_name_only() {
+    fn title_is_a_shape_per_state_and_the_name_only() {
         use theme::State;
-        for st in [State::Working, State::Waiting, State::Idle, State::Done, State::Exited, State::Unknown] {
-            for focused in [false, true] {
-                let bg = if focused { theme::TITLE_FOCUS } else { theme::DIALOG };
-                let segs = title_segs("codex-rating", st, false, focused, bg, false);
-                let text: String = segs.iter().map(|(t, _)| t.as_str()).collect();
-                assert_eq!(text, " ● codex-rating", "{st:?}");
-                assert_eq!(segs[1].1.fg, st.color(), "the dot has the state's colour: {st:?}");
-                assert_eq!(segs[3].1.bold, focused, "the name is bold only when focused");
+        let cases = [
+            ("working", "running", State::Working, '●', '*'),
+            ("blocked", "running", State::Waiting, '◆', '!'),
+            ("idle", "running", State::Idle, '○', 'o'),
+            ("done", "running", State::Done, '✓', '+'),
+            ("idle", "exited", State::Exited, '✕', 'x'),
+        ];
+        let mut seen = Vec::new();
+        for (activity, lifecycle, st, glyph, ascii_glyph) in cases {
+            let p = pane_json(activity, lifecycle);
+            assert_eq!(agents::state_of(&p), st, "{activity}/{lifecycle}");
+            for (ascii, g) in [(false, glyph), (true, ascii_glyph)] {
+                let mut buf = Buffer::new(60, 10, theme::base());
+                draw_pane(&mut buf, Rect::new(0, 0, 60, 10), "codex-rating", Some(&p), None, false, false, ascii);
+                let row = buf.row_text(0);
+                let (tl, h, tr) = if ascii { ('+', '-', '+') } else { ('╭', '─', '╮') };
+                assert_eq!(row, format!("{tl}{h} {g} codex-rating {}{tr}", h.to_string().repeat(41)), "{st:?} ascii={ascii}");
+                assert_eq!(buf.get(3, 0).unwrap().style.fg, st.color(), "{st:?}: the shape has the state's colour");
+                if !ascii {
+                    seen.push(g);
+                }
             }
         }
-        assert_eq!(State::Working.color(), theme::WORKING);
-        assert_eq!(State::Waiting.color(), theme::WAITING);
-        assert_eq!(State::Idle.color(), theme::DIM);
-        assert_eq!(State::Done.color(), theme::DONE);
-        assert_eq!(State::Exited.color(), theme::EXITED);
+        seen.dedup();
+        assert_eq!(seen.len(), 5, "five different shapes: {seen:?}");
         // A pane whose agent is gone: a dim dot.
-        assert_eq!(title_segs("x", State::Working, true, false, theme::DIALOG, false)[1].1.fg, theme::DIM);
-        // Drawn: the title row holds nothing else (no harness, model, or state word).
-        let mut buf = Buffer::new(60, 10, theme::base());
-        let p = serde_json::json!({"name": "codex-rating", "agent": "codex", "harness": "codex", "model": "gpt-5.5", "lifecycle": "running", "activity": "blocked"});
-        draw_pane(&mut buf, Rect::new(0, 0, 60, 10), "codex-rating", Some(&p), None, true, false, false);
-        assert_eq!(buf.row_text(0), format!("╭─ ● codex-rating {}╮", "─".repeat(41)));
-        assert_eq!(buf.get(3, 0).unwrap().style.fg, theme::WAITING);
-        assert!(buf.get(5, 0).unwrap().style.bold, "the focused name is bold");
-        assert_eq!(buf.get(0, 0).unwrap().style.fg, theme::FOCUS, "teal border when focused");
-        assert_eq!(buf.row_text(9), format!("╰{}╯", "─".repeat(58)));
-        let mut buf = Buffer::new(60, 10, theme::base());
-        draw_pane(&mut buf, Rect::new(0, 0, 60, 10), "codex-rating", Some(&p), None, false, false, false);
-        assert!(!buf.get(5, 0).unwrap().style.bold && buf.get(0, 0).unwrap().style.fg == theme::BORDER);
-        // ASCII: a filled bar, `*` for the dot.
-        let mut buf = Buffer::new(30, 6, theme::base());
-        draw_pane(&mut buf, Rect::new(0, 0, 30, 6), "a", None, None, false, false, true);
-        assert!(buf.row_text(0).starts_with("+- * a -"), "{:?}", buf.row_text(0));
-        assert!(buf.row_text(5).starts_with("+---"), "{:?}", buf.row_text(5));
+        let segs = title_segs("x", State::Working, true, false, theme::SURFACE, false);
+        assert_eq!((segs[1].0.as_str(), segs[1].1.fg), ("·", theme::DIM));
+        assert_eq!(theme::State::Idle.color(), theme::DIM);
+        assert_eq!(theme::State::Exited.color(), theme::EXITED);
+    }
+
+    /// Amber wins over teal: a waiting pane has an amber border even when
+    /// focused, and focus still shows as the bold name.
+    #[test]
+    fn waiting_border_is_amber_even_when_focused() {
+        use theme::State;
+        assert_eq!(border_color(State::Waiting, true), theme::WAITING);
+        assert_eq!(border_color(State::Waiting, false), theme::WAITING);
+        assert_eq!(border_color(State::Working, true), theme::FOCUS);
+        assert_eq!(border_color(State::Idle, false), theme::BORDER);
+        for (focused, activity) in [(true, "blocked"), (false, "blocked"), (true, "idle"), (false, "idle")] {
+            let mut buf = Buffer::new(60, 10, theme::base());
+            draw_pane(&mut buf, Rect::new(0, 0, 60, 10), "codex-rating", Some(&pane_json(activity, "running")), None, focused, false, false);
+            let want = match (activity, focused) {
+                ("blocked", _) => theme::WAITING,
+                (_, true) => theme::FOCUS,
+                _ => theme::BORDER,
+            };
+            for (x, y) in [(0, 0), (59, 0), (0, 5), (59, 9), (30, 9)] {
+                assert_eq!(buf.get(x, y).unwrap().style.fg, want, "{activity} focused={focused} at {x},{y}");
+            }
+            assert_eq!(buf.get(5, 0).unwrap().style.bold, focused, "{activity}: bold name only when focused");
+        }
+    }
+
+    /// Ctrl-] a: the next waiting pane after the focus, wrapping; the focus
+    /// itself last; none when nothing waits.
+    #[test]
+    fn next_waiting_cycles_through_waiting_panes() {
+        let leaves: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
+        let two = |n: &str| n == "b" || n == "d";
+        assert_eq!(next_waiting(&leaves, "a", &two).as_deref(), Some("b"));
+        assert_eq!(next_waiting(&leaves, "b", &two).as_deref(), Some("d"));
+        assert_eq!(next_waiting(&leaves, "d", &two).as_deref(), Some("b"));
+        assert_eq!(next_waiting(&leaves, "c", &two).as_deref(), Some("d"));
+        let only = |n: &str| n == "c";
+        assert_eq!(next_waiting(&leaves, "c", &only).as_deref(), Some("c"), "the focus itself, last");
+        assert_eq!(next_waiting(&leaves, "a", &|_: &str| false), None);
+    }
+
+    /// A long name is cut with … so `observe` always fits; a short one is
+    /// untouched; the title never passes its room.
+    #[test]
+    fn long_names_are_cut_so_observe_fits() {
+        let long = "claude-refactor-the-attach-pipeline-and-the-preview-path";
+        for room in [16u16, 20, 30, 46, 80, 120] {
+            let segs = title_line(long, theme::State::Working, false, false, true, room, false);
+            let text: String = segs.iter().map(|(t, _)| t.as_str()).collect();
+            let w = crate::width::str_width(&text);
+            assert!(w <= room as usize, "{room}: {text:?} is {w} wide");
+            assert!(text.ends_with("  observe "), "{room}: {text:?}");
+            if long.len() + 13 > room as usize {
+                assert!(text.contains('…'), "{room}: {text:?}");
+            } else {
+                assert!(text.contains(long), "{room}: {text:?}");
+            }
+            // Without observe, the name gets the room.
+            let plain: String = title_line(long, theme::State::Working, false, false, false, room, false).iter().map(|(t, _)| t.as_str()).collect();
+            assert!(crate::width::str_width(&plain) <= room as usize && !plain.contains("observe"), "{room}: {plain:?}");
+        }
+        let short: String = title_line("grok-nvim", theme::State::Idle, false, false, true, 46, false).iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(short, " ○ grok-nvim  observe ");
+        // Drawn in a 40-column pane: the corner is intact.
+        let mut buf = Buffer::new(40, 4, theme::base());
+        let line = title_line(long, theme::State::Working, false, true, true, 36, false);
+        draw_frame(&mut buf, Rect::new(0, 0, 40, 4), theme::FOCUS, false);
+        put_segs(&mut buf, 2, 0, 36, &line);
+        let row = buf.row_text(0);
+        assert!(row.starts_with("╭─ ● claude-") && row.contains("…  observe ") && row.ends_with('╮'), "{row:?}");
     }
 
     #[test]
