@@ -663,7 +663,7 @@ impl Workspace {
     }
 
     pub fn area(&self) -> Rect {
-        Rect::new(0, 1, self.w, self.h.saturating_sub(2))
+        Rect::new(0, super::TOP, self.w, self.h.saturating_sub(super::TOP + 1))
     }
 
     fn say(&mut self, text: impl Into<String>, error: bool) {
@@ -1179,7 +1179,7 @@ fn dialog_at(buf: &mut Buffer, r: Rect, title: &str, ascii: bool) -> Rect {
     buf.set(r.right() - 1, r.y, l.tr, border);
     buf.set(r.x, r.bottom() - 1, l.bl, border);
     buf.set(r.right() - 1, r.bottom() - 1, l.br, border);
-    buf.put(r.x + 2, r.y, &format!(" {title} "), theme::focus_block(), r.w.saturating_sub(4));
+    buf.put(r.x + 2, r.y, &format!(" {title} "), Style::new(theme::TEXT, theme::DIALOG).bold(), r.w.saturating_sub(4));
     Rect::new(r.x + 2, r.y + 1, r.w.saturating_sub(4), r.h.saturating_sub(2))
 }
 
@@ -1189,7 +1189,9 @@ fn d(fg: super::render::Color) -> Style {
 
 fn sel_row(buf: &mut Buffer, x: u16, y: u16, w: u16, ascii: bool) {
     buf.restyle(Rect::new(x, y, w, 1), |s| s.bg(theme::SELECT).bold());
-    buf.set(x, y, if ascii { '>' } else { '▌' }, Style::new(theme::FOCUS, theme::SELECT));
+    if ascii {
+        buf.set(x, y, '>', Style::new(theme::FOCUS, theme::SELECT));
+    }
 }
 
 impl Workspace {

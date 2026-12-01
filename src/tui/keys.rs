@@ -29,6 +29,7 @@ pub fn entries(tab: Tab) -> Vec<Entry> {
             e("o", "observe (no input)", Some(Char('o'))),
             e("p", "one-line prompt", Some(Char('p'))),
             e("a", "answer the question", Some(Char('a'))),
+            e("w", "next waiting agent", Some(Char('w'))),
             e("m", "mark done as seen", Some(Char('m'))),
             e("n", "new agent", Some(Char('n'))),
             e("e", "rename", Some(Char('e'))),

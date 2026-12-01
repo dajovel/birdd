@@ -6,14 +6,26 @@ use super::render::{Buffer, Rect, Style};
 use super::theme::{self, lines};
 use crate::width::{str_width, truncate};
 
-/// A rounded box. Focused: teal border and a filled teal title. Unfocused:
-/// grey border and a plain title.
+/// A rounded box with its title as plain text in the top border (as the
+/// split view's panes). Focused: teal border, bold title. Unfocused: grey
+/// border, grey title.
 pub fn draw_box(buf: &mut Buffer, r: Rect, title: &str, focused: bool, ascii: bool) {
+    draw_border(buf, r, if focused { theme::FOCUS } else { theme::BORDER }, ascii);
+    if !title.is_empty() && r.w > 6 {
+        let style = if focused { theme::base().bold() } else { theme::text2() };
+        let text = format!(" {title} ");
+        buf.put(r.x + 2, r.y, &text, style, r.w - 4);
+    }
+}
+
+/// A rounded box's border alone, in `color` (the preview of a waiting
+/// agent is amber).
+pub fn draw_border(buf: &mut Buffer, r: Rect, color: super::render::Color, ascii: bool) {
     if r.w < 2 || r.h < 2 {
         return;
     }
     let l = lines(ascii);
-    let border = Style::new(if focused { theme::FOCUS } else { theme::BORDER }, theme::SURFACE);
+    let border = Style::new(color, theme::SURFACE);
     let (x0, y0, x1, y1) = (r.x, r.y, r.right() - 1, r.bottom() - 1);
     for x in x0 + 1..x1 {
         buf.set(x, y0, l.h, border);
@@ -27,11 +39,6 @@ pub fn draw_box(buf: &mut Buffer, r: Rect, title: &str, focused: bool, ascii: bo
     buf.set(x1, y0, l.tr, border);
     buf.set(x0, y1, l.bl, border);
     buf.set(x1, y1, l.br, border);
-    if !title.is_empty() && r.w > 6 {
-        let style = if focused { theme::focus_block() } else { theme::text2() };
-        let text = format!(" {title} ");
-        buf.put(x0 + 2, y0, &text, style, r.w - 4);
-    }
 }
 
 /// A horizontal divider across a box at row `y`, with an optional label.
@@ -49,13 +56,15 @@ pub fn divider(buf: &mut Buffer, r: Rect, y: u16, label: &str, label_style: Styl
 }
 
 /// Paint row `y` from `x` for `w` columns as selected. In the focused pane:
-/// selection background, a teal bar in the first column, bold text. In an
-/// unfocused pane: a faint background only.
+/// a full-row selection background and bold text (no half block; ASCII
+/// mode adds `>`). In an unfocused pane: a faint background only.
 pub fn select_row(buf: &mut Buffer, x: u16, y: u16, w: u16, focused: bool, ascii: bool) {
     let r = Rect::new(x, y, w, 1);
     if focused {
         buf.restyle(r, |s| s.bg(theme::SELECT).bold());
-        buf.set(x, y, if ascii { '>' } else { '▌' }, Style::new(theme::FOCUS, theme::SELECT));
+        if ascii {
+            buf.set(x, y, '>', Style::new(theme::FOCUS, theme::SELECT));
+        }
     } else {
         buf.restyle(r, |s| s.bg(theme::SELECT_DIM));
     }
@@ -235,7 +244,7 @@ pub fn dialog(buf: &mut Buffer, w: u16, h: u16, title: &str, ascii: bool) -> Rec
     buf.set(r.right() - 1, r.y, l.tr, border);
     buf.set(r.x, r.bottom() - 1, l.bl, border);
     buf.set(r.right() - 1, r.bottom() - 1, l.br, border);
-    buf.put(r.x + 2, r.y, &format!(" {title} "), theme::focus_block(), w.saturating_sub(4));
+    buf.put(r.x + 2, r.y, &format!(" {title} "), Style::new(theme::TEXT, theme::DIALOG).bold(), w.saturating_sub(4));
     Rect::new(r.x + 2, r.y + 1, w.saturating_sub(4), h.saturating_sub(2))
 }
 
@@ -276,5 +285,30 @@ mod tests {
     fn clip_adds_ellipsis() {
         assert_eq!(clip("abcdef", 4), "abc…");
         assert_eq!(clip("abc", 4), "abc");
+    }
+
+    /// Box titles are plain text in the border (no filled block); a
+    /// selected row is a full-row background with no half block.
+    #[test]
+    fn titles_are_plain_and_selection_has_no_half_block() {
+        for focused in [true, false] {
+            let mut buf = Buffer::new(30, 5, theme::base());
+            draw_box(&mut buf, Rect::new(0, 0, 30, 5), "AGENTS", focused, false);
+            assert!(buf.row_text(0).starts_with("╭─ AGENTS ─"), "{}", buf.row_text(0));
+            for x in 2..10 {
+                assert_eq!(buf.get(x, 0).unwrap().style.bg, theme::SURFACE, "no filled title");
+            }
+            assert_eq!(buf.get(3, 0).unwrap().style.bold, focused);
+            select_row(&mut buf, 1, 2, 28, focused, false);
+            assert_eq!(buf.get(1, 2).unwrap().ch, ' ');
+            assert_eq!(buf.get(20, 2).unwrap().style.bg, if focused { theme::SELECT } else { theme::SELECT_DIM });
+        }
+        let mut buf = Buffer::new(30, 5, theme::base());
+        select_row(&mut buf, 1, 2, 28, true, true);
+        assert_eq!(buf.get(1, 2).unwrap().ch, '>', "ASCII keeps its marker");
+        let mut buf = Buffer::new(60, 20, theme::base());
+        dialog(&mut buf, 40, 10, "NEW AGENT", false);
+        assert!((0..20).any(|y| buf.row_text(y).contains("╭─ NEW AGENT ─")));
+        assert!(buf.cells.iter().all(|c| c.style.bg != theme::FOCUS), "no filled dialog title");
     }
 }

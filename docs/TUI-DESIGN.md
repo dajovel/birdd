@@ -79,27 +79,34 @@ Anything else is the daemon, exactly as now.**
 
 ## 2. Layout and tabs
 
-One tab bar on top, one status line at the bottom, the tab's content between.
+One tab bar on top (3 rows: the active tab is boxed), one status line at the
+bottom, the tab's content between.
 Tabs, left to right: **Agents**, **Inbox** (only while the inbox is on),
 **Commands**, **Config**.
 
 Focus has three cues at once, so it reads without color too:
 
-- **Focused tab**: a filled teal block, dark text, bold, with `▸` before the
-  label. Other tabs are plain dim text. Nothing else in the bar is filled.
-- **Focused pane** (inside a tab): its border is teal and its title is
-  filled teal; unfocused borders are `#525252` grey with a plain title.
-- **Focused item** (list row): a teal `▌` bar in the first column, the
-  selection background `#383838`, and bold text. The selected row of an
-  *unfocused* pane keeps a faint `#222222` background with no bar, so you can
+- **Focused tab**: its word in bold inside a small rounded teal box drawn
+  tightly around it (0 spaces, a row above and below: `╭──────╮`,
+  `│Agents│`, `╰──────╯`). Other tabs are plain text. Nothing in the bar is
+  filled; the `◆N` waiting badge stays amber.
+- **Focused pane** (inside a tab): its border is teal and its title (plain
+  text in the border, as the split view's panes) is bold; unfocused borders
+  are `#525252` grey with a grey title. No filled title blocks, in dialogs
+  either.
+- **Focused item** (list row): the full-row selection background `#383838`
+  and bold text, with no half-block bar (ASCII mode adds `>`). The selected
+  row of an *unfocused* pane keeps a faint `#222222` background, so you can
   tell where the selection is and that keys will not go there.
 
 ### Agents tab
 
 ```
- ▸ Agents 6 ◆1   Inbox 3   Commands   Config                                      ●
-╭─ AGENTS ──────────────────────────╮╭─ claude-tui-design · working · ~/src/birdd ─────────╮
-│▌◆ codex-fix-login    waiting  2m  ││ ● Reading src/cli/commands.rs                        │
+          ╭───────────╮
+ birdd │  │Agents 6 ◆1│   Inbox 3   Commands   Config                              ●
+          ╰───────────╯
+╭─ AGENTS ──────────────────────────╮╭─ ◆ codex-fix-login ──────────────────────────────────╮
+│ ◆ codex-fix-login    waiting  2m  ││ ● Reading src/cli/commands.rs                        │
 │ ● claude-tui-design  working 14m  ││   ⎿  Read 1210 lines                                 │
 │ ✓ grok-notes         done     •   ││                                                      │
 │ ○ claude-review      idle         ││ ● Writing docs/TUI-DESIGN.md                         │
@@ -111,7 +118,10 @@ Focus has three cues at once, so it reads without color too:
 ├───────────────────────────────────┤│                                                      │
 │ codex · ~/src/app                 ││                                                      │
 │ Do you want to proceed?           ││                                                      │
-│  1 Yes   2 Yes, always   3 No     ││                                                      │
+│ cargo test                        ││                                                      │
+│ 1 Yes                             ││                                                      │
+│ 2 Yes, and don't ask again for c… ││                                                      │
+│ 3 No                              ││                                                      │
 ╰───────────────────────────────────╯╰──────────────────────────────────────────────────────╯
  Enter attach  a answer  p prompt  n new  s stop  r resume  e rename  ? keys     q quit
 ```
@@ -125,9 +135,18 @@ Focus has three cues at once, so it reads without color too:
 - Each row: state glyph, name, state word, age in that state (whole minutes,
   updated once a minute). `•` after `done` means not yet seen. A background
   shell note (`background: true`) shows as a dim `bg` after the state word.
+- Each row's state word can go: `bird config tui.labels shapes` (Config:
+  *Agents › state labels as words*) leaves only the coloured shape before
+  the name (`◆ ● ○ ✓ ✕`); `words` is the default.
 - The box under the list shows the selected agent's harness, cwd, and, while
-  waiting, the question and its numbered options, straight from
-  `pane.pending`.
+  waiting, the question from `pane.pending`: the real question line (the
+  one ending in `?`, else the last), the command dimmed under it, then each
+  option on its own row (cut with `…`), up to 6 (`… +N more` after). The box
+  grows to fit (the list keeps at least 5 rows). When other agents wait, a
+  line says `◆ N more: names` (`◆ N waiting: names` when the selected one
+  does not wait) and `w` jumps to the next.
+- The preview's title is the state's shape and the name; its border is
+  amber while the agent waits, teal when focused, grey otherwise.
 - The preview is the agent's real screen with its colors (an observe attach,
   rendered by the TUI, see section 6). It does not resize the agent: when the
   agent is wider or taller than the preview, the preview keeps the left
@@ -328,6 +347,7 @@ next field (inside a dialog, Tab moves between fields, not tabs).
 | `R` | restart (asks, same rule) | `bird restart NAME` |
 | `x` | remove (asks; says how many inbox entries go with it) | `bird remove NAME` |
 | `S` | toggle priority / name order | |
+| `w` | select the next waiting agent (wrapping; none: a note) | |
 | `v` | split view on this agent (its saved layout when it holds it) | `pane.attach` write, one per pane |
 
 Destructive keys are lowercase-but-confirmed: every stop, resume, restart,
@@ -748,7 +768,8 @@ text above:
   forwarded to an attached agent.
 - **New CLI keys**: `bird config sound_events.done|blocked`,
   `notification_events.done|blocked`, `tui.mouse|ascii|motion on|off`,
-  `tui.leader C-]|C-^|C-_`, `tui.attach rendered|passthrough`;
+  `tui.leader C-]|C-^|C-_`, `tui.attach rendered|passthrough`,
+  `tui.labels words|shapes`;
   `bird config --json` adds `tui` and `event_switches`. `bird rename --self`
   and the `not_in_pane` error are new; every pane gets `BIRD_PANE`.
 

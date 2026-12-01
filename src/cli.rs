@@ -1467,7 +1467,7 @@ fn set_inbox(key: &str, value: &str) -> Result<(), BirdError> {
 }
 
 const CONFIG_USAGE: &str =
-    "usage: bird config [sounds|notifications|show_last_screen on|off] [--json]\n       bird config sound_events.done|sound_events.blocked|notification_events.done|notification_events.blocked on|off\n       bird config tui.mouse|tui.ascii|tui.motion on|off | tui.leader C-]|C-^|C-_ | tui.attach rendered|passthrough\n       bird config guard.block_esc|guard.refuse_mid_turn on|off";
+    "usage: bird config [sounds|notifications|show_last_screen on|off] [--json]\n       bird config sound_events.done|sound_events.blocked|notification_events.done|notification_events.blocked on|off\n       bird config tui.mouse|tui.ascii|tui.motion on|off | tui.leader C-]|C-^|C-_ | tui.attach rendered|passthrough | tui.labels words|shapes\n       bird config guard.block_esc|guard.refuse_mid_turn on|off";
 
 fn cmd_config(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     match args {
@@ -1496,6 +1496,7 @@ fn cmd_config(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
             let v = match (k, *value) {
                 ("leader", l) => json!(l),
                 ("attach", a) => json!(a),
+                ("labels", a) => json!(a),
                 (_, "on" | "true") => json!(true),
                 (_, "off" | "false") => json!(false),
                 _ => return Err(usage(CONFIG_USAGE)),
@@ -2532,6 +2533,7 @@ Bird is off until `bird enable`.
   bird config tui.mouse|tui.ascii|tui.motion on|off
   bird config tui.leader C-]|C-^|C-_
   bird config tui.attach rendered|passthrough
+  bird config tui.labels words|shapes
   bird notify on|off|status [--json]
   bird notify <text> [--agent NAME]
   bird notify test

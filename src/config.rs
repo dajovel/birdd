@@ -162,16 +162,24 @@ pub fn set_event(group: &str, event: &str, on: bool) -> Result<(), BirdError> {
 
 /// The app's own settings (`tui` object): mouse (default off), ascii
 /// glyphs (off), motion (off), leader (`C-]`), attach (`rendered`, or
-/// `passthrough` to hand the whole terminal to the pane like `bird attach`).
+/// `passthrough` to hand the whole terminal to the pane like `bird attach`),
+/// labels (`words`, or `shapes`: the Agents list shows only the coloured
+/// state shapes).
 pub fn tui_object() -> Value {
     let raw = config_file()
         .and_then(|path| read_object(&path))
         .and_then(|value| value.get("tui").cloned())
         .unwrap_or(Value::Null);
+    tui_from(&raw)
+}
+
+/// The `tui` object with defaults filled in, from the raw config value.
+fn tui_from(raw: &Value) -> Value {
     let flag = |k: &str| raw.get(k).and_then(Value::as_bool) == Some(true);
     let leader = raw.get("leader").and_then(Value::as_str).filter(|l| TUI_LEADERS.contains(l)).unwrap_or("C-]");
     let attach = raw.get("attach").and_then(Value::as_str).filter(|a| *a == "passthrough").unwrap_or("rendered");
-    serde_json::json!({"mouse": flag("mouse"), "ascii": flag("ascii"), "motion": flag("motion"), "leader": leader, "attach": attach})
+    let labels = raw.get("labels").and_then(Value::as_str).filter(|a| *a == "shapes").unwrap_or("words");
+    serde_json::json!({"mouse": flag("mouse"), "ascii": flag("ascii"), "motion": flag("motion"), "leader": leader, "attach": attach, "labels": labels})
 }
 
 /// The per-event alert switches as written (true unless set false),
@@ -195,10 +203,11 @@ pub fn set_tui_key(key: &str, value: Value) -> Result<(), BirdError> {
         "mouse" | "ascii" | "motion" => value.is_boolean(),
         "leader" => value.as_str().is_some_and(|l| TUI_LEADERS.contains(&l)),
         "attach" => matches!(value.as_str(), Some("rendered" | "passthrough")),
+        "labels" => matches!(value.as_str(), Some("words" | "shapes")),
         _ => false,
     };
     if !ok {
-        return Err(BirdError::new(code::INVALID_REQUEST, "tui keys: mouse|ascii|motion on|off, leader C-]|C-^|C-_, attach rendered|passthrough"));
+        return Err(BirdError::new(code::INVALID_REQUEST, "tui keys: mouse|ascii|motion on|off, leader C-]|C-^|C-_, attach rendered|passthrough, labels words|shapes"));
     }
     let dir = config_dir()?;
     let current = config_file().and_then(|path| read_object(&path)).and_then(|v| v.get("tui").cloned());
@@ -668,5 +677,15 @@ mod tests {
         assert!(err.message.contains("symlink"), "{}", err.message);
         assert!(!real.join(FILE_NAME).exists());
         let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn tui_labels_take_words_or_shapes_only() {
+        assert_eq!(tui_from(&Value::Null)["labels"], "words", "words by default");
+        assert_eq!(tui_from(&serde_json::json!({"labels": "shapes"}))["labels"], "shapes");
+        assert_eq!(tui_from(&serde_json::json!({"labels": "icons"}))["labels"], "words");
+        // Refused before anything is written.
+        assert!(set_tui_key("labels", serde_json::json!("icons")).is_err());
+        assert!(set_tui_key("labels", serde_json::json!(true)).is_err());
     }
 }

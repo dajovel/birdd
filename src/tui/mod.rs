@@ -29,6 +29,8 @@ use std::time::{Duration, Instant};
 
 pub const MIN_W: u16 = 60;
 pub const MIN_H: u16 = 16;
+/// Rows the tab bar takes: the active tab is boxed (a row above and below).
+pub const TOP: u16 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -59,11 +61,13 @@ pub struct Opts {
     pub leader: u8,
     /// Draw attached panes inside the app (else hand the terminal over).
     pub rendered: bool,
+    /// State labels as coloured shapes only (`tui.labels shapes`).
+    pub shapes: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Self { mouse: false, ascii: false, motion: false, leader: 0x1d, rendered: true }
+        Self { mouse: false, ascii: false, motion: false, leader: 0x1d, rendered: true, shapes: false }
     }
 }
 
@@ -194,7 +198,7 @@ impl App {
             MouseKind::Press(0) => 0,
             _ => return false,
         };
-        if m.y == 0 && scroll == 0 {
+        if m.y < TOP && scroll == 0 {
             let hit = self.tab_hits.borrow().iter().find(|(a, b, _)| m.x >= *a && m.x < *b).map(|h| h.2);
             if let Some(tab) = hit {
                 self.tab = tab;
@@ -329,7 +333,7 @@ impl App {
         if self.w < MIN_W || self.h < MIN_H {
             return (0, 0);
         }
-        let (_, r) = agents::Agents::layout(Rect::new(0, 1, self.w, self.h - 2));
+        let (_, r) = agents::Agents::layout(Rect::new(0, TOP, self.w, self.h - TOP - 1));
         (r.w.saturating_sub(2), r.h.saturating_sub(2))
     }
 
@@ -380,7 +384,9 @@ impl App {
                         _ => 0x1d,
                     },
                     rendered: t["attach"] != "passthrough",
+                    shapes: t["labels"] == "shapes",
                 };
+                self.agents.shapes = opts.shapes;
                 if opts.mouse != self.opts.mouse {
                     term::set_mouse(opts.mouse);
                 }
@@ -590,7 +596,7 @@ impl App {
             return (buf, None);
         }
         self.draw_tabbar(&mut buf);
-        let body = Rect::new(0, 1, self.w, self.h - 2);
+        let body = Rect::new(0, TOP, self.w, self.h - TOP - 1);
         let mut cursor = self.draw_body(&mut buf, body);
         if let Some(p) = &self.panel {
             p.draw(&mut buf, self.left_rect(body), self.opts.ascii);
@@ -616,16 +622,21 @@ impl App {
     }
 
     /// The tab bar, with an optional note (the split view's `split N/4`).
+    /// No fill anywhere: the active tab's word sits in a rounded box in
+    /// the focus colour (0 spaces inside), the others are plain text.
     fn draw_tabbar_with(&self, buf: &mut Buffer, note: Option<&str>) {
         let w = buf.w;
-        buf.fill(Rect::new(0, 0, w, 1), theme::bar());
+        buf.fill(Rect::new(0, 0, w, TOP), theme::base());
+        let y = 1;
         let mut x = 1;
         let mut hits = self.tab_hits.borrow_mut();
         hits.clear();
-        x += buf.put(x, 0, "birdd", Style::new(theme::FOCUS, theme::BAR).bold(), 5);
+        x += buf.put(x, y, "birdd", Style::new(theme::FOCUS, theme::SURFACE).bold(), 5);
         x += 1;
-        x += buf.put(x, 0, if self.opts.ascii { "|" } else { "│" }, theme::bar_dim(), 1);
-        x += 1;
+        x += buf.put(x, y, if self.opts.ascii { "|" } else { "│" }, theme::dim(), 1);
+        x += 3;
+        let l = theme::lines(self.opts.ascii);
+        let edge = Style::new(theme::FOCUS, theme::SURFACE);
         for tab in self.tabs() {
             let mut label = tab.label().to_string();
             let mut badge = String::new();
@@ -636,28 +647,44 @@ impl App {
                 label = format!("{label} {}", self.agents.panes.len());
                 let waiting = self.agents.waiting_count();
                 if waiting > 0 {
-                    badge = format!("{}{waiting}", theme::State::Waiting.glyph(self.opts.ascii));
+                    badge = format!(" {}{waiting}", theme::State::Waiting.glyph(self.opts.ascii));
                 }
             }
-            let start = x;
+            let tw = (crate::width::str_width(&label) + crate::width::str_width(&badge)) as u16;
+            if x + tw + 2 > w {
+                break;
+            }
+            let start = x - 1;
             if tab == self.tab {
-                let text = format!(" {} {label}{}{badge} ", if self.opts.ascii { '>' } else { '▸' }, if badge.is_empty() { "" } else { " " });
-                x += buf.put(x, 0, &text, theme::focus_block(), self.w - x);
-            } else {
-                x += buf.put(x, 0, &format!(" {label}"), theme::bar(), self.w - x);
-                if !badge.is_empty() {
-                    x += buf.put(x, 0, &format!(" {badge}"), Style::new(theme::WAITING, theme::BAR).bold(), self.w - x);
+                // The box: borders in the cells right before and after the word.
+                let (x0, x1) = (x - 1, x + tw);
+                for bx in x0 + 1..x1 {
+                    buf.set(bx, 0, l.h, edge);
+                    buf.set(bx, 2, l.h, edge);
                 }
-                x += buf.put(x, 0, " ", theme::bar(), 1);
+                buf.set(x0, 0, l.tl, edge);
+                buf.set(x1, 0, l.tr, edge);
+                buf.set(x0, 1, l.v, edge);
+                buf.set(x1, 1, l.v, edge);
+                buf.set(x0, 2, l.bl, edge);
+                buf.set(x1, 2, l.br, edge);
+                buf.put(x, y, &label, theme::base().bold(), tw);
+            } else {
+                buf.put(x, y, &label, theme::text2(), tw);
             }
-            hits.push((start, x, tab));
-            x += 1;
+            if !badge.is_empty() {
+                let lw = crate::width::str_width(&label) as u16;
+                buf.put(x + lw, y, &badge, Style::new(theme::WAITING, theme::SURFACE).bold(), tw - lw);
+            }
+            x += tw;
+            hits.push((start, x + 1, tab));
+            x += 3;
         }
         drop(hits);
         if let Some(note) = note {
             let nx = (x + 3).max(w * 3 / 5);
             if w > nx + crate::width::str_width(note) as u16 + 22 {
-                buf.put(nx, 0, note, theme::bar_dim(), w - nx);
+                buf.put(nx, y, note, theme::dim(), w - nx);
             }
         }
         // The daemon's status: one shape at the right end, no words, so it
@@ -666,7 +693,7 @@ impl App {
         let color = daemon_color(self.agents.loaded, self.agents.up, self.outdated);
         let dot = daemon_glyph(self.agents.loaded, self.agents.up, self.outdated, self.opts.ascii).to_string();
         if self.w > x + 3 {
-            buf.put(self.w - 2, 0, &dot, Style::new(color, theme::BAR), 1);
+            buf.put(self.w - 2, y, &dot, Style::new(color, theme::SURFACE), 1);
         }
     }
 
@@ -712,8 +739,26 @@ impl App {
             return;
         };
         let st = agents::state_of(p);
-        let title = format!("{} · {} · {}", agents::name_of(p), st.word(), dialog::tilde(p["cwd"].as_str().unwrap_or("")));
-        ui::draw_box(buf, r, &ui::clip(&title, r.w.saturating_sub(6) as usize), focused, self.opts.ascii);
+        // As a split pane: amber while the agent waits, teal when focused;
+        // the title is the state's shape and the name.
+        let color = if st == theme::State::Waiting {
+            theme::WAITING
+        } else if focused {
+            theme::FOCUS
+        } else {
+            theme::BORDER
+        };
+        ui::draw_border(buf, r, color, self.opts.ascii);
+        if r.w > 8 {
+            let name_style = if focused { theme::base().bold() } else { theme::text2() };
+            let mut x = r.x + 2;
+            x += buf.put(x, r.y, " ", theme::base(), 1);
+            x += buf.put(x, r.y, &st.glyph(self.opts.ascii).to_string(), Style::new(st.color(), theme::SURFACE), 1);
+            x += buf.put(x, r.y, " ", theme::base(), 1);
+            let room = r.right().saturating_sub(x + 3);
+            x += buf.put(x, r.y, &ui::clip(agents::name_of(p), room as usize), name_style, room);
+            buf.put(x, r.y, " ", theme::base(), 1);
+        }
         let inner = Rect::new(r.x + 1, r.y + 1, r.w.saturating_sub(2), r.h.saturating_sub(2));
         let id = p["id"].as_str().unwrap_or("");
         match &self.preview {
@@ -1131,16 +1176,31 @@ mod tests {
     }
 
     #[test]
-    fn focused_tab_is_a_filled_block_and_layout_fits_every_size() {
+    fn focused_tab_is_a_tight_teal_box_and_layout_fits_every_size() {
         for (w, h) in [(60, 16), (80, 24), (120, 40), (240, 70)] {
             let mut app = App::new(w, h);
             let (buf, _) = app.draw();
             assert_eq!(buf.w, w);
-            let row = buf.row_text(0);
-            assert!(row.contains("birdd") && row.contains("▸ Agents"), "{row}");
-            let x = row.find("▸").map(|b| row[..b].chars().count()).unwrap() as u16;
-            assert_eq!(buf.get(x, 0).unwrap().style.bg, theme::FOCUS);
-            assert_eq!(buf.get(x + 4, 0).unwrap().style.bg, theme::FOCUS);
+            let row = buf.row_text(1);
+            // The active tab: its word right between the box's sides (0 spaces).
+            assert!(row.contains("birdd") && row.contains("│Agents│"), "{row}");
+            let x = row.find("│Agents").map(|b| row[..b].chars().count()).unwrap() as u16;
+            let ch = |x: u16, y: u16| buf.get(x, y).unwrap().ch;
+            assert_eq!((ch(x, 0), ch(x, 1), ch(x, 2)), ('╭', '│', '╰'), "{row}");
+            assert_eq!((ch(x + 7, 0), ch(x + 7, 1), ch(x + 7, 2)), ('╮', '│', '╯'), "{row}");
+            for (bx, by) in [(x, 0), (x + 3, 0), (x, 1), (x + 7, 2)] {
+                assert_eq!(buf.get(bx, by).unwrap().style.fg, theme::FOCUS, "teal box");
+            }
+            assert!(buf.get(x + 1, 1).unwrap().style.bold, "the active word is bold");
+            // No fill or highlight anywhere in the tab bar.
+            for y in 0..TOP {
+                for c in 0..w {
+                    assert_eq!(buf.get(c, y).unwrap().style.bg, theme::SURFACE, "no fill at {c},{y}");
+                }
+            }
+            // Other tabs are plain; the body starts under the box.
+            assert!(row.contains("Commands") && !row.contains("│Commands"), "{row}");
+            assert!(buf.row_text(TOP).starts_with("╭─ AGENTS"), "{}", buf.row_text(TOP));
             assert!(buf.row_text(h - 1).contains("quit"));
         }
         let mut app = App::new(50, 10);
@@ -1157,8 +1217,8 @@ mod tests {
         app.key(Key::Char('?'));
         assert!(app.panel.is_some());
         let (buf, _) = app.draw();
-        assert!(buf.row_text(1).starts_with("╭─ KEYS"), "{}", buf.row_text(1));
-        assert!(buf.row_text(1).contains("PREVIEW"), "the right pane stays: {}", buf.row_text(1));
+        assert!(buf.row_text(TOP).starts_with("╭─ KEYS"), "{}", buf.row_text(TOP));
+        assert!(buf.row_text(TOP).contains("PREVIEW"), "the right pane stays: {}", buf.row_text(TOP));
         app.key(Key::Char('?'));
         assert!(app.panel.is_none());
         // Enter runs the selected action: Tab moves to the next tab.
@@ -1179,7 +1239,7 @@ mod tests {
         let (buf, _) = app.draw();
         assert_eq!((buf.w, buf.h), (140, 45));
         assert!(buf.row_text(44).contains("quit"), "footer on the new last row");
-        assert_eq!(app.preview_size(), (94, 41));
+        assert_eq!(app.preview_size(), (94, 39));
     }
 
     #[test]
@@ -1197,9 +1257,9 @@ mod tests {
         app.key(Key::Mouse(input::Mouse { kind: input::MouseKind::Press(0), x: 5, y: row }));
         assert_eq!(app.agents.sel_id.as_deref(), Some("2"));
         let (buf, _) = app.draw();
-        let top = buf.row_text(0);
+        let top = buf.row_text(1);
         let x = top.find("Commands").map(|b| top[..b].chars().count()).unwrap() as u16;
-        app.key(Key::Mouse(input::Mouse { kind: input::MouseKind::Press(0), x, y: 0 }));
+        app.key(Key::Mouse(input::Mouse { kind: input::MouseKind::Press(0), x, y: 1 }));
         assert_eq!(app.tab, Tab::Commands);
         app.draw();
         app.key(Key::Mouse(input::Mouse { kind: input::MouseKind::ScrollDown, x: 5, y: 5 }));
@@ -1211,15 +1271,59 @@ mod tests {
         let mut app = App::new(100, 30);
         app.color = ColorMode::None;
         let (buf, _) = app.draw();
-        let x = buf.row_text(0).find("▸").map(|b| buf.row_text(0)[..b].chars().count()).unwrap() as u16;
-        assert!(buf.get(x, 0).unwrap().style.reverse, "the focused tab is reverse video without color");
-        assert!(buf.get(x, 0).unwrap().style.bold);
+        // Without colour the active tab still reads: a box around a bold word.
+        let row = buf.row_text(1);
+        let x = row.find("│Agents").map(|b| row[..b].chars().count()).unwrap() as u16;
+        assert_eq!(buf.get(x, 0).unwrap().ch, '╭');
+        assert!(buf.get(x + 1, 1).unwrap().style.bold);
         let mut app = App::new(100, 30);
         app.opts.ascii = true;
         let (buf, _) = app.draw();
-        assert!(buf.row_text(0).contains("> Agents"), "{}", buf.row_text(0));
+        assert!(buf.row_text(1).contains("|Agents|") && buf.row_text(0).contains("+------+"), "{}\n{}", buf.row_text(0), buf.row_text(1));
         // No box drawing, blocks, geometric shapes, or dingbats.
         let odd: String = buf.cells.iter().map(|c| c.ch).filter(|c| matches!(*c as u32, 0x2500..=0x25FF | 0x2700..=0x27BF)).collect();
         assert!(odd.is_empty(), "ASCII mode draws no glyphs: {odd}");
+    }
+
+    /// The preview, as a split pane: the state's shape and the name in the
+    /// border; amber while the agent waits (focused or not).
+    #[test]
+    fn preview_title_is_shape_and_name_and_amber_while_waiting() {
+        for (activity, focused) in [("blocked", false), ("blocked", true), ("idle", true), ("idle", false)] {
+            let mut app = App::new(120, 30);
+            app.agents.set(Some(vec![serde_json::json!({"name": "claude-docs", "id": "1", "lifecycle": "running", "activity": activity, "cwd": "/tmp"})]), vec![]);
+            app.agents.focus_preview = focused;
+            let (buf, _) = app.draw();
+            let (_, r) = agents::Agents::layout(Rect::new(0, TOP, 120, 30 - TOP - 1));
+            let row = buf.row_text(r.y);
+            let glyph = if activity == "blocked" { '◆' } else { '○' };
+            assert!(row.contains(&format!("─ {glyph} claude-docs ─")), "{row}");
+            assert!(!row.contains("/tmp") && !row.contains("waiting") && !row.contains("idle ·"), "shape and name only: {row}");
+            let want = match (activity, focused) {
+                ("blocked", _) => theme::WAITING,
+                (_, true) => theme::FOCUS,
+                _ => theme::BORDER,
+            };
+            for (x, y) in [(r.x, r.y), (r.right() - 1, r.y + 3), (r.x + 5, r.bottom() - 1)] {
+                assert_eq!(buf.get(x, y).unwrap().style.fg, want, "{activity} focused={focused}");
+            }
+        }
+    }
+
+    /// `w` is in the Agents keys panel; the state-labels switch is on Config.
+    #[test]
+    fn w_is_listed_and_the_labels_switch_is_on_config() {
+        assert!(keys::entries(Tab::Agents).iter().any(|e| e.keys == "w" && e.about.contains("next waiting")));
+        let s = serde_json::json!({"enabled": true, "tui": {"labels": "shapes"}});
+        let rows = settings::rows(&s, &[]);
+        let row = rows.iter().find(|r| r.label.contains("state labels")).expect("the switch");
+        match &row.kind {
+            settings::RowKind::Toggle { on, argv_on, argv_off, .. } => {
+                assert!(!on, "shapes: the words switch is off");
+                assert_eq!(argv_on.join(" "), "config tui.labels words");
+                assert_eq!(argv_off.join(" "), "config tui.labels shapes");
+            }
+            _ => panic!("a toggle"),
+        }
     }
 }
