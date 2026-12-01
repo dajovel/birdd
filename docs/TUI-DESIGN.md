@@ -353,8 +353,12 @@ The tab bar says `split N/4` (`· zoom` while zoomed). Each pane's top row
 is its title bar: a dot in the state's colour (working blue, waiting amber,
 idle grey-blue, done green, exited plum) and the agent name, bold when
 focused (`observe` when another client holds the writable attach). No
-harness, model, or state word: the model can change mid-session. Sides and
-bottom are a rounded border, teal when focused. Panes sit next to each
+harness, model, or state word: the model can change mid-session. The
+side borders run the pane's full height, beside the title bar, and the
+bottom is a line with square corners (`└┘`), teal when focused. Only whole
+cells and box drawing, no half blocks (macOS Terminal.app draws those from
+the font, with a notch). The split view's dialogs have square corners too.
+The footer shows only `Ctrl-] ? keys`; the key list has every binding. Panes sit next to each
 other with no blank cells: side by side the borders are one column apart,
 stacked the bottom line is right above the next title bar (half a row), so
 the gutter is the same both ways (mockups:

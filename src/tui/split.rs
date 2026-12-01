@@ -345,26 +345,22 @@ pub fn content(r: Rect) -> Rect {
 }
 
 /// A pane's frame. The title bar is the top row, flush with the cell's top
-/// edge; half blocks at its ends put its edges on the side borders' centre
-/// line. Sides and bottom are box lines. Two panes next to each other are
-/// then one column apart (border to border), and two stacked ones half a
-/// row apart (bottom line to the next title bar): the same even gutter
-/// both ways, with no blank cells between panes.
+/// edge, filled between the two side borders; the side borders run the
+/// pane's full height, the bottom is a line with square corners. Only
+/// whole cells and box drawing: no half blocks, which some terminals
+/// (macOS Terminal.app) draw from the font with a notch. Two panes next to
+/// each other are then one column apart (border to border), and two stacked
+/// ones half a row apart (bottom line to the next title bar): the same even
+/// gutter both ways, with no blank cells between panes.
 pub fn draw_frame(buf: &mut Buffer, r: Rect, title_bg: Color, focused: bool, ascii: bool) {
     if r.w < 2 || r.h < 2 {
         return;
     }
     let border = Style::new(if focused { theme::FOCUS } else { theme::BORDER }, theme::SURFACE);
     let (x0, y0, x1, y1) = (r.x, r.y, r.right() - 1, r.bottom() - 1);
-    if ascii {
-        buf.fill(Rect::new(x0, y0, r.w, 1), Style::new(theme::TEXT, title_bg));
-    } else {
-        buf.fill(Rect::new(x0 + 1, y0, r.w - 2, 1), Style::new(theme::TEXT, title_bg));
-        buf.set(x0, y0, '▐', Style::new(title_bg, theme::SURFACE));
-        buf.set(x1, y0, '▌', Style::new(title_bg, theme::SURFACE));
-    }
-    let (v, h, bl, br) = if ascii { ('|', '-', '+', '+') } else { ('│', '─', '╰', '╯') };
-    for y in y0 + 1..y1 {
+    buf.fill(Rect::new(x0 + 1, y0, r.w - 2, 1), Style::new(theme::TEXT, title_bg));
+    let (v, h, bl, br) = if ascii { ('|', '-', '+', '+') } else { ('│', '─', '└', '┘') };
+    for y in y0..y1 {
         buf.set(x0, y, v, border);
         buf.set(x1, y, v, border);
     }
@@ -1088,6 +1084,13 @@ pub fn draw_pane(buf: &mut Buffer, r: Rect, name: &str, p: Option<&Value>, conn:
     }
 }
 
+/// A dialog centred on the screen (as `ui::dialog`), with square corners.
+fn dialog(buf: &mut Buffer, w: u16, h: u16, title: &str, ascii: bool) -> Rect {
+    let w = w.min(buf.w.saturating_sub(2));
+    let h = h.min(buf.h.saturating_sub(2));
+    dialog_at(buf, Rect::new((buf.w - w) / 2, (buf.h - h) / 2, w, h), title, ascii)
+}
+
 /// A dialog box at `r` with a teal title block.
 fn dialog_at(buf: &mut Buffer, r: Rect, title: &str, ascii: bool) -> Rect {
     buf.fill(r, Style::new(theme::TEXT, theme::DIALOG));
@@ -1101,10 +1104,12 @@ fn dialog_at(buf: &mut Buffer, r: Rect, title: &str, ascii: bool) -> Rect {
         buf.set(r.x, y, l.v, border);
         buf.set(r.right() - 1, y, l.v, border);
     }
-    buf.set(r.x, r.y, l.tl, border);
-    buf.set(r.right() - 1, r.y, l.tr, border);
-    buf.set(r.x, r.bottom() - 1, l.bl, border);
-    buf.set(r.right() - 1, r.bottom() - 1, l.br, border);
+    // Square corners, like the panes.
+    let (tl, tr, bl, br) = if ascii { (l.tl, l.tr, l.bl, l.br) } else { ('┌', '┐', '└', '┘') };
+    buf.set(r.x, r.y, tl, border);
+    buf.set(r.right() - 1, r.y, tr, border);
+    buf.set(r.x, r.bottom() - 1, bl, border);
+    buf.set(r.right() - 1, r.bottom() - 1, br, border);
     buf.put(r.x + 2, r.y, &format!(" {title} "), theme::focus_block(), r.w.saturating_sub(4));
     Rect::new(r.x + 2, r.y + 1, r.w.saturating_sub(4), r.h.saturating_sub(2))
 }
@@ -1158,25 +1163,8 @@ impl Workspace {
             let st = if *err { Style::new(theme::ERROR, theme::BAR).bold() } else { theme::bar() };
             buf.put(1, y, &ui::clip(t, w as usize - 2), st, w - 2);
         } else {
-            let items = [
-                (format!("{lname} s"), "split"),
-                (format!("{lname} ←↑↓→"), "focus"),
-                (format!("{lname} z"), if self.layout.zoom { "unzoom" } else { "zoom" }),
-                (format!("{lname} x"), "close pane"),
-                (format!("{lname} ?"), "keys"),
-            ];
-            // Only what fits left of `Ctrl-] d back`.
-            let right_w = 17usize;
-            let mut used = 1usize;
-            let items: Vec<(&str, &str)> = items
-                .iter()
-                .map(|(k, v)| (k.as_str(), *v))
-                .take_while(|(k, v)| {
-                    used += crate::width::str_width(k) + 1 + crate::width::str_width(v) + 2;
-                    used + right_w + 1 <= w as usize
-                })
-                .collect();
-            ui::footer(&mut buf, y, &items, &[("Ctrl-] d", "back")]);
+            // Only the key list's key; the list itself has every binding.
+            ui::footer(&mut buf, y, &[(&format!("{lname} ?"), "keys")], &[]);
         }
         if let Some(ov) = &self.overlay {
             cursor = self.draw_overlay(&mut buf, app, ov, ascii);
@@ -1212,7 +1200,7 @@ impl Workspace {
             Overlay::Keys { sel } => {
                 let rows = key_rows("Ctrl-]");
                 let dw = 60u16.min(w.saturating_sub(4));
-                let r = ui::dialog(buf, dw, rows.len() as u16 + 6, "KEYS  split panes", ascii);
+                let r = dialog(buf, dw, rows.len() as u16 + 6, "KEYS  split panes", ascii);
                 for (i, (k, about, act)) in rows.iter().enumerate() {
                     let y = r.y + 1 + i as u16;
                     buf.put(r.x + 1, y, k, d(theme::TEXT).bold(), 14);
@@ -1234,7 +1222,7 @@ impl Workspace {
                     Purpose::Split(true) => "NEW PANE  split down",
                     Purpose::Swap => "SWAP AGENT",
                 };
-                let r = ui::dialog(buf, dw, list_h + 15, title, ascii);
+                let r = dialog(buf, dw, list_h + 15, title, ascii);
                 let mut y = r.y + 1;
                 buf.put(r.x + 1, y, "Show an agent", d(theme::FOCUS).bold(), 14);
                 buf.put(r.x + 15, y, " that is not on screen yet", d(theme::DIM), r.w.saturating_sub(15));
@@ -1313,7 +1301,7 @@ impl Workspace {
                 let dw = 66u16.min(w.saturating_sub(4));
                 let n = m.options.len();
                 let dh = n as u16 + if m.confirm { 13 + m.waiting as u16 } else { 8 };
-                let r = ui::dialog(buf, dw, dh, &format!("CHANGE MODEL  {}", m.name), ascii);
+                let r = dialog(buf, dw, dh, &format!("CHANGE MODEL  {}", m.name), ascii);
                 let mut y = r.y + 1;
                 let cur = m.current.clone().unwrap_or_else(|| "(the agent's default)".into());
                 put_segs(buf, r.x + 1, y, r.w - 1, &[("Now   ".into(), d(theme::TEXT2)), (cur, d(theme::TEXT).bold())]);
@@ -1637,9 +1625,17 @@ mod tests {
                 for (_, a) in &rects {
                     // Every pane: title bar on its top row with half-block ends,
                     // side borders below it, a rounded bottom.
-                    assert_eq!((ch(a.x, a.y), ch(a.right() - 1, a.y)), ('▐', '▌'), "{at}");
+                    assert_eq!((ch(a.x, a.y), ch(a.right() - 1, a.y)), ('│', '│'), "{at}");
                     assert_eq!((ch(a.x, a.y + 1), ch(a.right() - 1, a.y + 1)), ('│', '│'), "{at}");
-                    assert_eq!((ch(a.x, a.bottom() - 1), ch(a.right() - 1, a.bottom() - 1)), ('╰', '╯'), "{at}");
+                    assert_eq!((ch(a.x, a.bottom() - 1), ch(a.right() - 1, a.bottom() - 1)), ('└', '┘'), "{at}");
+                    // The title bar: whole cells between the borders, no half blocks.
+                    for x in a.x..a.right() {
+                        assert!(!('\u{2580}'..='\u{259f}').contains(&ch(x, a.y)), "{at}: half block at {x}");
+                    }
+                    for x in a.x + 1..a.right() - 1 {
+                        let bg = buf.get(x, a.y).unwrap().style.bg;
+                        assert!(bg == theme::DIALOG || bg == theme::TITLE_FOCUS, "{at}: title bar at {x}");
+                    }
                     for (_, b) in &rects {
                         let rows = a.y.max(b.y)..a.bottom().min(b.bottom());
                         if a.right() == b.x && !rows.is_empty() {
@@ -1647,7 +1643,7 @@ mod tests {
                             // Adjacent columns: a's right border, b's left border.
                             for y in rows {
                                 let pair = (ch(a.right() - 1, y), ch(b.x, y));
-                                assert!(matches!(pair.0, '│' | '▌' | '╯' | '╮') && matches!(pair.1, '│' | '▐' | '╰'), "{at}: row {y} {pair:?}");
+                                assert!(matches!(pair.0, '│' | '┘') && matches!(pair.1, '│' | '└'), "{at}: row {y} {pair:?}");
                             }
                         }
                         let cols = a.x.max(b.x)..a.right().min(b.right());
@@ -1674,6 +1670,14 @@ mod tests {
     }
 
     #[test]
+    fn split_dialogs_have_square_corners() {
+        let mut buf = Buffer::new(40, 10, theme::base());
+        dialog_at(&mut buf, Rect::new(2, 1, 30, 8), "KEYS  split panes", false);
+        let ch = |x: u16, y: u16| buf.get(x, y).unwrap().ch;
+        assert_eq!((ch(2, 1), ch(31, 1), ch(2, 8), ch(31, 8)), ('┌', '┐', '└', '┘'));
+    }
+
+    #[test]
     fn title_bar_is_the_state_dot_and_the_name_only() {
         use theme::State;
         for st in [State::Working, State::Waiting, State::Idle, State::Done, State::Exited, State::Unknown] {
@@ -1697,12 +1701,12 @@ mod tests {
         let mut buf = Buffer::new(60, 10, theme::base());
         let p = serde_json::json!({"name": "codex-rating", "agent": "codex", "harness": "codex", "model": "gpt-5.5", "lifecycle": "running", "activity": "blocked"});
         draw_pane(&mut buf, Rect::new(0, 0, 60, 10), "codex-rating", Some(&p), None, true, false, false);
-        assert_eq!(buf.row_text(0).trim_end(), "▐ ● codex-rating                                           ▌".trim_end());
+        assert_eq!(buf.row_text(0), format!("│ ● codex-rating{}│", " ".repeat(43)));
         assert_eq!(buf.get(2, 0).unwrap().style.fg, theme::WAITING);
         // ASCII: a filled bar, `*` for the dot.
         let mut buf = Buffer::new(30, 6, theme::base());
         draw_pane(&mut buf, Rect::new(0, 0, 30, 6), "a", None, None, false, false, true);
-        assert!(buf.row_text(0).starts_with("  * a"), "{:?}", buf.row_text(0));
+        assert!(buf.row_text(0).starts_with("| * a"), "{:?}", buf.row_text(0));
         assert!(buf.row_text(5).starts_with("+---"), "{:?}", buf.row_text(5));
     }
 
