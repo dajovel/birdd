@@ -1,5 +1,6 @@
 //! Split panes: up to four agents on screen at once, each in its own pane
-//! with a title bar (state, name, harness, model, state word). Typing goes
+//! with a rounded border and its title in the top border (a state-coloured
+//! dot and the agent name). Typing goes
 //! to the focused pane (teal border); the leader (Ctrl-] by default)
 //! commands the layout:
 //!
@@ -16,7 +17,7 @@
 
 use super::attach::{self, Arrow, Cmd, Leader, LeaderFilter};
 use super::input::{Decoder, Key, Mouse, MouseKind};
-use super::render::{Buffer, Rect, Renderer, Style};
+use super::render::{Buffer, Color, Rect, Renderer, Style};
 use super::ui::{self, Field};
 use super::{agents, data, term, theme, App};
 use crate::attach::{frame, input_frames, resize_frame, FRAME_DETACH};
@@ -338,9 +339,46 @@ pub fn load() -> Option<(Layout, bool)> {
     Layout::from_json(&serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?)
 }
 
-/// Where a pane's agent is drawn: under the border and the title bar.
+/// Where a pane's agent is drawn: under the title bar (the pane's top
+/// row), inside the side borders, above the bottom border.
 pub fn content(r: Rect) -> Rect {
-    Rect::new(r.x + 1, r.y + 2, r.w.saturating_sub(2), r.h.saturating_sub(3))
+    Rect::new(r.x + 1, r.y + 1, r.w.saturating_sub(2), r.h.saturating_sub(2))
+}
+
+/// A pane's frame: a rounded border on all four corners (teal when
+/// focused), like a Neovim float with `border = "rounded"`; the title sits
+/// in the top border (`╭─ ● name ───╮`), drawn by `draw_pane`. Only box
+/// drawing, no half blocks. Panes next to each other have their borders in
+/// adjacent columns (or rows): no blank cells between them.
+pub fn draw_frame(buf: &mut Buffer, r: Rect, focused: bool, ascii: bool) {
+    if r.w < 2 || r.h < 2 {
+        return;
+    }
+    let border = Style::new(if focused { theme::FOCUS } else { theme::BORDER }, theme::SURFACE);
+    let (x0, y0, x1, y1) = (r.x, r.y, r.right() - 1, r.bottom() - 1);
+    let (v, h, tl, tr, bl, br) = if ascii { ('|', '-', '+', '+', '+', '+') } else { ('│', '─', '╭', '╮', '╰', '╯') };
+    for y in y0 + 1..y1 {
+        buf.set(x0, y, v, border);
+        buf.set(x1, y, v, border);
+    }
+    for x in x0 + 1..x1 {
+        buf.set(x, y0, h, border);
+        buf.set(x, y1, h, border);
+    }
+    buf.set(x0, y0, tl, border);
+    buf.set(x1, y0, tr, border);
+    buf.set(x0, y1, bl, border);
+    buf.set(x1, y1, br, border);
+}
+
+/// The title bar's text: the state dot in the state's colour, then the
+/// agent name (bold when focused). No harness, model, or state word: the
+/// model can change mid-session, and the colour says the state.
+pub fn title_segs(name: &str, st: theme::State, gone: bool, focused: bool, bg: Color, ascii: bool) -> Vec<(String, Style)> {
+    let dot = if ascii { "*" } else { "●" };
+    let color = if gone { theme::DIM } else { st.color() };
+    let name_style = if focused { Style::new(theme::TEXT, bg).bold() } else { Style::new(theme::TEXT2, bg) };
+    vec![(" ".into(), Style::new(theme::TEXT, bg)), (dot.into(), Style::new(color, bg)), (" ".into(), Style::new(theme::TEXT, bg)), (name.to_string(), name_style)]
 }
 
 // Connections ---------------------------------------------------------------
@@ -1016,37 +1054,20 @@ fn put_segs(buf: &mut Buffer, x: u16, y: u16, max: u16, segs: &[(String, Style)]
     }
 }
 
-pub fn draw_pane(buf: &mut Buffer, r: Rect, name: &str, p: Option<&Value>, conn: Option<&Conn>, focused: bool, zoom: bool, ascii: bool) {
+pub fn draw_pane(buf: &mut Buffer, r: Rect, name: &str, p: Option<&Value>, conn: Option<&Conn>, focused: bool, _zoom: bool, ascii: bool) {
     if r.w < 4 || r.h < 4 {
         return;
     }
-    ui::draw_box(buf, r, "", focused, ascii);
-    let bg = if focused { theme::TITLE_FOCUS } else { theme::DIALOG };
-    let tr = Rect::new(r.x + 1, r.y + 1, r.w - 2, 1);
-    buf.fill(tr, Style::new(theme::TEXT, bg));
-    let (st, harness, model) = match p {
-        Some(p) => (agents::state_of(p), harness_of(p), p["model"].as_str().or(p["model_requested"].as_str()).unwrap_or("").to_string()),
-        None => (theme::State::Unknown, String::new(), String::new()),
-    };
-    let sc = Style::new(st.color(), bg);
-    let dim = Style::new(theme::DIM, bg);
-    let t2 = Style::new(theme::TEXT2, bg);
-    let mut segs = vec![(format!(" {} ", st.glyph(ascii)), sc), (name.to_string(), if focused { Style::new(theme::TEXT, bg).bold() } else { t2 }), ("  ".into(), t2)];
-    if !harness.is_empty() {
-        segs.push((harness, t2));
-    }
-    if !model.is_empty() {
-        segs.push((" · ".into(), dim));
-        segs.push((model, t2));
-    }
-    segs.push((" · ".into(), dim));
-    segs.push((if p.is_some() { st.word().to_string() } else { "gone".into() }, sc));
-    if zoom {
-        segs.push(((if ascii { "  [zoom]" } else { "  ⤢ zoom" }).into(), Style::new(theme::FOCUS, bg)));
-    }
+    let bg = theme::SURFACE;
+    draw_frame(buf, r, focused, ascii);
+    // The title in the top border: `╭─ ● name ───╮`.
+    let tr = Rect::new(r.x + 2, r.y, r.w.saturating_sub(4), 1);
+    let st = p.map(agents::state_of).unwrap_or(theme::State::Unknown);
+    let mut segs = title_segs(name, st, p.is_none(), focused, bg, ascii);
     if conn.is_some_and(|c| c.stream.is_some() && !c.write) {
         segs.push(("  observe".into(), Style::new(theme::WAITING, bg)));
     }
+    segs.push((" ".into(), Style::new(theme::TEXT, bg)));
     put_segs(buf, tr.x, tr.y, tr.w, &segs);
     let inner = content(r);
     match conn {
@@ -1065,6 +1086,13 @@ pub fn draw_pane(buf: &mut Buffer, r: Rect, name: &str, p: Option<&Value>, conn:
     }
 }
 
+/// A dialog centred on the screen (as `ui::dialog`).
+fn dialog(buf: &mut Buffer, w: u16, h: u16, title: &str, ascii: bool) -> Rect {
+    let w = w.min(buf.w.saturating_sub(2));
+    let h = h.min(buf.h.saturating_sub(2));
+    dialog_at(buf, Rect::new((buf.w - w) / 2, (buf.h - h) / 2, w, h), title, ascii)
+}
+
 /// A dialog box at `r` with a teal title block.
 fn dialog_at(buf: &mut Buffer, r: Rect, title: &str, ascii: bool) -> Rect {
     buf.fill(r, Style::new(theme::TEXT, theme::DIALOG));
@@ -1078,6 +1106,7 @@ fn dialog_at(buf: &mut Buffer, r: Rect, title: &str, ascii: bool) -> Rect {
         buf.set(r.x, y, l.v, border);
         buf.set(r.right() - 1, y, l.v, border);
     }
+    // Rounded corners, like the panes and the rest of the app.
     buf.set(r.x, r.y, l.tl, border);
     buf.set(r.right() - 1, r.y, l.tr, border);
     buf.set(r.x, r.bottom() - 1, l.bl, border);
@@ -1135,25 +1164,8 @@ impl Workspace {
             let st = if *err { Style::new(theme::ERROR, theme::BAR).bold() } else { theme::bar() };
             buf.put(1, y, &ui::clip(t, w as usize - 2), st, w - 2);
         } else {
-            let items = [
-                (format!("{lname} s"), "split"),
-                (format!("{lname} ←↑↓→"), "focus"),
-                (format!("{lname} z"), if self.layout.zoom { "unzoom" } else { "zoom" }),
-                (format!("{lname} x"), "close pane"),
-                (format!("{lname} ?"), "keys"),
-            ];
-            // Only what fits left of `Ctrl-] d back`.
-            let right_w = 17usize;
-            let mut used = 1usize;
-            let items: Vec<(&str, &str)> = items
-                .iter()
-                .map(|(k, v)| (k.as_str(), *v))
-                .take_while(|(k, v)| {
-                    used += crate::width::str_width(k) + 1 + crate::width::str_width(v) + 2;
-                    used + right_w + 1 <= w as usize
-                })
-                .collect();
-            ui::footer(&mut buf, y, &items, &[("Ctrl-] d", "back")]);
+            // Only the key list's key; the list itself has every binding.
+            ui::footer(&mut buf, y, &[(&format!("{lname} ?"), "keys")], &[]);
         }
         if let Some(ov) = &self.overlay {
             cursor = self.draw_overlay(&mut buf, app, ov, ascii);
@@ -1189,7 +1201,7 @@ impl Workspace {
             Overlay::Keys { sel } => {
                 let rows = key_rows("Ctrl-]");
                 let dw = 60u16.min(w.saturating_sub(4));
-                let r = ui::dialog(buf, dw, rows.len() as u16 + 6, "KEYS  split panes", ascii);
+                let r = dialog(buf, dw, rows.len() as u16 + 6, "KEYS  split panes", ascii);
                 for (i, (k, about, act)) in rows.iter().enumerate() {
                     let y = r.y + 1 + i as u16;
                     buf.put(r.x + 1, y, k, d(theme::TEXT).bold(), 14);
@@ -1211,7 +1223,7 @@ impl Workspace {
                     Purpose::Split(true) => "NEW PANE  split down",
                     Purpose::Swap => "SWAP AGENT",
                 };
-                let r = ui::dialog(buf, dw, list_h + 15, title, ascii);
+                let r = dialog(buf, dw, list_h + 15, title, ascii);
                 let mut y = r.y + 1;
                 buf.put(r.x + 1, y, "Show an agent", d(theme::FOCUS).bold(), 14);
                 buf.put(r.x + 15, y, " that is not on screen yet", d(theme::DIM), r.w.saturating_sub(15));
@@ -1249,7 +1261,7 @@ impl Workspace {
                 let mut cursor = None;
                 let rows: [(&str, String, &str); 4] = [
                     ("Tool", format!("{tool} {}", if ascii { "<>" } else { "◂▸" }), "←→ choose · from the harness list"),
-                    ("Model", String::new(), "--model; empty: the default"),
+                    ("Model", String::new(), "--model; empty: the agent's default"),
                     ("Folder", String::new(), "the agent's working folder"),
                     ("Name", String::new(), "empty: <tool>-<folder>, -2, -3"),
                 ];
@@ -1290,7 +1302,7 @@ impl Workspace {
                 let dw = 66u16.min(w.saturating_sub(4));
                 let n = m.options.len();
                 let dh = n as u16 + if m.confirm { 13 + m.waiting as u16 } else { 8 };
-                let r = ui::dialog(buf, dw, dh, &format!("CHANGE MODEL  {}", m.name), ascii);
+                let r = dialog(buf, dw, dh, &format!("CHANGE MODEL  {}", m.name), ascii);
                 let mut y = r.y + 1;
                 let cur = m.current.clone().unwrap_or_else(|| "(the agent's default)".into());
                 put_segs(buf, r.x + 1, y, r.w - 1, &[("Now   ".into(), d(theme::TEXT2)), (cur, d(theme::TEXT).bold())]);
@@ -1570,6 +1582,140 @@ mod tests {
         Rect::new(0, 1, 100, 21)
     }
 
+    fn layouts() -> Vec<(&'static str, Layout)> {
+        let mut side = Layout::single("a");
+        side.split(false, "b").unwrap();
+        let mut stack = Layout::single("a");
+        stack.split(true, "b").unwrap();
+        let mut three = Layout::single("a");
+        three.split(false, "b").unwrap();
+        three.split(true, "c").unwrap();
+        let mut grid = Layout::single("a");
+        grid.split(false, "b").unwrap();
+        grid.focus = "a".into();
+        grid.split(true, "c").unwrap();
+        grid.focus = "b".into();
+        grid.split(true, "d").unwrap();
+        vec![("2 side", side), ("2 stacked", stack), ("3", three), ("4 grid", grid)]
+    }
+
+    /// The gutter between panes is even: neighbours side by side have their
+    /// borders in adjacent columns (one column apart, centre to centre), and
+    /// stacked ones have the upper bottom line right above the lower title
+    /// bar (half a row apart). No blank cell between panes and none at the
+    /// outer edges, for every layout and several terminal sizes.
+    #[test]
+    fn panes_have_an_even_one_cell_gutter_at_every_size() {
+        for (w, h) in [(80u16, 24u16), (100, 23), (120, 40), (160, 48), (237, 61)] {
+            let area = Rect::new(0, 1, w, h - 2);
+            for (kind, l) in layouts() {
+                let rects = l.rects(area);
+                let mut buf = Buffer::new(w, h, theme::base());
+                for (n, r) in &rects {
+                    draw_pane(&mut buf, *r, n, None, None, *n == l.focus, false, false);
+                }
+                let ch = |x: u16, y: u16| buf.get(x, y).unwrap().ch;
+                let at = format!("{kind} at {w}x{h}");
+                // Outer edges: flush with the area on every side.
+                assert_eq!(rects.iter().map(|(_, r)| r.x).min(), Some(0), "{at}");
+                assert_eq!(rects.iter().map(|(_, r)| r.right()).max(), Some(w), "{at}");
+                assert_eq!(rects.iter().map(|(_, r)| r.y).min(), Some(1), "{at}");
+                assert_eq!(rects.iter().map(|(_, r)| r.bottom()).max(), Some(h - 1), "{at}");
+                let mut side_pairs = 0;
+                let mut stack_pairs = 0;
+                for (_, a) in &rects {
+                    // Every pane: title bar on its top row with half-block ends,
+                    // side borders below it, a rounded bottom.
+                    assert_eq!((ch(a.x, a.y), ch(a.right() - 1, a.y)), ('╭', '╮'), "{at}");
+                    assert_eq!((ch(a.x, a.y + 1), ch(a.right() - 1, a.y + 1)), ('│', '│'), "{at}");
+                    assert_eq!((ch(a.x, a.bottom() - 1), ch(a.right() - 1, a.bottom() - 1)), ('╰', '╯'), "{at}");
+                    // The title is in the top border (`╭─ ● name ───╮`): no
+                    // filled bar, no half blocks.
+                    assert_eq!(ch(a.x + 1, a.y), '─', "{at}");
+                    assert!(buf.row_text(a.y)[..].contains(&format!("─ ● {} ─", ["a", "b", "c", "d"].iter().find(|n| rects.iter().any(|(m, r)| m == *n && r == a)).unwrap())), "{at}");
+                    for x in a.x..a.right() {
+                        assert!(!('\u{2580}'..='\u{259f}').contains(&ch(x, a.y)), "{at}: half block at {x}");
+                        assert_eq!(buf.get(x, a.y).unwrap().style.bg, theme::SURFACE, "{at}: no filled title bar at {x}");
+                    }
+                    for (_, b) in &rects {
+                        let rows = a.y.max(b.y)..a.bottom().min(b.bottom());
+                        if a.right() == b.x && !rows.is_empty() {
+                            side_pairs += 1;
+                            // Adjacent columns: a's right border, b's left border.
+                            for y in rows {
+                                let pair = (ch(a.right() - 1, y), ch(b.x, y));
+                                assert!(matches!(pair.0, '│' | '╮' | '╯') && matches!(pair.1, '│' | '╭' | '╰'), "{at}: row {y} {pair:?}");
+                            }
+                        }
+                        let cols = a.x.max(b.x)..a.right().min(b.right());
+                        if a.bottom() == b.y && !cols.is_empty() {
+                            stack_pairs += 1;
+                            // Adjacent rows: a's bottom line, b's top border.
+                            for x in cols.clone().skip(1).take(cols.len().saturating_sub(2)) {
+                                assert_eq!(ch(x, a.bottom() - 1), '─', "{at}: col {x}");
+                            }
+                            assert_eq!((ch(b.x, b.y), ch(b.right() - 1, b.y)), ('╭', '╮'), "{at}");
+                        }
+                    }
+                }
+                let want = match kind {
+                    "2 side" => (1, 0),
+                    "2 stacked" => (0, 1),
+                    "3" => (2, 1),
+                    _ => (2, 2),
+                };
+                assert_eq!((side_pairs, stack_pairs), want, "{at}");
+            }
+        }
+    }
+
+    #[test]
+    fn split_dialogs_have_rounded_corners() {
+        let mut buf = Buffer::new(40, 10, theme::base());
+        dialog_at(&mut buf, Rect::new(2, 1, 30, 8), "KEYS  split panes", false);
+        let ch = |x: u16, y: u16| buf.get(x, y).unwrap().ch;
+        assert_eq!((ch(2, 1), ch(31, 1), ch(2, 8), ch(31, 8)), ('╭', '╮', '╰', '╯'));
+    }
+
+    #[test]
+    fn title_bar_is_the_state_dot_and_the_name_only() {
+        use theme::State;
+        for st in [State::Working, State::Waiting, State::Idle, State::Done, State::Exited, State::Unknown] {
+            for focused in [false, true] {
+                let bg = if focused { theme::TITLE_FOCUS } else { theme::DIALOG };
+                let segs = title_segs("codex-rating", st, false, focused, bg, false);
+                let text: String = segs.iter().map(|(t, _)| t.as_str()).collect();
+                assert_eq!(text, " ● codex-rating", "{st:?}");
+                assert_eq!(segs[1].1.fg, st.color(), "the dot has the state's colour: {st:?}");
+                assert_eq!(segs[3].1.bold, focused, "the name is bold only when focused");
+            }
+        }
+        assert_eq!(State::Working.color(), theme::WORKING);
+        assert_eq!(State::Waiting.color(), theme::WAITING);
+        assert_eq!(State::Idle.color(), theme::DIM);
+        assert_eq!(State::Done.color(), theme::DONE);
+        assert_eq!(State::Exited.color(), theme::EXITED);
+        // A pane whose agent is gone: a dim dot.
+        assert_eq!(title_segs("x", State::Working, true, false, theme::DIALOG, false)[1].1.fg, theme::DIM);
+        // Drawn: the title row holds nothing else (no harness, model, or state word).
+        let mut buf = Buffer::new(60, 10, theme::base());
+        let p = serde_json::json!({"name": "codex-rating", "agent": "codex", "harness": "codex", "model": "gpt-5.5", "lifecycle": "running", "activity": "blocked"});
+        draw_pane(&mut buf, Rect::new(0, 0, 60, 10), "codex-rating", Some(&p), None, true, false, false);
+        assert_eq!(buf.row_text(0), format!("╭─ ● codex-rating {}╮", "─".repeat(41)));
+        assert_eq!(buf.get(3, 0).unwrap().style.fg, theme::WAITING);
+        assert!(buf.get(5, 0).unwrap().style.bold, "the focused name is bold");
+        assert_eq!(buf.get(0, 0).unwrap().style.fg, theme::FOCUS, "teal border when focused");
+        assert_eq!(buf.row_text(9), format!("╰{}╯", "─".repeat(58)));
+        let mut buf = Buffer::new(60, 10, theme::base());
+        draw_pane(&mut buf, Rect::new(0, 0, 60, 10), "codex-rating", Some(&p), None, false, false, false);
+        assert!(!buf.get(5, 0).unwrap().style.bold && buf.get(0, 0).unwrap().style.fg == theme::BORDER);
+        // ASCII: a filled bar, `*` for the dot.
+        let mut buf = Buffer::new(30, 6, theme::base());
+        draw_pane(&mut buf, Rect::new(0, 0, 30, 6), "a", None, None, false, false, true);
+        assert!(buf.row_text(0).starts_with("+- * a -"), "{:?}", buf.row_text(0));
+        assert!(buf.row_text(5).starts_with("+---"), "{:?}", buf.row_text(5));
+    }
+
     #[test]
     fn layouts_split_close_swap_and_cap_at_four() {
         let mut l = Layout::single("a");
@@ -1643,7 +1789,7 @@ mod tests {
 
     #[test]
     fn content_is_inside_the_border_and_the_title_bar() {
-        assert_eq!(content(Rect::new(0, 1, 50, 21)), Rect::new(1, 3, 48, 18));
+        assert_eq!(content(Rect::new(0, 1, 50, 21)), Rect::new(1, 2, 48, 19));
     }
 
     #[test]

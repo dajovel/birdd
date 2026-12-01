@@ -97,7 +97,7 @@ Focus has three cues at once, so it reads without color too:
 ### Agents tab
 
 ```
- ▸ Agents 6 ◆1   Inbox 3   Commands   Config                          birdd ● running
+ ▸ Agents 6 ◆1   Inbox 3   Commands   Config                                      ●
 ╭─ AGENTS ──────────────────────────╮╭─ claude-tui-design · working · ~/src/birdd ─────────╮
 │▌◆ codex-fix-login    waiting  2m  ││ ● Reading src/cli/commands.rs                        │
 │ ● claude-tui-design  working 14m  ││   ⎿  Read 1210 lines                                 │
@@ -162,7 +162,7 @@ you type in it.
 ### Commands tab
 
 ```
-   Agents 6 ◆1   Inbox 3  ▸ Commands   Config                         birdd ● running
+   Agents 6 ◆1   Inbox 3  ▸ Commands   Config                                     ●
 ╭─ COMMANDS  /re▏ ────────────╮╭─ rename ──────────────────────────────────────────────╮
 │ read                        ││ bird rename <old> <new>                               │
 │▌rename                      ││ bird rename --self <new>                              │
@@ -211,7 +211,7 @@ you type in it.
 Shown only while `bird inbox status` says on (turn it on from Config).
 
 ```
-   Agents 6 ◆1  ▸ Inbox 3   Commands   Config                         birdd ● running
+   Agents 6 ◆1  ▸ Inbox 3   Commands   Config                                     ●
 ╭─ INBOX  3 unread · 41 kept ───────────────────────────────────────────────────────────╮
 │▌◆ 412  14:02  codex-fix-login   waiting  Do you want to proceed? 1 Yes 2 Always 3 No  │
 │ ✓ 411  13:58  grok-notes        done     Added the summary to notes/2026-11-30.md     │
@@ -232,7 +232,7 @@ dialog).
 ### Config tab
 
 ```
-   Agents 6 ◆1   Inbox 3   Commands  ▸ Config                         birdd ● running
+   Agents 6 ◆1   Inbox 3   Commands  ▸ Config                                     ●
 ╭─ SETTINGS ──────────────────────────────────╮╭─ notify ─────────────────────────────╮
 │ Bird                                        ││ Webhook on state changes.            │
 │   Bird enabled                    [■ on ]   ││                                      │
@@ -350,9 +350,18 @@ Cancel focused. There is no "don't ask again".
 
 Up to four agents on screen at once (mockups: `docs/tui-mockup-splits-*.svg`).
 The tab bar says `split N/4` (`· zoom` while zoomed). Each pane has a
-rounded border (teal when focused) and a title bar: state glyph, agent
-name, harness, model, state word (`observe` when another client holds the
-writable attach). Typing goes to the focused pane.
+rounded border on all four corners (`#525252`, teal when focused), like a
+Neovim float with `border = "rounded"`, and its title in the top border:
+`╭─ ● name ───╮`, a dot in the state's colour (working blue, waiting
+amber, idle grey-blue, done green, exited plum) and the agent name, bold
+when focused (`observe` when another client holds the writable attach).
+No harness, model, or state word: the model can change mid-session. No
+filled title bar and no half blocks (macOS Terminal.app draws those from
+the font, with a notch). Panes sit next to each other with no blank cells:
+the borders of neighbours are in adjacent columns or rows. The footer
+shows only `Ctrl-] ? keys`; the key list has every binding. The Model
+field in the new-pane form is optional: empty starts the agent on its own
+default (no `--model`). Typing goes to the focused pane.
 
 | Key | Action |
 |---|---|
@@ -499,7 +508,11 @@ socket. Helper threads only do blocking I/O and send messages over
   stderr, with the timeout.
 - **inbox**: re-read when an event arrives or every 5 s while the tab shows.
 
-If the socket goes away, the status line says "birdd stopped" and the TUI
+The daemon's status is one dot at the tab bar's right end, no words:
+green running, red stopped, amber when a newer birdd is on disk, dim while
+connecting.
+
+If the socket goes away, the dot turns red and the TUI
 keeps the last list (dimmed); it never starts or restarts the daemon on its
 own (`bird status` rules). Config still works, since config is files.
 
