@@ -376,8 +376,8 @@ impl Dialog {
                 for (i, (n, label)) in a.options.iter().enumerate() {
                     let st = if i == a.sel { Style::new(theme::TEXT, theme::SELECT).bold() } else { dstyle() };
                     buf.fill(super::render::Rect::new(r.x, y, r.w, 1), st);
-                    if i == a.sel {
-                        buf.put(r.x, y, if ascii { ">" } else { "▌" }, Style::new(theme::FOCUS, theme::SELECT), 1);
+                    if i == a.sel && ascii {
+                        buf.put(r.x, y, ">", Style::new(theme::FOCUS, theme::SELECT), 1);
                     }
                     buf.put(r.x + 2, y, n, Style::new(theme::WAITING, st.bg).bold(), 3);
                     buf.put(r.x + 5, y, label, st, r.w.saturating_sub(5));
@@ -405,8 +405,8 @@ impl Dialog {
                     let bg = if sel { if n.focus == 0 { theme::SELECT } else { theme::SELECT_DIM } } else { theme::DIALOG };
                     let st = Style::new(if avail { theme::TEXT } else { theme::DIM }, bg);
                     buf.fill(super::render::Rect::new(r.x + 10, y, r.w.saturating_sub(10), 1), st);
-                    if sel && n.focus == 0 {
-                        buf.put(r.x + 10, y, if ascii { ">" } else { "▌" }, Style::new(theme::FOCUS, bg), 1);
+                    if sel && n.focus == 0 && ascii {
+                        buf.put(r.x + 10, y, ">", Style::new(theme::FOCUS, bg), 1);
                     }
                     let name = h["name"].as_str().unwrap_or("");
                     let label = h["label"].as_str().unwrap_or(name);
