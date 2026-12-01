@@ -1467,7 +1467,7 @@ fn set_inbox(key: &str, value: &str) -> Result<(), BirdError> {
 }
 
 const CONFIG_USAGE: &str =
-    "usage: bird config [sounds|notifications|show_last_screen on|off] [--json]\n       bird config sound_events.done|sound_events.blocked|notification_events.done|notification_events.blocked on|off\n       bird config tui.mouse|tui.ascii|tui.motion on|off | tui.leader C-]|C-^|C-_ | tui.attach rendered|passthrough | tui.labels words|shapes\n       bird config guard.block_esc|guard.refuse_mid_turn on|off";
+    "usage: bird config [sounds|notifications|show_last_screen on|off] [--json]\n       bird config sound_events.done|sound_events.blocked|notification_events.done|notification_events.blocked on|off\n       bird config tui.mouse|tui.ascii|tui.motion on|off | tui.leader KEY (a Ctrl key: C-] default, C-b, C-a, ...) | tui.attach rendered|passthrough | tui.labels words|shapes\n       bird config guard.block_esc|guard.refuse_mid_turn on|off";
 
 fn cmd_config(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     match args {
@@ -1501,7 +1501,8 @@ fn cmd_config(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
                 (_, "off" | "false") => json!(false),
                 _ => return Err(usage(CONFIG_USAGE)),
             };
-            config::set_tui_key(k, v).map_err(|_| usage(CONFIG_USAGE))?;
+            // A refused leader says why (Ctrl-C interrupts the agent, ...).
+            config::set_tui_key(k, v).map_err(|e| if k == "leader" { e } else { usage(CONFIG_USAGE) })?;
         }
         [key, value] => {
             let on = match *value {
@@ -2531,7 +2532,7 @@ Bird is off until `bird enable`.
   bird config sound_events.done|sound_events.blocked on|off
   bird config notification_events.done|notification_events.blocked on|off
   bird config tui.mouse|tui.ascii|tui.motion on|off
-  bird config tui.leader C-]|C-^|C-_
+  bird config tui.leader C-]|C-b|C-a|... (a Ctrl key)
   bird config tui.attach rendered|passthrough
   bird config tui.labels words|shapes
   bird notify on|off|status [--json]

@@ -160,13 +160,8 @@ impl LeaderFilter {
     }
 }
 
-fn leader_name(b: u8) -> String {
-    match b {
-        0x1d => "Ctrl-]".into(),
-        0x1e => "Ctrl-^".into(),
-        0x1f => "Ctrl-_".into(),
-        b => format!("0x{b:02x}"),
-    }
+pub fn leader_name(b: u8) -> String {
+    crate::config::leader_label(b)
 }
 
 fn title(text: &str) {
@@ -533,5 +528,34 @@ mod tests {
         let sent: Vec<u8> = got.iter().filter_map(|l| if let Leader::Send(b) = l { Some(b.clone()) } else { None }).flatten().collect();
         assert_eq!(sent, b"\x1b[200~x\x1dy\x1b[201~".to_vec());
         assert_eq!(got.last(), Some(&Leader::Detach));
+    }
+
+    /// Any configured leader works for every leader action; Ctrl-] is then
+    /// an ordinary key that goes to the pane.
+    #[test]
+    fn a_custom_leader_does_every_action() {
+        for leader in [0x02u8, 0x01, 0x1e, 0x1f, 0x18] {
+            let l = leader;
+            let mut f = LeaderFilter::new(l);
+            let two = |c: u8| vec![l, c];
+            assert_eq!(f.feed(&two(b'd')), vec![Leader::Detach], "{l:#x}");
+            assert_eq!(f.feed(&two(b'q')), vec![Leader::Detach]);
+            assert_eq!(f.feed(&two(l)), vec![Leader::Send(vec![l])], "leader twice sends one");
+            assert_eq!(f.feed(&two(b'n')), vec![Leader::Switch(1)]);
+            assert_eq!(f.feed(&two(b'p')), vec![Leader::Switch(-1)]);
+            assert_eq!(f.feed(&two(b'?')), vec![Leader::Help]);
+            for (c, cmd) in [(b's', Cmd::Menu), (b'z', Cmd::Zoom), (b'x', Cmd::Close), (b'w', Cmd::Swap), (b'm', Cmd::Model), (b'a', Cmd::NextWaiting)] {
+                assert_eq!(f.feed(&two(c)), vec![Leader::Cmd(cmd)], "{l:#x} {}", c as char);
+            }
+            let mut arrow = vec![l];
+            arrow.extend_from_slice(b"\x1b[D");
+            assert_eq!(f.feed(&arrow), vec![Leader::Cmd(Cmd::Focus(Arrow::Left))]);
+            assert_eq!(f.feed(&[l]), vec![Leader::Pending]);
+            assert_eq!(f.feed(b"k"), vec![Leader::Unknown]);
+            // The old default is now a plain key for the agent.
+            if l != 0x1d {
+                assert_eq!(f.feed(b"\x1dd"), vec![Leader::Send(b"\x1dd".to_vec())]);
+            }
+        }
     }
 }

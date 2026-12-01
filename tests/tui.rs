@@ -1323,3 +1323,85 @@ fn agents_tab_matches_the_split_style() {
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
 }
+
+/// A custom leader: `bird config tui.leader` refuses keys that would break
+/// things (and keeps the old one); with Ctrl-b set, the split view shows
+/// Ctrl-b in every hint, every leader action works with it, and Ctrl-] is
+/// then an ordinary key that reaches the agent.
+#[test]
+fn custom_leader_drives_the_split_view_and_shows_in_every_hint() {
+    let env = Env::new(true);
+    let leader = |env: &Env| -> String {
+        let v: serde_json::Value = serde_json::from_slice(&ok(&env.bird(&["config", "--json"])).stdout).unwrap();
+        v["tui"]["leader"].as_str().unwrap_or_default().to_string()
+    };
+    assert_eq!(leader(&env), "C-]", "the default");
+    for (bad, why) in [("b", "Ctrl key"), ("Enter", "Ctrl key"), ("Esc", "Ctrl key"), ("Tab", "Ctrl key"), ("C-c", "interrupts"), ("Ctrl-m", "Enter"), ("C-[", "Esc"), ("C-z", "suspends")] {
+        let out = env.bird(&["config", "tui.leader", bad]);
+        assert!(!out.status.success(), "{bad} is refused");
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(text.contains(why), "{bad}: {text}");
+        assert_eq!(leader(&env), "C-]", "{bad} changed nothing");
+    }
+    ok(&env.bird(&["config", "tui.leader", "Ctrl-b"]));
+    assert_eq!(leader(&env), "C-b", "stored by its short name");
+
+    let sh = ["/bin/sh", "-c", "printf 'MARK-%s\\n' \"$BIRD_MARK\"; stty raw -echo; exec cat -v"];
+    for n in ["a1", "a2"] {
+        run_marked(&env, n, &sh);
+    }
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("a2", 10), "{}", t.screen());
+    t.send(b"v");
+    assert!(t.wait_panes(1, 5), "{}", t.screen());
+    // The first-run hint, with Ctrl-b.
+    assert!(t.wait_for("Ctrl-b then s split", 3), "{}", t.screen());
+    // Ctrl-b ?: the key list, every binding with Ctrl-b.
+    t.send(b"\x02?");
+    assert!(t.wait_for("KEYS  split panes", 3), "{}", t.screen());
+    for k in ["Ctrl-b s", "Ctrl-b z", "Ctrl-b x", "Ctrl-b a", "Ctrl-b d", "Ctrl-b Ctrl-b"] {
+        assert!(t.screen().contains(k), "{k}: {}", t.screen());
+    }
+    assert!(!t.screen().contains("Ctrl-]"), "{}", t.screen());
+    t.send(b"?");
+    let end = Instant::now() + Duration::from_secs(6);
+    while !t.vt.screen_lines()[39].ends_with(" Ctrl-b ? keys ─╯") && Instant::now() < end {
+        t.pump(200);
+    }
+    assert!(t.vt.screen_lines()[39].ends_with(" Ctrl-b ? keys ─╯"), "{}", t.screen());
+    // Ctrl-b s: the pane menu, its hint with Ctrl-b; split right with a2.
+    t.send(b"\x02s");
+    assert!(t.wait_for("right-click a pane, or Ctrl-b s", 3), "{}", t.screen());
+    assert!(!t.screen().contains("Change model"), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("NEW PANE  split right", 3), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_panes(2, 5), "{}", t.screen());
+    // Ctrl-b z: zoom, marked after birdd; again: back.
+    t.send(b"\x02z");
+    assert!(t.wait_panes(1, 3), "{}", t.screen());
+    assert!(t.vt.screen_lines()[0].starts_with("╭─ birdd ● zoom ─ "), "{}", t.screen());
+    t.send(b"\x02z");
+    assert!(t.wait_panes(2, 3), "{}", t.screen());
+    assert!(!t.vt.screen_lines()[0].contains("zoom"), "{}", t.screen());
+    // Ctrl-b ←: focus a1. Ctrl-] is an ordinary key there now; Ctrl-b Ctrl-b sends one Ctrl-b.
+    t.send(b"\x02\x1b[D");
+    t.pump(300);
+    t.send(b"\x1dX\x02\x02Y");
+    let end = Instant::now() + Duration::from_secs(5);
+    while !read_of(&env, "a1").contains("^]X^BY") && Instant::now() < end {
+        t.pump(100);
+    }
+    assert!(read_of(&env, "a1").contains("^]X^BY"), "{}", read_of(&env, "a1"));
+    assert!(!read_of(&env, "a2").contains("^]X"));
+    // Ctrl-b k: not a command; the note names Ctrl-b.
+    t.send(b"\x02k");
+    assert!(t.wait_for("Ctrl-b ? shows the split keys", 3), "{}", t.screen());
+    // Ctrl-b x closes a1's pane; Ctrl-b d goes back to the app.
+    t.send(b"\x02x");
+    assert!(t.wait_panes(1, 3), "{}", t.screen());
+    t.send(b"\x02d");
+    assert!(t.wait_for("─ AGENTS ", 5), "{}", t.screen());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}

@@ -397,11 +397,7 @@ impl App {
                     mouse: t["mouse"] == true,
                     ascii: t["ascii"] == true,
                     motion: t["motion"] == true,
-                    leader: match t["leader"].as_str() {
-                        Some("C-^") => 0x1e,
-                        Some("C-_") => 0x1f,
-                        _ => 0x1d,
-                    },
+                    leader: t["leader"].as_str().and_then(|l| crate::config::parse_leader(l).ok()).map_or(0x1d, |(_, b)| b),
                     rendered: t["attach"] != "passthrough",
                     shapes: t["labels"] == "shapes",
                 };
@@ -564,7 +560,7 @@ impl App {
                 self.tab = Tab::Agents;
                 self.sync_preview();
             }
-            Key::Char('?') => self.panel = Some(keys::Panel::new(self.tab)),
+            Key::Char('?') => self.panel = Some(keys::Panel::new(self.tab).leader(self.opts.leader)),
             Key::Char('q') | Key::Ctrl('c') => self.quit = true,
             key => return self.tab_key(key),
         }
@@ -596,7 +592,7 @@ impl App {
         match key {
             Key::Tab | Key::BackTab | Key::Esc => self.header = false,
             Key::Enter | Key::Down | Key::Char(' ') | Key::Char('j') => self.menu = Some(0),
-            Key::Char('?') => self.panel = Some(keys::Panel::new(self.tab)),
+            Key::Char('?') => self.panel = Some(keys::Panel::new(self.tab).leader(self.opts.leader)),
             Key::Char('q') | Key::Ctrl('c') => self.quit = true,
             _ => return false,
         }

@@ -460,7 +460,7 @@ pub(super) static COMMANDS: &[CommandDef] = &[
             "config notify.hold_s|notify.agent_gap_s|notify.max_per_hour N",
             "config sound_events.done|sound_events.blocked|notification_events.done|notification_events.blocked on|off",
             "config tui.mouse|tui.ascii|tui.motion on|off",
-            "config tui.leader C-]|C-^|C-_",
+            "config tui.leader C-]|C-b|C-a|... (a Ctrl key)",
             "config tui.attach rendered|passthrough",
             "config tui.labels words|shapes",
         ],
