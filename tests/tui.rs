@@ -809,12 +809,18 @@ fn layout_file(env: &Env) -> serde_json::Value {
 /// right above the lower title bar. No blank row or column anywhere.
 fn grid_gutter(t: &Term, w: usize, h: usize) {
     let ch = |r: usize, c: usize| t.vt.cell(r, c).ch;
-    let mid = (1..h - 1).find(|&r| ch(r, 0) == '╰').expect("a bottom line");
+    let mid = (1..h - 1).find(|&r| ch(r, 0) == '└').expect("a bottom line");
     assert!(mid < h - 3, "the top row of panes ends before the last: {}", t.screen());
-    let split = (1..w).find(|&c| ch(1, c) == '▌').expect("a title bar end") + 1;
-    for (r, want) in [(1, "▐▌▐▌"), (mid, "╰╯╰╯"), (mid + 1, "▐▌▐▌"), (h - 2, "╰╯╰╯")] {
+    let split = (1..w).find(|&c| ch(1, c) == '│').expect("a title bar end") + 1;
+    for (r, want) in [(1, "││││"), (mid, "└┘└┘"), (mid + 1, "││││"), (h - 2, "└┘└┘")] {
         let got: String = [ch(r, 0), ch(r, split - 1), ch(r, split), ch(r, w - 1)].iter().collect();
         assert_eq!(got, want, "row {r}: {}", t.screen());
+    }
+    // No half blocks anywhere in the frames or title bars.
+    for r in 1..h - 1 {
+        for c in 0..w {
+            assert!(!('\u{2580}'..='\u{259f}').contains(&ch(r, c)), "half block at row {r} col {c}");
+        }
     }
     for r in (2..mid).chain(mid + 2..h - 2) {
         let got: String = [ch(r, 0), ch(r, split - 1), ch(r, split), ch(r, w - 1)].iter().collect();
@@ -842,9 +848,21 @@ fn split_view_layouts_menu_picker_zoom_close_and_sizes() {
     t.send(b"v");
     assert!(t.wait_for("split 1/4", 5), "{}", t.screen());
     let lines = t.vt.screen_lines();
-    assert!(lines[1].starts_with("▐ ● a1"), "the title bar is the top row, dot and name: {}", lines[1]);
-    assert!(!lines[1].contains('·') && lines[1].trim_end().ends_with('▌'), "{}", lines[1]);
-    assert!(lines[39].contains("Ctrl-] s split") && lines[39].contains("Ctrl-] d back"), "{}", lines[39]);
+    assert!(lines[1].starts_with("│ ● a1"), "the title bar is the top row, dot and name: {}", lines[1]);
+    assert!(!lines[1].contains('·') && lines[1].trim_end().ends_with('│'), "{}", lines[1]);
+    assert_eq!(lines[39].trim(), "Ctrl-] ? keys", "the footer has only the key list's key");
+    // Ctrl-] ? opens the key list (square box), with every binding; ? closes it.
+    t.send(b"\x1d?");
+    assert!(t.wait_for("KEYS  split panes", 3), "{}", t.screen());
+    for k in ["Ctrl-] s", "Ctrl-] z", "Ctrl-] x", "Ctrl-] w", "Ctrl-] m", "Ctrl-] d"] {
+        assert!(t.screen().contains(k), "{k}: {}", t.screen());
+    }
+    let top = t.vt.screen_lines().iter().position(|l| l.contains("KEYS  split panes")).unwrap();
+    assert!(t.vt.screen_lines()[top].contains("┌─ KEYS") || t.vt.screen_lines()[top].contains('┌'), "{}", t.screen());
+    assert!(!t.screen().contains('╭') && !t.screen().contains('╰'), "square corners: {}", t.screen());
+    t.send(b"?");
+    t.pump(300);
+    assert!(!t.screen().contains("KEYS  split panes"), "{}", t.screen());
     // One pane at 120x40: the agent fills it (118 x 36).
     assert_eq!(wait_size(&mut t, &env, "a1", (118, 36)), (118, 36));
     assert!(t.wait_for("MARK-a1", 5), "{}", t.screen());
@@ -967,7 +985,7 @@ fn split_view_new_agent_right_click_model_and_restore() {
     t.send(b"v");
     assert!(t.wait_for("split 1/4", 5), "{}", t.screen());
     // The title bar: the state dot and the name only (no harness, model, or state word).
-    assert!(t.wait_for("▐ ● c1", 5), "{}", t.screen());
+    assert!(t.wait_for("│ ● c1", 5), "{}", t.screen());
     let title = t.vt.screen_lines()[1].clone();
     assert!(!title.contains("opus") && !title.contains("claude") && !title.contains('·'), "{title:?}");
 
@@ -1065,7 +1083,7 @@ fn daemon_dot_and_a_new_agent_without_a_model() {
     assert!(out["model_requested"].is_null() && !out["argv"].to_string().contains("--model"), "{out}");
     // Two side by side: one column apart, title bars on the top row.
     let l1 = t.vt.screen_lines()[1].clone();
-    assert!(l1.contains("▌▐"), "adjacent title bar ends: {l1:?}");
+    assert!(l1.contains("││"), "adjacent title bar ends: {l1:?}");
     // Stop the daemon: the dot turns red. (The app starts a stopped daemon
     // once on its own while Bird is enabled, so stop it again after that.)
     let mut red = false;
