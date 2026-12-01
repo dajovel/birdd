@@ -39,6 +39,8 @@ pub fn entries(tab: Tab) -> Vec<Entry> {
             e("S", "priority / name order", Some(Char('S'))),
             e("/", "filter by name", Some(Char('/'))),
             e("→", "focus the preview", Some(Right)),
+            e("v", "split view: up to 4 agents", Some(Char('v'))),
+            e("Ctrl-] s", "split menu (while attached)", None),
             e("Ctrl-] d", "detach (while attached)", None),
         ],
         Tab::Commands => vec![

@@ -17,6 +17,8 @@ pub const BORDER: Color = rgb(0x525252);
 pub const FOCUS: Color = rgb(0x73daca);
 pub const SELECT: Color = rgb(0x383838);
 pub const SELECT_DIM: Color = rgb(0x222222);
+/// The focused split pane's title bar.
+pub const TITLE_FOCUS: Color = rgb(0x2a3b39);
 pub const MATCH: Color = rgb(0x0db9d7);
 pub const WORKING: Color = rgb(0x7aa2f7);
 /// The working dot's dim step, only with `tui.motion` on.

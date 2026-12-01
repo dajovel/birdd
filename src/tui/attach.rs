@@ -6,6 +6,9 @@
 //! - leader leader: one real leader byte to the pane
 //! - leader `n` / `p`: the next / previous agent
 //! - leader `?`: the keys, in the terminal title
+//! - leader `s`: the split menu (rendered attach and the split view); in
+//!   the split view also arrows (focus), `z` (zoom), `x` (close pane),
+//!   `w` (swap agent), `m` (change model)
 //! - leader anything else: nothing is sent
 //!
 //! Pasted text (inside bracketed-paste markers) never triggers the leader.
@@ -28,6 +31,28 @@ pub enum End {
     /// The pane exited or the daemon ended the stream.
     Ended,
     Quit,
+    /// Leader `s`: open the split view on this agent, with its menu.
+    Split,
+}
+
+/// A split-view command after the leader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cmd {
+    Menu,
+    /// Focus the pane above, below, left, or right: `A` `B` `D` `C`.
+    Focus(Arrow),
+    Zoom,
+    Close,
+    Swap,
+    Model,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arrow {
+    Up,
+    Down,
+    Left,
+    Right,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -40,6 +65,8 @@ pub enum Leader {
     /// The leader was pressed and waits for its second key.
     Pending,
     Unknown,
+    /// A split-view command (`s`, arrows, `z`, `x`, `w`, `m`).
+    Cmd(Cmd),
 }
 
 /// Splits keyboard bytes into what goes to the pane and leader commands.
@@ -61,7 +88,10 @@ impl LeaderFilter {
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Leader> {
         let mut out = Vec::new();
         let mut send = Vec::new();
-        for &b in bytes {
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            i += 1;
             // Track bracketed paste from the bytes themselves.
             self.tail.push(b);
             if self.tail.len() > 6 {
@@ -72,11 +102,35 @@ impl LeaderFilter {
                 if !send.is_empty() {
                     out.push(Leader::Send(std::mem::take(&mut send)));
                 }
+                // An arrow after the leader: `ESC [ X` or `ESC O X`, read
+                // whole (a lone Escape after the leader sends nothing).
+                if b == 0x1b {
+                    let arrow = match (bytes.get(i), bytes.get(i + 1)) {
+                        (Some(b'[') | Some(b'O'), Some(x)) => {
+                            i += 2;
+                            match x {
+                                b'A' => Some(Arrow::Up),
+                                b'B' => Some(Arrow::Down),
+                                b'C' => Some(Arrow::Right),
+                                b'D' => Some(Arrow::Left),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    out.push(arrow.map(|a| Leader::Cmd(Cmd::Focus(a))).unwrap_or(Leader::Unknown));
+                    continue;
+                }
                 out.push(match b {
                     b'd' | b'q' | b'D' | b'Q' => Leader::Detach,
                     b'n' => Leader::Switch(1),
                     b'p' => Leader::Switch(-1),
                     b'?' => Leader::Help,
+                    b's' => Leader::Cmd(Cmd::Menu),
+                    b'z' => Leader::Cmd(Cmd::Zoom),
+                    b'x' => Leader::Cmd(Cmd::Close),
+                    b'w' => Leader::Cmd(Cmd::Swap),
+                    b'm' => Leader::Cmd(Cmd::Model),
                     x if x == self.leader => Leader::Send(vec![self.leader]),
                     _ => Leader::Unknown,
                 });
@@ -197,7 +251,7 @@ pub fn passthrough(rt: &Path, name: &str, observe: bool, leader: u8, wake: i32) 
                     Leader::Switch(d) => result = Some(End::Switch(d)),
                     Leader::Pending => title(&format!("birdd · {name} · LEADER: d detach · n/p next/prev · {lname} sends {lname}")),
                     Leader::Help => title(&format!("birdd · {lname} d detach · {lname} n/p next/prev · {lname} {lname} sends {lname}")),
-                    Leader::Unknown => title(&format!("birdd · {name} · {lname} d detaches")),
+                    Leader::Unknown | Leader::Cmd(_) => title(&format!("birdd · {name} · {lname} d detaches")),
                 }
                 if result.is_some() {
                     break;
@@ -301,7 +355,7 @@ pub fn rendered(rt: &Path, name: &str, observe: bool, leader: u8, wake: i32, mod
             let tag = if observe { " OBSERVING " } else { " ATTACHED " };
             x += frame.put(x, 0, tag, theme::focus_block(), w);
             let text = if pending {
-                format!(" LEADER: d detach · n/p next/prev agent · {lname} sends {lname} · ? keys")
+                format!(" LEADER: d detach · n/p next/prev agent · s split · {lname} sends {lname} · ? keys")
             } else if let Some(n) = &note {
                 format!(" {name} · {n}")
             } else if observe {
@@ -390,8 +444,9 @@ pub fn rendered(rt: &Path, name: &str, observe: bool, leader: u8, wake: i32, mod
                     Leader::Detach => result = Some(End::Detached),
                     Leader::Switch(d) => result = Some(End::Switch(d)),
                     Leader::Pending => pending = true,
-                    Leader::Help => note = Some(format!("{lname} d detach · {lname} n / p next / previous agent · {lname} {lname} sends {lname}")),
-                    Leader::Unknown => note = Some(format!("{lname} d detaches")),
+                    Leader::Help => note = Some(format!("{lname} d detach · {lname} n / p next / previous agent · {lname} s split · {lname} {lname} sends {lname}")),
+                    Leader::Cmd(Cmd::Menu) => result = Some(End::Split),
+                    Leader::Unknown | Leader::Cmd(_) => note = Some(format!("{lname} d detaches · {lname} s splits")),
                 }
                 if result.is_some() {
                     break;
@@ -412,7 +467,7 @@ pub fn rendered(rt: &Path, name: &str, observe: bool, leader: u8, wake: i32, mod
 }
 
 /// Write on a non-blocking stream, waiting while it is full.
-fn write_blocking(stream: &mut std::os::unix::net::UnixStream, mut bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_blocking(stream: &mut std::os::unix::net::UnixStream, mut bytes: &[u8]) -> std::io::Result<()> {
     while !bytes.is_empty() {
         match stream.write(bytes) {
             Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
@@ -446,7 +501,13 @@ mod tests {
         assert_eq!(f.feed(b"\x1d\x1d"), vec![Leader::Send(vec![0x1d])]);
         assert_eq!(f.feed(b"\x1d"), vec![Leader::Pending]);
         assert_eq!(f.feed(b"n"), vec![Leader::Switch(1)]);
-        assert_eq!(f.feed(b"\x1dx"), vec![Leader::Unknown]);
+        assert_eq!(f.feed(b"\x1dk"), vec![Leader::Unknown]);
+        assert_eq!(f.feed(b"\x1dx"), vec![Leader::Cmd(Cmd::Close)]);
+        assert_eq!(f.feed(b"\x1ds"), vec![Leader::Cmd(Cmd::Menu)]);
+        assert_eq!(f.feed(b"\x1d\x1b[Ca"), vec![Leader::Cmd(Cmd::Focus(Arrow::Right)), Leader::Send(b"a".to_vec())]);
+        assert_eq!(f.feed(b"\x1d\x1bOA"), vec![Leader::Cmd(Cmd::Focus(Arrow::Up))]);
+        assert_eq!(f.feed(b"\x1d\x1b"), vec![Leader::Unknown], "a lone Escape after the leader sends nothing");
+        assert_eq!(f.feed(b"\x1dz\x1dw\x1dm"), vec![Leader::Cmd(Cmd::Zoom), Leader::Cmd(Cmd::Swap), Leader::Cmd(Cmd::Model)]);
         assert_eq!(f.feed(b"\x1d?"), vec![Leader::Help]);
     }
 

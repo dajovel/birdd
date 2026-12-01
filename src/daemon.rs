@@ -2323,7 +2323,13 @@ fn remove_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError>
 fn restart_method(server: &Arc<Server>, params: &Value, resume: bool) -> Result<Value, BirdError> {
     let name = resolve(server, params)?;
     let stop = params.get("stop").and_then(|v| v.as_bool()).unwrap_or(false);
-    let (pane, resumed) = relaunch_pane(server, &name, resume, stop)?;
+    let model = params.get("model").and_then(Value::as_str).filter(|m| !m.is_empty());
+    if let Some(m) = model {
+        if m.len() > 100 || !m.chars().all(|c| c.is_ascii_alphanumeric() || "._:/-[]".contains(c)) {
+            return Err(BirdError::new(code::INVALID_REQUEST, "--model takes one model name, such as opus or gpt-5.5"));
+        }
+    }
+    let (pane, resumed) = relaunch_pane(server, &name, resume, stop, model)?;
     if !resume {
         lock_meta(&pane.meta).launch = ("restarted", String::new());
     }
@@ -2339,6 +2345,7 @@ fn relaunch_pane(
     name: &str,
     resume: bool,
     stop: bool,
+    model: Option<&str>,
 ) -> Result<(Arc<Pane>, bool), BirdError> {
     let live = lock_map(&server.panes).get(name).cloned();
     if let Some(pane) = &live {
@@ -2381,6 +2388,11 @@ fn relaunch_pane(
             stop_pane(server, pane)?;
         }
     }
+    // A new model for this launch (and the ones after it).
+    let argv = match model {
+        Some(m) => agentapi::with_model(&argv, m),
+        None => argv,
+    };
     let session = if resume { Some(session.as_str()) } else { None };
     launch(server, name, &argv, &cwd, session)
 }
@@ -2408,7 +2420,7 @@ fn relaunch_marked(server: &Arc<Server>) {
         let _ = persist::store(dir, &snapshot);
     }
     for name in marked {
-        match relaunch_pane(server, &name, true, false) {
+        match relaunch_pane(server, &name, true, false, None) {
             Ok((_, resumed)) => server.log.event(
                 "pane_relaunch",
                 &[("name", &name), ("resumed", if resumed { "true" } else { "false" })],

@@ -280,6 +280,27 @@ pub fn requested_model(argv: &[String]) -> Option<String> {
     None
 }
 
+/// `argv` launching with model `m`: an existing `--model X`, `-m X`, or
+/// `--model=X` gets the new value; else `--model M` goes at the end.
+pub fn with_model(argv: &[String], m: &str) -> Vec<String> {
+    let mut out = argv.to_vec();
+    let mut i = 0;
+    while i < out.len() {
+        if (out[i] == "--model" || out[i] == "-m") && i + 1 < out.len() {
+            out[i + 1] = m.to_string();
+            return out;
+        }
+        if out[i].starts_with("--model=") {
+            out[i] = format!("--model={m}");
+            return out;
+        }
+        i += 1;
+    }
+    out.push("--model".into());
+    out.push(m.to_string());
+    out
+}
+
 /// One choice of a question: its key (`1`, `2`, `z`), its label, the
 /// description after it, and how it is drawn.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -571,6 +592,17 @@ pub fn choose(options: &[(u32, String)], choice: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn with_model_replaces_or_appends() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(with_model(&v(&["claude"]), "opus"), v(&["claude", "--model", "opus"]));
+        assert_eq!(with_model(&v(&["claude", "--model", "opus", "-c"]), "haiku"), v(&["claude", "--model", "haiku", "-c"]));
+        assert_eq!(with_model(&v(&["codex", "-m", "a"]), "b"), v(&["codex", "-m", "b"]));
+        assert_eq!(with_model(&v(&["grok", "--model=a"]), "b"), v(&["grok", "--model=b"]));
+        assert_eq!(with_model(&v(&["bash", "-lic", "x \"$@\"", "x", "--model"]), "m"), v(&["bash", "-lic", "x \"$@\"", "x", "--model", "--model", "m"]), "a dangling --model is left alone");
+    }
+
     use super::*;
 
     fn v(lines: &[&str]) -> Vec<String> {
