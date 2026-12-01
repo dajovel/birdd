@@ -522,7 +522,11 @@ impl App {
                 keys::Outcome::Close => self.panel = None,
                 keys::Outcome::Info(t) => self.toast(t, false),
                 keys::Outcome::Send(k) => {
+                    // The panel lists the view's actions: run the key there,
+                    // not on the birdd header that opened the panel.
                     self.panel = None;
+                    self.header = false;
+                    self.menu = None;
                     return self.key(k) || true;
                 }
             }
@@ -564,10 +568,17 @@ impl App {
                 self.sync_preview();
             }
             Key::Char('?') => self.panel = Some(keys::Panel::new(self.tab).leader(self.opts.leader)),
+            // Ctrl-C stops a running command on Commands; elsewhere it quits.
+            Key::Ctrl('c') if self.stops_command() => return self.tab_key(key),
             Key::Char('q') | Key::Ctrl('c') => self.quit = true,
             key => return self.tab_key(key),
         }
         true
+    }
+
+    /// Ctrl-C goes to the Commands view: a command runs there.
+    fn stops_command(&self) -> bool {
+        self.tab == Tab::Commands && self.commands.running.is_some()
     }
 
     /// The views the `birdd` menu opens, in order: Commands, Config, and
@@ -596,6 +607,7 @@ impl App {
             Key::Tab | Key::BackTab | Key::Esc => self.header = false,
             Key::Enter | Key::Down | Key::Char(' ') | Key::Char('j') => self.menu = Some(0),
             Key::Char('?') => self.panel = Some(keys::Panel::new(self.tab).leader(self.opts.leader)),
+            Key::Ctrl('c') if self.stops_command() => return self.tab_key(key),
             Key::Char('q') | Key::Ctrl('c') => self.quit = true,
             _ => return false,
         }
@@ -626,6 +638,11 @@ impl App {
                     return false;
                 }
                 self.open_view(want);
+            }
+            Key::Ctrl('c') if self.stops_command() => {
+                self.menu = None;
+                self.header = false;
+                return self.tab_key(key);
             }
             Key::Ctrl('c') | Key::Char('q') => self.quit = true,
             _ => return false,
@@ -1306,6 +1323,88 @@ mod tests {
 
     fn click(x: u16, y: u16) -> Key {
         Key::Mouse(input::Mouse { kind: input::MouseKind::Press(0), x, y })
+    }
+
+    /// Ctrl-C stops a command running on Commands (also with birdd or its
+    /// menu focused) instead of quitting; elsewhere, and with nothing
+    /// running, it quits as before.
+    #[test]
+    fn ctrl_c_stops_a_running_command_instead_of_quitting() {
+        for how in ["view", "header", "menu"] {
+            let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+            let mut app = App::new(100, 30);
+            app.tab = Tab::Commands;
+            app.commands.running = Some(("sleep 30".into(), Instant::now(), Some(child.id())));
+            match how {
+                "header" => app.header = true,
+                "menu" => {
+                    app.header = true;
+                    app.menu = Some(0);
+                }
+                _ => {}
+            }
+            app.key(Key::Ctrl('c'));
+            assert!(!app.quit, "{how}: Ctrl-C does not quit while a command runs");
+            assert_eq!(app.tab, Tab::Commands, "{how}");
+            assert!(app.toast.as_ref().is_some_and(|t| t.text.contains("stopping")), "{how}");
+            let end = Instant::now() + Duration::from_secs(5);
+            let status = loop {
+                if let Some(st) = child.try_wait().unwrap() {
+                    break Some(st);
+                }
+                if Instant::now() > end {
+                    let _ = child.kill();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert!(status.is_some_and(|s| !s.success()), "{how}: the command was stopped");
+        }
+        // Nothing running on Commands: quits, as before.
+        let mut app = App::new(100, 30);
+        app.tab = Tab::Commands;
+        app.key(Key::Ctrl('c'));
+        assert!(app.quit);
+        // On the agents: quits, as before.
+        let mut app = App::new(100, 30);
+        app.key(Key::Ctrl('c'));
+        assert!(app.quit);
+    }
+
+    /// An action picked in the ? panel runs in the view even when the
+    /// panel was opened from the birdd header.
+    #[test]
+    fn panel_actions_run_in_the_view_when_opened_from_birdd() {
+        let mut app = waiting_app(100, 30);
+        app.key(Key::Tab);
+        assert!(app.header);
+        app.key(Key::Char('?'));
+        assert!(app.panel.is_some());
+        for c in "filter by name".chars() {
+            app.key(Key::Char(c));
+        }
+        app.key(Key::Enter);
+        assert!(app.panel.is_none());
+        assert!(!app.header && app.menu.is_none(), "the focus is back on the view");
+        assert!(app.agents.typing(), "/ opened the agent filter");
+        app.key(Key::Esc);
+        // Commands, from birdd: / opens its search.
+        app.tab = Tab::Commands;
+        app.header = true;
+        app.key(Key::Char('?'));
+        for c in "search".chars() {
+            app.key(Key::Char(c));
+        }
+        app.key(Key::Enter);
+        assert!(!app.header && app.commands.typing(), "the Commands search opened");
+        // The panel's Tab entry still moves focus to birdd.
+        app.commands.search = None;
+        app.key(Key::Char('?'));
+        for c in "focus birdd".chars() {
+            app.key(Key::Char(c));
+        }
+        app.key(Key::Enter);
+        assert!(app.header, "Tab from the panel focuses birdd");
     }
 
     #[test]

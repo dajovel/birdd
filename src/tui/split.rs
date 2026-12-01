@@ -49,6 +49,16 @@ const HINT_FOR: Duration = Duration::from_secs(8);
 pub const LEADER_KEYS: &str = "LEADER: s split · ←↑↓→ focus · z zoom · x close pane · a next waiting · w swap · m model · d back · ? keys";
 pub const FIRST_HINT: &str = "Ctrl-] then s split · ←↑↓→ focus · z zoom · x close · a next waiting · d back · ? all keys";
 
+/// A new leader byte from the settings: a fresh filter for it (a pending
+/// leader of the old key is dropped). True when it changed.
+pub fn sync_leader(filter: &mut LeaderFilter, app: &App) -> bool {
+    if filter.leader == app.opts.leader {
+        return false;
+    }
+    *filter = LeaderFilter::new(app.opts.leader);
+    true
+}
+
 /// The configured leader as it reads (`Ctrl-]` by default, `tui.leader`).
 pub fn lname(app: &App) -> String {
     attach::leader_name(app.opts.leader)
@@ -1360,13 +1370,20 @@ impl Workspace {
             }
             Overlay::Picker(p) => {
                 let dw = 76u16.min(w.saturating_sub(4));
-                let list_h = p.list.len().clamp(1, 6) as u16;
+                // Fit the window: the list shrinks first (it scrolls to the
+                // selection), then the gaps and the hint go, so the fields
+                // and the buttons always show.
+                let avail = h.saturating_sub(2);
+                let most = p.list.len().clamp(1, 6) as u16;
+                let roomy = avail >= 16;
+                let list_h = if roomy { avail.saturating_sub(15).clamp(1, most) } else { avail.saturating_sub(12).clamp(1, most) };
+                let gap = u16::from(roomy);
                 let title = match p.purpose {
                     Purpose::Split(false) => "NEW PANE  split right",
                     Purpose::Split(true) => "NEW PANE  split down",
                     Purpose::Swap => "SWAP AGENT",
                 };
-                let r = dialog(buf, dw, list_h + 15, title, ascii);
+                let r = dialog(buf, dw, list_h + 12 + 3 * gap, title, ascii);
                 let mut y = r.y + 1;
                 buf.put(r.x + 1, y, "Show an agent", d(theme::FOCUS).bold(), 14);
                 buf.put(r.x + 15, y, " that is not on screen yet", d(theme::DIM), r.w.saturating_sub(15));
@@ -1390,7 +1407,7 @@ impl Workspace {
                         sel_row(buf, r.x - 1, yy, r.w + 2, ascii);
                     }
                 }
-                y += list_h + 1;
+                y += list_h + gap;
                 let l = theme::lines(ascii);
                 for x in r.x - 1..r.right() + 1 {
                     buf.set(x, y, l.h, d(theme::BORDER));
@@ -1433,18 +1450,26 @@ impl Workspace {
                     }
                     buf.put(fx + fw + 2, yy, &ui::clip(about, r.w.saturating_sub(fw + 12) as usize), d(theme::DIM), r.w.saturating_sub(fw + 12));
                 }
-                y += 5;
+                y += 4 + gap;
                 let bx = r.x + 1;
                 let ow = ui::button(buf, bx, y, "Open in pane", p.focus == 5);
                 ui::button(buf, bx + ow + 3, y, "Cancel", p.focus == 6);
-                let hint = if ascii { "up/down pick | Tab next field | Enter open | Esc close" } else { "↑↓ pick · Tab next field · Enter open · Esc close" };
-                buf.put(r.x + 1, r.bottom() - 1, hint, d(theme::DIM), r.w - 1);
+                if roomy {
+                    let hint = if ascii { "up/down pick | Tab next field | Enter open | Esc close" } else { "↑↓ pick · Tab next field · Enter open · Esc close" };
+                    buf.put(r.x + 1, r.bottom() - 1, hint, d(theme::DIM), r.w - 1);
+                }
                 cursor
             }
             Overlay::Model(m) => {
                 let dw = 66u16.min(w.saturating_sub(4));
                 let n = m.options.len();
-                let dh = n as u16 + if m.confirm { 13 + m.waiting as u16 } else { 8 };
+                // Fit the window: the choices scroll so the selected one
+                // (and the confirm buttons) always show.
+                let rows = n + 1;
+                let extra = if m.confirm { 12 + m.waiting as usize } else { 7 };
+                let shown = rows.min((h.saturating_sub(2) as usize).saturating_sub(extra).max(1));
+                let top = m.sel.saturating_sub(shown - 1).min(rows - shown);
+                let dh = (shown + extra) as u16;
                 let r = dialog(buf, dw, dh, &format!("CHANGE MODEL  {}", m.name), ascii);
                 let mut y = r.y + 1;
                 let cur = m.current.clone().unwrap_or_else(|| "(the agent's default)".into());
@@ -1452,8 +1477,8 @@ impl Workspace {
                 y += 1;
                 buf.put(r.x + 1, y, "New", d(theme::TEXT2), 4);
                 let mut cursor = None;
-                for i in 0..=n {
-                    let yy = y + i as u16;
+                for i in top..top + shown {
+                    let yy = y + (i - top) as u16;
                     let on = i == m.sel;
                     let dot = if on { if ascii { "(*)" } else { "●" } } else if ascii { "( )" } else { "○" };
                     buf.put(r.x + 7, yy, dot, d(if on { theme::FOCUS } else { theme::DIM }), 3);
@@ -1471,7 +1496,7 @@ impl Workspace {
                         sel_row(buf, r.x + 6, yy, 36, ascii);
                     }
                 }
-                y += n as u16 + 2;
+                y += shown as u16 + 1;
                 if m.confirm {
                     let model = m.chosen().unwrap_or_default();
                     put_segs(buf, r.x + 1, y, r.w - 1, &[((if ascii { "! " } else { "⚠ " }).into(), d(theme::WAITING)), (format!("This restarts {} with --model {model}.", m.name), d(theme::WAITING))]);
@@ -1534,6 +1559,10 @@ pub fn run(app: &mut App, rx: &Receiver<data::Msg>, wake: i32, layout: Layout, m
         while let Ok(msg) = rx.try_recv() {
             app.on_msg(msg);
             dirty = true;
+        }
+        // tui.leader changed while open: the keys follow the hints.
+        if sync_leader(&mut filter, app) {
+            ws.pending = false;
         }
         let (nw, nh) = term::size();
         if term::WINCH.swap(false, Ordering::SeqCst) || (nw, nh) != (ws.w, ws.h) {
@@ -1602,7 +1631,7 @@ pub fn run(app: &mut App, rx: &Receiver<data::Msg>, wake: i32, layout: Layout, m
             last = Instant::now();
         }
         let mut timeout = if dirty { (33u128.saturating_sub(since.as_millis())) as i32 + 1 } else { 500 };
-        if dec.pending() {
+        if dec.pending() || filter.partial() {
             timeout = timeout.min(25);
         }
         let names: Vec<String> = ws.conns.keys().cloned().collect();
@@ -1619,6 +1648,12 @@ pub fn run(app: &mut App, rx: &Receiver<data::Msg>, wake: i32, layout: Layout, m
                 continue;
             }
             break End::Quit;
+        }
+        // Leader then a lone Escape: nothing followed it, so it does nothing.
+        if rc == 0 && !filter.flush().is_empty() {
+            ws.pending = false;
+            ws.say(format!("{} ? shows the split keys", lname(app)), false);
+            dirty = true;
         }
         if rc == 0 && dec.pending() {
             if let Some(k) = dec.flush() {
@@ -2255,6 +2290,88 @@ mod tests {
         assert!(buf.row_text(45).ends_with(" Ctrl-] ? keys ─╯"), "one pane: the keys in its border");
         ws.act(&app, Act::Zoom);
         assert!(!top(&ws).contains("zoom"));
+    }
+
+    /// At the smallest window (60x16) with many agents, the split dialogs
+    /// fit: whatever has the focus (the selected agent, each field, each
+    /// button) is on screen and inside the box. Larger windows keep the
+    /// roomy layout with its hint.
+    #[test]
+    fn split_dialogs_fit_a_small_window_with_many_agents() {
+        let names: Vec<String> = (1..=12).map(|i| format!("agent-{i:02}")).collect();
+        let mut l = Layout::single(&names[0]);
+        l.split(false, &names[1]).unwrap();
+        for (w, h) in [(60u16, 16u16), (60, 18), (80, 24), (120, 40)] {
+            let mut ws = Workspace::new(l.clone(), w, h);
+            let mut app = App::new(w, h);
+            app.agents.loaded = true;
+            app.agents.up = true;
+            app.agents.set(Some(names.iter().map(|n| json!({"name": n, "id": n, "lifecycle": "running", "activity": "idle", "cwd": "/tmp"})).collect()), vec![]);
+            let base = ws.picker(&app, Purpose::Split(false));
+            assert_eq!(base.list.len(), 10, "{w}x{h}");
+            for focus in 0..=6 {
+                for sel in [0, 5, 9] {
+                    let mut p = ws.picker(&app, Purpose::Split(false));
+                    p.focus = focus;
+                    p.sel = sel;
+                    ws.overlay = Some(Overlay::Picker(Box::new(p)));
+                    let (buf, _) = ws.draw(&app, false);
+                    let rows: Vec<String> = (0..h).map(|y| buf.row_text(y)).collect();
+                    let at = format!("{w}x{h} focus {focus} sel {sel}");
+                    let find = |t: &str| rows.iter().position(|r| r.contains(t)).unwrap_or_else(|| panic!("{at}: {t} off screen: {rows:#?}"));
+                    let top = find("NEW PANE");
+                    let bottom = (top + 1..h as usize).find(|&y| rows[y].contains('╰')).unwrap_or_else(|| panic!("{at}: no bottom: {rows:#?}"));
+                    for t in ["Show an agent", "Or start a new one", "Tool", "Model", "Folder", "Name", "Open in pane", "Cancel", &names[2 + sel]] {
+                        let y = find(t);
+                        assert!(y > top && y < bottom, "{at}: {t} outside the box: {rows:#?}");
+                    }
+                    assert_eq!(rows.iter().any(|r| r.contains("Tab next field")), h >= 18, "{at}: the hint only when it fits");
+                }
+            }
+            // Change model: many choices, the selected one and the buttons show.
+            let options: Vec<String> = (1..=9).map(|i| format!("model-{i}")).collect();
+            for (sel, confirm, waiting) in [(0, false, false), (5, false, false), (9, false, false), (8, true, true), (9, true, false)] {
+                let mut other = Field::default();
+                other.text = "custom-x".into();
+                let m = ModelPick { name: names[0].clone(), current: Some("model-1".into()), options: options.clone(), sel, other, waiting, confirm };
+                ws.overlay = Some(Overlay::Model(Box::new(m)));
+                let (buf, _) = ws.draw(&app, false);
+                let rows: Vec<String> = (0..h).map(|y| buf.row_text(y)).collect();
+                let at = format!("{w}x{h} model sel {sel} confirm {confirm}");
+                let find = |t: &str| rows.iter().position(|r| r.contains(t)).unwrap_or_else(|| panic!("{at}: {t} off screen: {rows:#?}"));
+                let top = find("CHANGE MODEL");
+                let bottom = (top + 1..h as usize).find(|&y| rows[y].contains('╰')).unwrap();
+                let chosen = if sel == 9 { "other:".to_string() } else { options[sel].clone() };
+                let mut want = vec!["Now".to_string(), chosen];
+                if confirm {
+                    want.extend(["Restart with model".to_string(), "Cancel".to_string(), "This restarts".to_string()]);
+                } else {
+                    want.push("Enter: next".to_string());
+                }
+                for t in &want {
+                    let y = find(t);
+                    assert!(y > top && y < bottom, "{at}: {t} outside the box: {rows:#?}");
+                }
+            }
+            ws.overlay = None;
+        }
+    }
+
+    /// tui.leader changed while the split view is open: the filter takes
+    /// the new key (the hints already show it); the old key is then plain.
+    #[test]
+    fn a_leader_change_reaches_the_filter() {
+        let (_, mut app) = ws_app(Layout::single("a"), 120, 40, &[]);
+        let mut f = LeaderFilter::new(app.opts.leader);
+        assert!(!sync_leader(&mut f, &app), "no change, no new filter");
+        assert_eq!(f.feed(b"\x1d"), vec![Leader::Pending]);
+        app.opts.leader = 0x02;
+        assert!(sync_leader(&mut f, &app));
+        assert_eq!(f.leader, 0x02);
+        assert_eq!(f.feed(b"z"), vec![Leader::Send(b"z".to_vec())], "the old key's pending leader is dropped");
+        assert_eq!(f.feed(b"\x02z"), vec![Leader::Cmd(Cmd::Zoom)]);
+        assert_eq!(f.feed(b"\x1dz"), vec![Leader::Send(b"\x1dz".to_vec())], "Ctrl-] is a plain key now");
+        assert!(!sync_leader(&mut f, &app));
     }
 
     #[test]
