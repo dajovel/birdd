@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 
 pub const MIN_W: u16 = 60;
 pub const MIN_H: u16 = 16;
-/// Rows the tab bar takes: the active tab is boxed (a row above and below).
-pub const TOP: u16 = 3;
+/// The first row of the views: no header (birdd sits in the top border).
+pub const TOP: u16 = 0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -150,6 +150,9 @@ pub struct App {
     pub preview_want: Option<(String, Instant)>,
     /// Where each tab label was drawn (x from, x to), for mouse clicks.
     pub tab_hits: std::cell::RefCell<Vec<(u16, u16, Tab)>>,
+    /// The row birdd was drawn on (the left box's top border; below a
+    /// banner, such as Config's "Bird is off").
+    pub lead_y: std::cell::Cell<u16>,
     pub color: ColorMode,
     /// Focus is on the `birdd` header (Tab moves it there and back).
     pub header: bool,
@@ -188,6 +191,7 @@ impl App {
             preview: None,
             preview_want: None,
             tab_hits: Default::default(),
+            lead_y: Default::default(),
             color: ColorMode::True,
             header: false,
             menu: None,
@@ -215,15 +219,14 @@ impl App {
             }
             return true;
         }
-        if m.y < TOP && scroll == 0 {
-            // A click on `birdd` opens its menu.
+        if m.y == self.lead_y.get() && scroll == 0 {
+            // A click on `birdd` (in the top border) opens its menu.
             let hit = self.tab_hits.borrow().iter().any(|(a, b, _)| m.x >= *a && m.x < *b);
             if hit {
                 self.header = true;
                 self.menu = Some(0);
                 return true;
             }
-            return false;
         }
         let in_rows = |(r, top): (Rect, usize)| r.contains(m.x, m.y).then(|| top + (m.y - r.y) as usize);
         match self.tab {
@@ -352,7 +355,7 @@ impl App {
         if self.w < MIN_W || self.h < MIN_H {
             return (0, 0);
         }
-        let (_, r) = agents::Agents::layout(Rect::new(0, TOP, self.w, self.h - TOP - 1));
+        let (_, r) = agents::Agents::layout(self.body());
         (r.w.saturating_sub(2), r.h.saturating_sub(2))
     }
 
@@ -674,18 +677,20 @@ impl App {
             buf.put(x as u16, self.h / 2, &msg, theme::text2(), self.w);
             return (buf, None);
         }
-        self.draw_tabbar(&mut buf);
-        let body = Rect::new(0, TOP, self.w, self.h - TOP - 1);
+        let body = self.body();
         let mut cursor = self.draw_body(&mut buf, body);
-        if let Some(sel) = self.menu {
-            self.draw_menu(&mut buf, sel);
-            cursor = None;
-        }
         if let Some(p) = &self.panel {
             p.draw(&mut buf, self.left_rect(body), self.opts.ascii);
             cursor = None;
         }
-        self.draw_footer(&mut buf);
+        // No header and no footer: birdd and the daemon dot lead the top
+        // border of the left box; the hints end the bottom border.
+        self.draw_lead(&mut buf);
+        self.draw_hints(&mut buf);
+        if let Some(sel) = self.menu {
+            self.draw_menu(&mut buf, sel);
+            cursor = None;
+        }
         if let Some(d) = &self.dialog {
             cursor = d.draw(&mut buf, self.opts.ascii);
         }
@@ -700,60 +705,86 @@ impl App {
         (buf, cursor)
     }
 
-    fn draw_tabbar(&self, buf: &mut Buffer) {
-        self.draw_tabbar_with(buf, None);
+    /// The views fill the screen: no header row, no footer row.
+    pub fn body(&self) -> Rect {
+        Rect::new(0, 0, self.w, self.h)
     }
 
-    /// The header, with an optional note (the split view's `split N/4`).
-    /// Only the word `birdd`: plain teal bold, or in a tight rounded box in
-    /// the focus colour while it has the focus (Enter opens its menu).
-    /// The daemon's status shape and colour (see `draw_tabbar_with`).
+    /// The daemon's status shape and colour (after birdd in the top border).
     pub fn daemon_dot(&self, ascii: bool) -> (String, render::Color) {
         let color = daemon_color(self.agents.loaded, self.agents.up, self.outdated);
         (daemon_glyph(self.agents.loaded, self.agents.up, self.outdated, ascii).to_string(), color)
     }
 
-    fn draw_tabbar_with(&self, buf: &mut Buffer, note: Option<&str>) {
+    /// `birdd` and the daemon status lead the top border of the left box
+    /// (`╭─ birdd ● ─ AGENTS ───╮`), as in the split view; the box's own
+    /// title moves right to make room. `birdd` is teal bold, or a tight teal
+    /// block while it has the focus (Enter opens its menu under it).
+    fn draw_lead(&self, buf: &mut Buffer) {
+        let ascii = self.opts.ascii;
         let w = buf.w;
-        buf.fill(Rect::new(0, 0, w, TOP), theme::base());
-        let y = 1;
-        let mut x = 2;
+        let l = theme::lines(ascii);
+        // The left box's top border: the first row with its corner (a view
+        // may put a banner above it), and its top-right corner there.
+        let Some(y) = (0..buf.h).find(|&y| buf.get(0, y).is_some_and(|c| c.ch == l.tl)) else { return };
+        let Some(right) = (1..w).find(|&x| buf.get(x, y).is_some_and(|c| c.ch == l.tr)) else { return };
+        self.lead_y.set(y);
+        let (dot, color) = self.daemon_dot(ascii);
+        let word = if self.header { theme::focus_block() } else { Style::new(theme::FOCUS, theme::SURFACE).bold() };
+        let segs = [(" ".to_string(), theme::base()), ("birdd".to_string(), word), (" ".to_string(), theme::base()), (dot, Style::new(color, theme::SURFACE)), (" ".to_string(), theme::base())];
+        let lead_w: u16 = segs.iter().map(|(t, _)| crate::width::str_width(t) as u16).sum();
+        let x0 = 2u16;
+        if right < x0 + lead_w + 2 {
+            return;
+        }
+        let edge = buf.get(1, y).map(|c| c.style).unwrap_or_else(theme::base);
+        // Move the box's title right by the lead and one border cell.
+        let shift = lead_w + 1;
+        let row: Vec<_> = (x0..right).map(|x| buf.cells[y as usize * w as usize + x as usize]).collect();
+        for x in (x0 + shift..right).rev() {
+            buf.cells[y as usize * w as usize + x as usize] = row[(x - shift - x0) as usize];
+        }
+        let mut x = x0;
+        for (t, st) in &segs {
+            x += buf.put(x, y, t, *st, right - x);
+        }
+        buf.set(x, y, l.h, edge);
         let mut hits = self.tab_hits.borrow_mut();
         hits.clear();
-        if self.header && note.is_none() {
-            let l = theme::lines(self.opts.ascii);
-            let edge = Style::new(theme::FOCUS, theme::SURFACE);
-            let (x0, x1) = (x - 1, x + 5);
-            for bx in x0 + 1..x1 {
-                buf.set(bx, 0, l.h, edge);
-                buf.set(bx, 2, l.h, edge);
-            }
-            buf.set(x0, 0, l.tl, edge);
-            buf.set(x1, 0, l.tr, edge);
-            buf.set(x0, 1, l.v, edge);
-            buf.set(x1, 1, l.v, edge);
-            buf.set(x0, 2, l.bl, edge);
-            buf.set(x1, 2, l.br, edge);
-            buf.put(x, y, "birdd", theme::base().bold(), 5);
+        hits.push((x0 + 1, x0 + 6, Tab::Agents));
+    }
+
+    /// The hints (or a toast) at the right end of the bottom border: the
+    /// right box's (the preview's on Agents). A long one runs left along
+    /// the bottom row so it reads whole.
+    fn draw_hints(&self, buf: &mut Buffer) {
+        let (w, y) = (buf.w, buf.h - 1);
+        let end = w.saturating_sub(2);
+        let room = end.saturating_sub(2);
+        let segs: Vec<(String, Style)> = if let Some(t) = &self.toast {
+            let st = if t.error { Style::new(theme::ERROR, theme::SURFACE).bold() } else { theme::base() };
+            vec![(format!(" {} ", t.text), st)]
         } else {
-            buf.put(x, y, "birdd", Style::new(theme::FOCUS, theme::SURFACE).bold(), 5);
-        }
-        hits.push((x - 1, x + 6, Tab::Agents));
-        x += 6;
-        drop(hits);
-        if let Some(note) = note {
-            let nx = (x + 3).max(w * 3 / 5);
-            if w > nx + crate::width::str_width(note) as u16 + 22 {
-                buf.put(nx, y, note, theme::dim(), w - nx);
+            let mut items = self.footer_items();
+            items.push(("q", "quit"));
+            let mut out = Vec::new();
+            for (i, (k, v)) in items.iter().enumerate() {
+                let lead = if i == 0 { " " } else { "  " };
+                out.push((format!("{lead}{k}"), theme::base().bold()));
+                out.push((format!(" {v}"), theme::dim()));
             }
-        }
-        // The daemon's status: one shape at the right end, no words, so it
-        // reads without colour too: ● running (green), ✕ stopped (red),
-        // ↑ a newer birdd on disk (amber), ○ connecting (dim).
-        let color = daemon_color(self.agents.loaded, self.agents.up, self.outdated);
-        let dot = daemon_glyph(self.agents.loaded, self.agents.up, self.outdated, self.opts.ascii).to_string();
-        if self.w > x + 3 {
-            buf.put(self.w - 2, y, &dot, Style::new(color, theme::SURFACE), 1);
+            out.push((" ".to_string(), theme::base()));
+            out
+        };
+        let width: u16 = segs.iter().map(|(t, _)| crate::width::str_width(t) as u16).sum();
+        let tw = width.min(room);
+        let mut x = end - tw;
+        for (t, st) in &segs {
+            if x >= end {
+                break;
+            }
+            let t = ui::clip(t, (end - x) as usize);
+            x += buf.put(x, y, &t, *st, end - x);
         }
     }
 
@@ -762,7 +793,8 @@ impl App {
     fn draw_menu(&self, buf: &mut Buffer, sel: usize) {
         let items = self.menu_items();
         let ascii = self.opts.ascii;
-        let r = Rect::new(1, TOP, 20.min(self.w.saturating_sub(2)), items.len() as u16 + 2);
+        // Under birdd, which sits in the top border.
+        let r = Rect::new(1, self.lead_y.get() + 1, 20.min(self.w.saturating_sub(2)), items.len() as u16 + 2);
         buf.fill(r, theme::base());
         ui::draw_border(buf, r, theme::FOCUS, ascii);
         let mut hits = self.menu_hits.borrow_mut();
@@ -892,17 +924,6 @@ impl App {
             Tab::Agents => vec![("Tab", "birdd menu"), ("?", "keys")],
             _ => vec![("Esc", "agents"), ("Tab", "birdd menu"), ("?", "keys")],
         }
-    }
-
-    fn draw_footer(&self, buf: &mut Buffer) {
-        let y = self.h - 1;
-        if let Some(t) = &self.toast {
-            buf.fill(Rect::new(0, y, self.w, 1), theme::bar());
-            let style = if t.error { Style::new(theme::ERROR, theme::BAR).bold() } else { theme::bar() };
-            buf.put(1, y, &ui::clip(&t.text, self.w as usize - 2), style, self.w - 2);
-            return;
-        }
-        ui::footer(buf, y, &self.footer_items(), &[("q", "quit")]);
     }
 
     /// Milliseconds until something on screen changes by itself.
@@ -1297,8 +1318,13 @@ mod tests {
         assert_eq!(app.tab, Tab::Agents, "Tab no longer switches views");
         assert!(!teal(&mut app, 0, TOP), "the list border goes grey");
         let (buf, _) = app.draw();
-        assert_eq!((buf.get(1, 0).unwrap().ch, buf.get(1, 1).unwrap().ch, buf.get(7, 2).unwrap().ch), ('╭', '│', '╯'));
-        assert!(buf.row_text(1).contains("│birdd│"), "{}", buf.row_text(1));
+        // birdd in the top border, a tight teal block while focused.
+        assert!(buf.row_text(0).starts_with("╭─ birdd ○ ─ AGENTS ─"), "{}", buf.row_text(0));
+        for x in 3..8 {
+            assert_eq!(buf.get(x, 0).unwrap().style, theme::focus_block(), "{x}");
+        }
+        assert_eq!(buf.get(2, 0).unwrap().style.bg, theme::SURFACE, "tight: no fill around it");
+        assert_eq!(buf.get(8, 0).unwrap().style.bg, theme::SURFACE);
         assert!(buf.row_text(29).contains("Enter menu"), "{}", buf.row_text(29));
         app.key(Key::Tab);
         assert!(!app.header && teal(&mut app, 0, TOP));
@@ -1327,13 +1353,15 @@ mod tests {
         app.key(Key::Enter);
         assert_eq!(app.menu, Some(0));
         let (buf, _) = app.draw();
-        let rows: Vec<String> = (TOP..TOP + 5).map(|y| buf.row_text(y)).collect();
+        // The menu drops right under birdd, which sits in the top border.
+        assert!(buf.row_text(0).starts_with("╭─ birdd "), "{}", buf.row_text(0));
+        let rows: Vec<String> = (1..6).map(|y| buf.row_text(y)).collect();
         let at = |r: &String| r.chars().nth(1);
         assert!(at(&rows[0]) == Some('╭') && rows[1].contains("│ Commands") && rows[2].contains("│ Config"), "{rows:?}");
         assert_eq!(at(&rows[3]), Some('╰'), "inbox hidden while off: {rows:?}");
         assert!(!rows.iter().any(|r| r.contains("Inbox")), "{rows:?}");
-        assert_eq!(buf.get(3, TOP + 1).unwrap().style.bg, theme::SELECT, "Commands selected");
-        assert_eq!(buf.get(1, TOP).unwrap().style.fg, theme::FOCUS, "teal border");
+        assert_eq!(buf.get(3, 2).unwrap().style.bg, theme::SELECT, "Commands selected");
+        assert_eq!(buf.get(1, 1).unwrap().style.fg, theme::FOCUS, "teal border");
         assert!(buf.row_text(29).contains("Esc close") && buf.row_text(29).contains("c g jump"), "{}", buf.row_text(29));
         // Esc closes the menu; birdd keeps the focus.
         app.key(Key::Esc);
@@ -1388,10 +1416,10 @@ mod tests {
         app.toast = None; // c on the list above said "no agent selected"
         app.key(Key::Enter);
         let (buf, _) = app.draw();
-        let row = buf.row_text(TOP + 3);
+        let row = buf.row_text(4);
         assert!(row.contains("Inbox ◆3") && row.contains(" i"), "{row}");
         let x = row.find('◆').map(|b| row[..b].chars().count()).unwrap() as u16;
-        assert_eq!(buf.get(x, TOP + 3).unwrap().style.fg, theme::WAITING, "amber unread badge");
+        assert_eq!(buf.get(x, 4).unwrap().style.fg, theme::WAITING, "amber unread badge");
         assert!(buf.row_text(29).contains("c g i jump"), "{}", buf.row_text(29));
         app.key(Key::Char('i'));
         assert_eq!(app.tab, Tab::Inbox);
@@ -1429,54 +1457,87 @@ mod tests {
         assert!(!app.agents.typing());
     }
 
+    /// No header row and no footer row: birdd and the daemon dot lead the
+    /// top border of the left box (no waiting count, no tabs), the hints end
+    /// the bottom border of the right box, and the boxes fill every row, on
+    /// every view and size.
     #[test]
-    fn header_shows_only_birdd_without_a_waiting_count() {
+    fn birdd_and_hints_sit_in_the_borders_on_every_view() {
         for focused in [false, true] {
             let mut app = waiting_app(120, 40);
             assert_eq!(app.agents.waiting_count(), 1);
             app.header = focused;
             let (buf, _) = app.draw();
-            let head: String = (0..TOP).map(|y| buf.row_text(y)).collect::<Vec<_>>().join("\n");
-            assert!(!head.contains('◆') && !head.contains('!'), "no waiting count: {head}");
-            for word in ["Agents", "Inbox", "Commands", "Config", "1", "2"] {
-                assert!(!head.contains(word), "{word}: {head}");
-            }
-            let words: String = buf.row_text(1).chars().filter(|c| !c.is_whitespace() && *c != '│').collect();
-            assert_eq!(words, "birdd●");
-            let b = buf.get(2, 1).unwrap().style;
+            let top = buf.row_text(0);
+            assert!(top.starts_with("╭─ birdd ● ─ AGENTS ─"), "{top}");
+            let left: String = top.chars().take_while(|c| *c != '╮').collect();
+            assert!(!left.contains('◆') && !left.contains("Inbox") && !left.contains("Commands"), "no waiting count, no tabs: {top}");
+            let b = buf.get(3, 0).unwrap().style;
             assert!(b.bold);
-            assert_eq!(b.fg == theme::FOCUS, !focused, "teal word unfocused, boxed when focused");
-            assert_eq!(buf.get(1, 1).unwrap().ch, if focused { '│' } else { ' ' });
-            for y in 0..TOP {
-                for c in 0..120 {
-                    assert_eq!(buf.get(c, y).unwrap().style.bg, theme::SURFACE, "no fill at {c},{y}");
-                }
-            }
-            assert!(buf.row_text(TOP).starts_with("╭─ AGENTS"), "{}", buf.row_text(TOP));
+            assert_eq!(b == theme::focus_block(), focused, "teal word unfocused, a teal block when focused");
+            assert_eq!(b.fg == theme::FOCUS, !focused);
+            assert_eq!((buf.get(9, 0).unwrap().ch.to_string(), buf.get(9, 0).unwrap().style.fg), app.daemon_dot(false), "the daemon dot");
+            let bottom = buf.row_text(39);
+            assert!(bottom.starts_with("╰") && bottom.ends_with(" ? keys  q quit ─╯"), "{bottom}");
+            // The hints sit in the right (preview) box's border.
+            let (l, r) = agents::Agents::layout(app.body());
+            let qx = bottom.find("Tab").map(|i| bottom[..i].chars().count()).unwrap() as u16;
+            assert!(qx > r.x && qx > l.right(), "in the preview's border: {bottom}");
+            assert_eq!((l.y, l.bottom(), r.y, r.bottom()), (0, 40, 0, 40), "the boxes fill every row");
             // The waiting box at the bottom of the list still says it.
-            assert!((TOP + 3..39).any(|y| buf.row_text(y).contains("waiting")));
+            assert!((3..39).any(|y| buf.row_text(y).contains("waiting")));
         }
+        // Commands, Config, Inbox: the same.
+        for (tab, title) in [(Tab::Commands, "COMMANDS"), (Tab::Config, "SETTINGS"), (Tab::Inbox, "INBOX")] {
+            let mut app = waiting_app(120, 40);
+            app.tab = tab;
+            let (buf, _) = app.draw();
+            assert!(buf.row_text(0).starts_with(&format!("╭─ birdd ● ─ {title}")), "{}", buf.row_text(0));
+            assert!(buf.row_text(39).ends_with("Esc agents  Tab birdd menu  ? keys  q quit ─╯"), "{}", buf.row_text(39));
+        }
+        // Narrow and wide windows; a toast takes the hints' place.
         for (w, h) in [(60, 16), (80, 24), (240, 70)] {
             let mut app = App::new(w, h);
             app.header = true;
             let (buf, _) = app.draw();
             assert_eq!(buf.w, w);
-            assert!(buf.row_text(1).contains("│birdd│"));
-            assert!(buf.row_text(h - 1).contains("quit"));
+            assert!(buf.row_text(0).starts_with("╭─ birdd ○ ─ AGENTS"), "{}", buf.row_text(0));
+            assert!(buf.row_text(h - 1).ends_with("q quit ─╯"), "{}", buf.row_text(h - 1));
+            app.toast("no agent selected", false);
+            let (buf, _) = app.draw();
+            assert!(buf.row_text(h - 1).ends_with(" no agent selected ─╯") && !buf.row_text(h - 1).contains("quit"), "{}", buf.row_text(h - 1));
         }
         let mut app = App::new(50, 10);
         let (buf, _) = app.draw();
         assert!(buf.row_text(5).contains("window too small"));
     }
 
+    /// Config with Bird off has a banner on the top row: birdd moves to
+    /// the box's top border under it, and the menu and clicks follow.
+    #[test]
+    fn birdd_follows_the_box_below_a_banner() {
+        let mut app = App::new(120, 30);
+        app.settings = serde_json::json!({"enabled": false});
+        app.tab = Tab::Config;
+        let (buf, _) = app.draw();
+        assert!(buf.row_text(0).contains("Bird is off"), "{}", buf.row_text(0));
+        assert!(buf.row_text(1).starts_with("╭─ birdd ○ ─ SETTINGS"), "{}", buf.row_text(1));
+        app.key(click(4, 1));
+        assert_eq!(app.menu, Some(0));
+        let (buf, _) = app.draw();
+        assert!(buf.row_text(2).chars().nth(1) == Some('╭') && buf.row_text(3).contains("│ Commands"), "{}\n{}", buf.row_text(2), buf.row_text(3));
+    }
+
     #[test]
     fn a_click_on_birdd_opens_the_menu_and_a_row_opens_its_view() {
         let mut app = App::new(100, 30);
         app.draw();
-        app.key(click(3, 1));
-        assert_eq!(app.menu, Some(0));
+        app.key(click(10, 1));
+        assert_eq!(app.menu, None, "only birdd opens it");
+        app.key(click(4, 0));
+        assert_eq!(app.menu, Some(0), "birdd, in the top border");
         app.draw();
-        app.key(click(5, TOP + 2));
+        app.key(click(5, 3));
         assert_eq!(app.tab, Tab::Config);
         assert!(app.menu.is_none());
         app.key(Key::Tab);
@@ -1496,8 +1557,8 @@ mod tests {
         app.key(Key::Char('?'));
         assert!(app.panel.is_some());
         let (buf, _) = app.draw();
-        assert!(buf.row_text(TOP).starts_with("╭─ KEYS"), "{}", buf.row_text(TOP));
-        assert!(buf.row_text(TOP).contains("PREVIEW"), "the right pane stays: {}", buf.row_text(TOP));
+        assert!(buf.row_text(0).starts_with("╭─ birdd ○ ─ KEYS"), "{}", buf.row_text(0));
+        assert!(buf.row_text(0).contains("PREVIEW"), "the right pane stays: {}", buf.row_text(0));
         app.key(Key::Char('?'));
         assert!(app.panel.is_none());
         // Enter runs the selected action: Tab focuses birdd.
@@ -1522,8 +1583,8 @@ mod tests {
         assert!(app.refit((140, 45)));
         let (buf, _) = app.draw();
         assert_eq!((buf.w, buf.h), (140, 45));
-        assert!(buf.row_text(44).contains("quit"), "footer on the new last row");
-        assert_eq!(app.preview_size(), (94, 39));
+        assert!(buf.row_text(44).contains("quit"), "hints on the new last row");
+        assert_eq!(app.preview_size(), (94, 43), "every row: no header, no footer");
     }
 
     #[test]
@@ -1542,9 +1603,9 @@ mod tests {
         assert_eq!(app.agents.sel_id.as_deref(), Some("2"));
         // birdd opens the menu; its first row is Commands.
         app.draw();
-        app.key(click(2, 1));
+        app.key(click(5, 0));
         app.draw();
-        app.key(click(4, TOP + 1));
+        app.key(click(4, 2));
         assert_eq!(app.tab, Tab::Commands);
         app.draw();
         app.key(Key::Mouse(input::Mouse { kind: input::MouseKind::ScrollDown, x: 5, y: 5 }));
@@ -1556,20 +1617,23 @@ mod tests {
         let mut app = App::new(100, 30);
         app.color = ColorMode::None;
         let (buf, _) = app.draw();
-        assert!(buf.get(2, 1).unwrap().style.bold, "birdd stays bold");
-        // Without colour a focused birdd still reads: a box around a bold word.
+        assert!(buf.get(3, 0).unwrap().style.bold, "birdd stays bold");
+        assert!(!buf.get(3, 0).unwrap().style.reverse);
+        // Without colour a focused birdd still reads: reverse video, bold.
         app.header = true;
         let (buf, _) = app.draw();
-        assert!(buf.row_text(1).contains("│birdd│"), "{}", buf.row_text(1));
-        assert_eq!(buf.get(1, 0).unwrap().ch, '╭');
-        assert!(buf.get(2, 1).unwrap().style.bold);
+        assert!(buf.row_text(0).starts_with("╭─ birdd "), "{}", buf.row_text(0));
+        for x in 3..8 {
+            assert!(buf.get(x, 0).unwrap().style.reverse && buf.get(x, 0).unwrap().style.bold, "{x}");
+        }
         let mut app = App::new(100, 30);
         app.opts.ascii = true;
         app.header = true;
         app.menu = Some(0);
         let (buf, _) = app.draw();
-        assert!(buf.row_text(1).contains("|birdd|") && buf.row_text(0).contains("+-----+"), "{}\n{}", buf.row_text(0), buf.row_text(1));
-        assert!(buf.row_text(TOP + 1).contains(">Commands") || buf.row_text(TOP + 1).contains("> Commands") || buf.row_text(TOP + 1).contains("| Commands"), "{}", buf.row_text(TOP + 1));
+        assert!(buf.row_text(0).starts_with("+- birdd o - AGENTS"), "{}", buf.row_text(0));
+        assert!(buf.row_text(29).ends_with("q quit -+"), "{}", buf.row_text(29));
+        assert!(buf.row_text(2).contains(">Commands") || buf.row_text(2).contains("> Commands") || buf.row_text(2).contains("| Commands"), "{}", buf.row_text(2));
         // No box drawing, blocks, geometric shapes, or dingbats.
         let odd: String = buf.cells.iter().map(|c| c.ch).filter(|c| matches!(*c as u32, 0x2500..=0x25FF | 0x2700..=0x27BF)).collect();
         assert!(odd.is_empty(), "ASCII mode draws no glyphs: {odd}");
@@ -1584,7 +1648,7 @@ mod tests {
             app.agents.set(Some(vec![serde_json::json!({"name": "claude-docs", "id": "1", "lifecycle": "running", "activity": activity, "cwd": "/tmp"})]), vec![]);
             app.agents.focus_preview = focused;
             let (buf, _) = app.draw();
-            let (_, r) = agents::Agents::layout(Rect::new(0, TOP, 120, 30 - TOP - 1));
+            let (_, r) = agents::Agents::layout(app.body());
             let row = buf.row_text(r.y);
             let glyph = if activity == "blocked" { '◆' } else { '○' };
             assert!(row.contains(&format!("─ {glyph} claude-docs ─")), "{row}");

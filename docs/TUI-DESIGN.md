@@ -79,17 +79,22 @@ Anything else is the daemon, exactly as now.**
 
 ## 2. Layout and tabs
 
-One header on top (3 rows), one status line at the bottom, the view between.
-The main view is **Agents**. The header shows only the word `birdd` (and the
-daemon's shape at the right end): no tabs, no waiting count (the waiting box
-at the bottom of the agent list says who waits).
+No header row and no footer row: the view's boxes fill the screen, as in
+the split view. `birdd` and the daemon's shape lead the top border of the
+left box (`╭─ birdd ● ─ AGENTS ───╮`; the box's own title follows); below a
+banner (Config's "Bird is off") they sit on the box's top border under it.
+The hints (or a toast) end the bottom border of the right box (the preview
+on Agents): `── Tab birdd menu  ? keys  q quit ─╯`; a long one runs left
+along the bottom row. The main view is **Agents**. No tabs, no waiting
+count by `birdd` (the waiting box at the bottom of the agent list says who
+waits).
 
 - `Tab` / `Shift-Tab` move the focus between `birdd` and the agent list
   (from the preview too; `→` still focuses the preview).
-- While it has the focus, `birdd` is bold inside a small rounded teal box
-  drawn tightly around it (0 spaces: `╭─────╮`, `│birdd│`, `╰─────╯`);
-  otherwise it is plain teal bold. Nothing in the header is filled.
-- `Enter` on `birdd` drops a rounded teal menu under it, over the view:
+- While it has the focus, `birdd` is a tight teal block (the five letters,
+  dark bold on teal; reverse video without colour); otherwise it is plain
+  teal bold. Nothing else in the border is filled.
+- `Enter` on `birdd` drops a rounded teal menu right under it, over the view:
   **Commands** (`c`), **Config** (`g`), **Inbox** (`i`, only while the inbox
   is on, with its amber `◆N` unread badge). `↑` `↓` choose, `Enter` opens,
   `Esc` closes (birdd keeps the focus); `c` `g` `i` jump only while the menu
@@ -99,7 +104,7 @@ at the bottom of the agent list says who waits).
 
 Focus has three cues at once, so it reads without color too:
 
-- **Focused header**: the teal box around `birdd` (above); the agent list's
+- **Focused birdd**: the teal block on `birdd` (above); the agent list's
   border turns grey meanwhile.
 - **Focused pane** (inside a tab): its border is teal and its title (plain
   text in the border, as the split view's panes) is bold; unfocused borders
@@ -113,10 +118,7 @@ Focus has three cues at once, so it reads without color too:
 ### Agents tab
 
 ```
-
-  birdd                                                                            ●
-
-╭─ AGENTS ──────────────────────────╮╭─ ◆ codex-fix-login ──────────────────────────────────╮
+╭─ birdd ● ─ AGENTS ────────────────╮╭─ ◆ codex-fix-login ──────────────────────────────────╮
 │ ◆ codex-fix-login    waiting  2m  ││ ● Reading src/cli/commands.rs                        │
 │ ● claude-tui-design  working 14m  ││   ⎿  Read 1210 lines                                 │
 │ ✓ grok-notes         done     •   ││                                                      │
@@ -133,8 +135,7 @@ Focus has three cues at once, so it reads without color too:
 │ 1 Yes                             ││                                                      │
 │ 2 Yes, and don't ask again for c… ││                                                      │
 │ 3 No                              ││                                                      │
-╰───────────────────────────────────╯╰──────────────────────────────────────────────────────╯
- Enter attach  a answer  p prompt  n new  s stop  r resume  e rename  ? keys     q quit
+╰───────────────────────────────────╯╰──────────────────── Tab birdd menu  ? keys  q quit ─╯
 ```
 
 - The list is the left pane, the live preview the right. `←`/`→` (or `h`/`l`)
@@ -571,7 +572,7 @@ socket. Helper threads only do blocking I/O and send messages over
   stderr, with the timeout.
 - **inbox**: re-read when an event arrives or every 5 s while the tab shows.
 
-The daemon's status is one shape at the tab bar's right end, no words:
+The daemon's status is one shape right after `birdd` in the top border, no words:
 `●` running (green), `✕` stopped (red), `↑` a newer birdd on disk (amber),
 `○` connecting (dim); ASCII `* x ^ o`.
 
