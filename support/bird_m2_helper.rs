@@ -1,4 +1,4 @@
-//! Pane that runs `herd hook` as its child so the daemon can attribute
+//! Pane that runs `bird hook` as its child so the daemon can attribute
 //! the report from the process ancestry.
 
 use std::io::{self, Read, Write};
@@ -6,9 +6,9 @@ use std::process::{Command, Stdio};
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let herd = args.next().unwrap_or_default();
+    let bird = args.next().unwrap_or_default();
     let kind = args.next().unwrap_or_else(|| "claude".into());
-    out("HERD_M2_READY\n");
+    out("BIRD_M2_READY\n");
     let mut stdin = io::stdin();
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
@@ -20,7 +20,7 @@ fn main() {
                 if byte[0] != b'\n' {
                     continue;
                 }
-                relay(&herd, &kind, &buf);
+                relay(&bird, &kind, &buf);
                 buf.clear();
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -32,12 +32,12 @@ fn main() {
     }
 }
 
-fn relay(herd: &str, kind: &str, payload: &[u8]) {
-    if herd.is_empty() {
-        out("HERD_M2_HOOKED\n");
+fn relay(bird: &str, kind: &str, payload: &[u8]) {
+    if bird.is_empty() {
+        out("BIRD_M2_HOOKED\n");
         return;
     }
-    let mut child = match Command::new(herd)
+    let mut child = match Command::new(bird)
         .arg("hook")
         .arg(kind)
         .stdin(Stdio::piped())
@@ -47,7 +47,7 @@ fn relay(herd: &str, kind: &str, payload: &[u8]) {
     {
         Ok(child) => child,
         Err(_) => {
-            out("HERD_M2_HOOKED\n");
+            out("BIRD_M2_HOOKED\n");
             return;
         }
     };
@@ -55,7 +55,7 @@ fn relay(herd: &str, kind: &str, payload: &[u8]) {
         let _ = stdin.write_all(payload);
     }
     let _ = child.wait();
-    out("HERD_M2_HOOKED\n");
+    out("BIRD_M2_HOOKED\n");
 }
 
 fn out(text: &str) {

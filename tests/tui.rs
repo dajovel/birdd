@@ -1,0 +1,983 @@
+//! The birdd app, driven in a real pty and read back through Bird's own
+//! terminal emulator. Every run uses an isolated HOME, runtime, config, and
+//! data directory; the user's daemon is never touched.
+
+use bird::vt::Vt;
+use std::fs;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub struct Env {
+    pub base: PathBuf,
+}
+
+impl Env {
+    pub fn new(enabled: bool) -> Self {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() % 1_000_000_000;
+        let base = std::env::temp_dir().join(format!("bt-{nanos}-{n}"));
+        for sub in ["rt", "cfg/bird", "data", "home", "work"] {
+            fs::create_dir_all(base.join(sub)).unwrap();
+        }
+        let env = Self { base };
+        if enabled {
+            env.write_config("{\"enabled\":true}\n");
+        }
+        env
+    }
+
+    pub fn write_config(&self, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = self.base.join("cfg/bird");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let file = dir.join("config.json");
+        fs::write(&file, body).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    pub fn pairs(&self) -> Vec<(String, String)> {
+        let mut out = vec![
+            ("HOME".into(), self.base.join("home").display().to_string()),
+            ("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()),
+            ("TERM".into(), "xterm-256color".into()),
+            ("COLORTERM".into(), "truecolor".into()),
+            ("LANG".into(), "en_US.UTF-8".into()),
+            ("BIRD_RUNTIME_DIR".into(), self.base.join("rt").display().to_string()),
+            ("XDG_CONFIG_HOME".into(), self.base.join("cfg").display().to_string()),
+            ("XDG_DATA_HOME".into(), self.base.join("data").display().to_string()),
+        ];
+        if let Ok(tmp) = std::env::var("TMPDIR") {
+            out.push(("TMPDIR".into(), tmp));
+        }
+        out
+    }
+
+    pub fn bird(&self, args: &[&str]) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bird"));
+        cmd.args(args).env_clear().stdin(Stdio::null());
+        for (k, v) in self.pairs() {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    }
+
+    pub fn socket(&self) -> PathBuf {
+        self.base.join("rt/bird.sock")
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = self.bird(&["daemon", "stop"]);
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+/// A program on a pty, with its screen kept by `Vt`.
+pub struct Term {
+    pub pty: bird::pty::Pty,
+    pub vt: Vt,
+    pub bytes: usize,
+    pub exited: Option<i32>,
+}
+
+impl Term {
+    pub fn spawn(env: &Env, argv: &[&str]) -> Self {
+        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        let pty = bird::pty::spawn(&argv, &env.base.join("work"), &env.pairs()).unwrap();
+        let mut t = Self { pty, vt: Vt::new(120, 40), bytes: 0, exited: None };
+        t.resize(120, 40);
+        t
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        let ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
+        unsafe { libc::ioctl(self.pty.master.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
+        self.vt.resize(cols as usize, rows as usize);
+    }
+
+    /// Read whatever arrives for `ms` milliseconds.
+    pub fn pump(&mut self, ms: u64) {
+        let end = Instant::now() + Duration::from_millis(ms);
+        let fd = self.pty.master.as_raw_fd();
+        let mut buf = [0u8; 65536];
+        loop {
+            let left = end.saturating_duration_since(Instant::now()).as_millis() as i32;
+            let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            let rc = unsafe { libc::poll(&mut p, 1, left) };
+            if rc <= 0 {
+                break;
+            }
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n <= 0 {
+                self.reap();
+                break;
+            }
+            self.bytes += n as usize;
+            self.vt.feed(&buf[..n as usize]);
+        }
+        self.reap();
+    }
+
+    fn reap(&mut self) {
+        if self.exited.is_some() {
+            return;
+        }
+        let mut status = 0;
+        let rc = unsafe { libc::waitpid(self.pty.pid, &mut status, libc::WNOHANG) };
+        if rc == self.pty.pid {
+            self.exited = Some(if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { 128 + libc::WTERMSIG(status) });
+        }
+    }
+
+    pub fn screen(&self) -> String {
+        self.vt.screen_lines().join("\n")
+    }
+
+    /// Wait until the screen contains `text`.
+    pub fn wait_for(&mut self, text: &str, secs: u64) -> bool {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            if self.screen().contains(text) {
+                return true;
+            }
+            self.pump(50);
+        }
+        self.screen().contains(text)
+    }
+
+    pub fn send(&mut self, bytes: &[u8]) {
+        bird::pty::write_master(self.pty.master.as_raw_fd(), bytes).unwrap();
+    }
+
+    pub fn wait_exit(&mut self, secs: u64) -> Option<i32> {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while self.exited.is_none() && Instant::now() < end {
+            self.pump(50);
+        }
+        self.exited
+    }
+}
+
+impl Drop for Term {
+    fn drop(&mut self) {
+        if self.exited.is_none() {
+            unsafe { libc::kill(self.pty.pid, libc::SIGKILL) };
+            let mut status = 0;
+            unsafe { libc::waitpid(self.pty.pid, &mut status, 0) };
+        }
+    }
+}
+
+fn wait_path(path: &Path, secs: u64) -> bool {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < end {
+        if path.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    path.exists()
+}
+
+const BIRDD: &str = env!("CARGO_BIN_EXE_birdd");
+
+#[test]
+fn bare_birdd_in_a_terminal_opens_the_app_and_restores_on_quit() {
+    let env = Env::new(false);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    // Bird is off: the app opens on Config, with the banner.
+    assert!(t.wait_for("▸ Config", 5), "{}", t.screen());
+    assert!(t.wait_for("Bird is off", 3), "{}", t.screen());
+    assert!(t.vt.alt_screen(), "the app uses the alternate screen");
+    let top = t.vt.screen_lines()[0].clone();
+    assert!(top.contains("birdd"), "{top}");
+    t.send(b"\t");
+    assert!(t.wait_for("▸ Agents", 3), "{}", t.screen());
+    t.send(b"\t");
+    assert!(t.wait_for("▸ Commands", 3), "{}", t.screen());
+    t.send(b"\x1b[Z\x1b[Z");
+    assert!(t.wait_for("▸ Config", 3), "{}", t.screen());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+    assert!(!t.vt.alt_screen(), "alternate screen left");
+    assert!(t.vt.cursor_visible(), "cursor shown again");
+    assert!(!t.vt.bracketed_paste(), "paste mode off");
+    assert!(!env.socket().exists(), "disabled: the app does not start the daemon");
+}
+
+#[test]
+fn sigterm_and_sighup_restore_the_terminal() {
+    for sig in [libc::SIGTERM, libc::SIGHUP] {
+        let env = Env::new(false);
+        let mut t = Term::spawn(&env, &[BIRDD]);
+        assert!(t.wait_for("▸ Config", 5));
+        unsafe { libc::kill(t.pty.pid, sig) };
+        assert_eq!(t.wait_exit(5), Some(0), "signal {sig}");
+        assert!(!t.vt.alt_screen() && t.vt.cursor_visible(), "signal {sig}");
+    }
+}
+
+#[test]
+fn idle_app_writes_nothing_and_redraws_on_resize() {
+    let env = Env::new(false);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("▸ Config", 5));
+    t.pump(300);
+    let before = t.bytes;
+    t.pump(2500);
+    assert_eq!(t.bytes, before, "an idle app writes nothing");
+    t.resize(70, 20);
+    assert!(t.wait_for("quit", 3));
+    t.pump(200);
+    let lines = t.vt.screen_lines();
+    assert!(lines[19].contains("quit"), "footer on the new last row: {lines:?}");
+    t.resize(40, 10);
+    assert!(t.wait_for("window too small", 3), "{}", t.screen());
+    t.resize(100, 30);
+    assert!(t.wait_for("▸ Config", 3));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}
+
+#[test]
+fn every_launcher_still_starts_the_daemon() {
+    // No terminal (as spawn_sibling, launchd via bird daemon start, and the
+    // tests start it): the daemon, exactly as before.
+    let env = Env::new(true);
+    let out = env.bird(&["daemon", "start", "--json"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(wait_path(&env.socket(), 5));
+    let out = env.bird(&["daemon", "stop"]);
+    assert!(out.status.success());
+
+    let env = Env::new(true);
+    let mut cmd = Command::new(BIRDD);
+    cmd.env_clear().stdin(Stdio::null());
+    for (k, v) in env.pairs() {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(wait_path(&env.socket(), 5), "bare birdd without a terminal is the daemon");
+
+    // --daemon in a terminal: the daemon.
+    let env = Env::new(true);
+    let mut t = Term::spawn(&env, &[BIRDD, "--daemon"]);
+    assert!(wait_path(&env.socket(), 5), "{}", t.screen());
+    t.pump(100);
+    assert!(!t.screen().contains("Agents"));
+
+    // Started in the background of a job-control shell (`birdd &`): the
+    // daemon, not the app.
+    let env = Env::new(true);
+    let script = format!("set -m; {BIRDD} & wait");
+    let mut t = Term::spawn(&env, &["/bin/sh", "-c", &script]);
+    assert!(wait_path(&env.socket(), 5), "{}", t.screen());
+    t.pump(100);
+    assert!(!t.screen().contains("Agents"));
+}
+
+#[test]
+fn birdd_flags() {
+    let env = Env::new(false);
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(BIRDD);
+        cmd.args(args).env_clear().stdin(Stdio::null());
+        for (k, v) in env.pairs() {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    };
+    let help = run(&["--help"]);
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--daemon"));
+    let bad = run(&["--frobnicate"]);
+    assert_eq!(bad.status.code(), Some(2));
+    let tui = run(&["--tui"]);
+    assert_eq!(tui.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&tui.stderr).contains("needs a terminal"));
+    let disabled = run(&[]);
+    assert!(!disabled.status.success());
+    assert!(String::from_utf8_lossy(&disabled.stderr).contains("disabled"));
+}
+
+#[test]
+fn bird_tui_opens_the_same_app() {
+    let env = Env::new(false);
+    let mut t = Term::spawn(&env, &[env!("CARGO_BIN_EXE_bird"), "tui"]);
+    assert!(t.wait_for("▸ Config", 5), "{}", t.screen());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+    let help = env.bird(&["help", "ui", "--json"]);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("\"name\":\"tui\""));
+}
+
+fn ok(out: &Output) -> &Output {
+    assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    out
+}
+
+const ASKS: &str = "printf 'Do you want to proceed?\\n\\xe2\\x9d\\xaf 1. Yes\\n  2. No\\n'; read x; echo got-$x; sleep 600";
+
+#[test]
+fn agents_tab_lists_answers_stops_renames_and_removes() {
+    let env = Env::new(true);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    assert!(t.wait_for("no agents yet", 5), "{}", t.screen());
+    ok(&env.bird(&["run", "w1", "--", "/bin/sh", "-c", ASKS]));
+    assert!(t.wait_for("◆ w1", 10), "{}", t.screen());
+    assert!(t.wait_for("Do you want to proceed?", 5), "{}", t.screen());
+    assert!(t.screen().contains("Agents 1 ◆1"), "{}", t.screen());
+
+    // Answer through the dialog.
+    t.send(b"a");
+    assert!(t.wait_for("ANSWER W1", 3) || t.wait_for("ANSWER w1", 1), "{}", t.screen());
+    assert!(t.screen().contains("runs: bird answer w1 1"), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("done: bird answer w1 1", 8), "{}", t.screen());
+    let read = env.bird(&["read", "w1"]);
+    assert!(String::from_utf8_lossy(&read.stdout).contains('1'));
+
+    // Stop: Enter on the default button (Cancel) does nothing.
+    t.send(b"s");
+    assert!(t.wait_for("runs: bird stop w1", 3), "{}", t.screen());
+    t.send(b"\r");
+    t.pump(500);
+    assert!(!t.screen().contains("runs: bird stop w1"));
+    let get = env.bird(&["get", "w1", "--json"]);
+    assert!(String::from_utf8_lossy(&get.stdout).contains("\"lifecycle\":\"running\""));
+    t.send(b"s");
+    assert!(t.wait_for("runs: bird stop w1", 3));
+    t.send(b"\x1b[D");
+    t.pump(100);
+    t.send(b"\r");
+    assert!(t.wait_for("exited", 8), "{}", t.screen());
+
+    // New agent: the harness picker comes from bird harness list.
+    t.send(b"n");
+    assert!(t.wait_for("NEW AGENT", 3), "{}", t.screen());
+    assert!(t.screen().contains("not on PATH"), "{}", t.screen());
+    t.send(b"\x1b");
+    t.pump(200);
+    assert!(!t.screen().contains("NEW AGENT"));
+
+    // Rename.
+    t.send(b"e");
+    assert!(t.wait_for("RENAME W1", 3) || t.screen().contains("Rename"), "{}", t.screen());
+    t.send(b"\x15w2\r");
+    assert!(t.wait_for("✕ w2", 8), "{}", t.screen());
+
+    // Remove (exited: one confirm).
+    t.send(b"x");
+    assert!(t.wait_for("runs: bird remove w2", 3), "{}", t.screen());
+    t.send(b"\x1b[D\r");
+    assert!(t.wait_for("no agents yet", 8), "{}", t.screen());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+    // The daemon keeps running after the app quits.
+    assert!(env.socket().exists());
+}
+
+#[test]
+fn preview_attach_detach_observe_and_leader() {
+    let env = Env::new(true);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    ok(&env.bird(&["run", "w1", "--", "/bin/sh", "-c", "printf 'PREVIEW-MARK\\n'; stty raw -echo; cat -v"]));
+    assert!(t.wait_for("PREVIEW-MARK", 10), "the preview shows the pane: {}", t.screen());
+
+    // Attach, type, and an Escape the person types does not detach.
+    t.send(b"\r");
+    let end = Instant::now() + Duration::from_secs(5);
+    while t.screen().contains("▸ Agents") && Instant::now() < end {
+        t.pump(50);
+    }
+    assert!(!t.screen().contains("▸ Agents"), "attached: {}", t.screen());
+    t.send(b"hi");
+    t.send(b"\x1b");
+    t.send(b"\x1d\x1d");
+    t.pump(600);
+    assert!(!t.screen().contains("▸ Agents"), "Escape and a doubled leader stay attached");
+    let read = String::from_utf8_lossy(&env.bird(&["read", "w1"]).stdout).to_string();
+    assert!(read.contains("hi^[^]"), "keys, Escape, and one real Ctrl-] reached the pane: {read}");
+    t.send(b"\x1dd");
+    assert!(t.wait_for("▸ Agents", 5), "detached: {}", t.screen());
+    assert!(t.vt.alt_screen());
+    let get = String::from_utf8_lossy(&env.bird(&["get", "w1", "--json"]).stdout).to_string();
+    assert!(get.contains("\"lifecycle\":\"running\""), "the pane keeps running");
+
+    // Observe: input is ignored.
+    t.send(b"o");
+    let end = Instant::now() + Duration::from_secs(5);
+    while t.screen().contains("▸ Agents") && Instant::now() < end {
+        t.pump(50);
+    }
+    t.send(b"zzz");
+    t.pump(400);
+    t.send(b"\x1dq");
+    assert!(t.wait_for("▸ Agents", 5));
+    let read = String::from_utf8_lossy(&env.bird(&["read", "w1"]).stdout).to_string();
+    assert!(!read.contains("zzz"), "observe ignores input: {read}");
+
+    // A writable attach elsewhere: Enter says so instead of fighting it.
+    let mut other = Term::spawn(&env, &[env!("CARGO_BIN_EXE_bird"), "attach", "w1"]);
+    other.pump(800);
+    t.send(b"\r");
+    assert!(t.wait_for("already has a writable attach", 5), "{}", t.screen());
+    other.send(b"\x04");
+    drop(other);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}
+
+#[test]
+fn commands_tab_searches_runs_and_asks_first() {
+    let env = Env::new(true);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    t.send(b"\t");
+    assert!(t.wait_for("▸ Commands", 3));
+    let count = env.bird(&["help", "--json"]);
+    let n = serde_json::from_slice::<serde_json::Value>(&count.stdout).unwrap()["commands"].as_array().unwrap().len();
+    assert!(t.wait_for(&format!("{n} of {n} commands"), 3), "{}", t.screen());
+    t.send(b"/stat");
+    t.pump(200);
+    t.send(b"\r");
+    assert!(t.wait_for("bird status [--json]", 3), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("RUN STATUS", 3), "{}", t.screen());
+    assert!(t.screen().contains("runs: bird status --json"), "{}", t.screen());
+    t.send(b"\r\r");
+    assert!(t.wait_for("exit 0", 8), "{}", t.screen());
+    assert!(t.wait_for("\"enabled\": true", 3), "{}", t.screen());
+
+    // An ask-first command needs an explicit second confirm.
+    t.send(b"/");
+    t.send(b"\x15disable\r");
+    t.pump(200);
+    t.send(b"\r");
+    assert!(t.wait_for("RUN DISABLE", 3), "{}", t.screen());
+    t.send(b"\r\r");
+    assert!(t.wait_for("changes or ends something", 3), "{}", t.screen());
+    t.send(b"\r");
+    t.pump(500);
+    let st = String::from_utf8_lossy(&env.bird(&["status", "--json"]).stdout).to_string();
+    assert!(st.contains("\"enabled\":true"), "Cancel ran nothing: {st}");
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}
+
+/// Press `j` until the screen shows `text` (the Config detail of a row).
+fn seek(t: &mut Term, text: &str) -> bool {
+    for _ in 0..60 {
+        if t.screen().contains(text) {
+            return true;
+        }
+        t.send(b"j");
+        t.pump(60);
+    }
+    t.screen().contains(text)
+}
+
+fn config(env: &Env) -> serde_json::Value {
+    serde_json::from_slice(&env.bird(&["config", "--json"]).stdout).unwrap()
+}
+
+#[test]
+fn config_tab_flips_every_kind_of_setting() {
+    let env = Env::new(true);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    t.send(b"3");
+    assert!(t.wait_for("▸ Config", 3), "{}", t.screen());
+    assert!(t.screen().contains("[■ on ]") && t.screen().contains("[ off□]"), "{}", t.screen());
+
+    assert!(seek(&mut t, "runs: bird config sounds on"), "{}", t.screen());
+    t.send(b" ");
+    t.pump(1500);
+    assert_eq!(config(&env)["sounds"], true);
+    assert!(t.wait_for("runs: bird config sounds off", 3), "the row shows what the file says: {}", t.screen());
+
+    assert!(seek(&mut t, "runs: bird config sound_events.done off"), "{}", t.screen());
+    t.send(b" ");
+    t.pump(1500);
+    assert_eq!(config(&env)["event_switches"]["sound_events"]["done"], false);
+
+    assert!(seek(&mut t, "runs: bird inbox on"), "{}", t.screen());
+    t.send(b" ");
+    assert!(t.wait_for("Inbox", 3));
+    t.pump(1500);
+    assert_eq!(config(&env)["inbox"]["enabled"], true);
+    assert!(t.vt.screen_lines()[0].contains("Inbox"), "the Inbox tab appears");
+
+    assert!(seek(&mut t, "runs: bird harness disable codex"), "{}", t.screen());
+    t.send(b" ");
+    t.pump(1500);
+    let list = String::from_utf8_lossy(&env.bird(&["harness", "list", "--json"]).stdout).to_string();
+    assert!(list.contains("\"name\":\"codex\"") && list.contains("\"enabled\":false"), "{list}");
+
+    assert!(seek(&mut t, "bird config tui.leader VALUE"), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("SET ATTACH LEADER", 3), "{}", t.screen());
+    t.send(b"\x15C-^\r");
+    t.pump(1500);
+    assert_eq!(config(&env)["tui"]["leader"], "C-^");
+
+    // Bird enabled asks first; Cancel leaves it on.
+    t.send(b"g");
+    t.pump(100);
+    t.send(b" ");
+    assert!(t.wait_for("DISABLE BIRD", 3), "{}", t.screen());
+    t.send(b"\r");
+    t.pump(300);
+    assert_eq!(config(&env)["enabled"], true);
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}
+
+#[test]
+fn inbox_tab_shows_acks_answers_and_clears() {
+    let env = Env::new(true);
+    ok(&env.bird(&["inbox", "on"]));
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    ok(&env.bird(&["run", "w1", "--", "/bin/sh", "-c", ASKS]));
+    assert!(t.wait_for("◆ w1", 10), "{}", t.screen());
+    t.send(b"2");
+    assert!(t.wait_for("▸ Inbox", 3), "{}", t.screen());
+    assert!(t.wait_for("1 unread", 8), "{}", t.screen());
+    assert!(t.screen().contains("waiting"), "{}", t.screen());
+    t.send(b"a");
+    assert!(t.wait_for("runs: bird answer w1 1", 3), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("done: bird answer w1 1", 8), "{}", t.screen());
+    t.send(b"K");
+    assert!(t.wait_for("0 unread", 5), "{}", t.screen());
+    t.send(b"C");
+    assert!(t.wait_for("runs: bird inbox clear", 3), "{}", t.screen());
+    t.send(b"\x1b[D\r");
+    assert!(t.wait_for("nothing yet", 5), "{}", t.screen());
+    // Enter on an entry jumps to the agent: make one more by stopping w1.
+    ok(&env.bird(&["stop", "w1"]));
+    assert!(t.wait_for("exited", 8), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("▸ Agents", 3), "{}", t.screen());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}
+
+#[test]
+fn an_agent_renames_its_own_pane_and_only_its_own() {
+    let env = Env::new(true);
+    ok(&env.bird(&["daemon", "start"]));
+    let bird = env!("CARGO_BIN_EXE_bird");
+    let script = format!(
+        "printf 'pane=%s\\n' \"$BIRD_PANE\"; {bird} rename --self claude-task --json; echo; \
+         BIRD_PANE=000000000000 {bird} rename --self other-name --json; echo; sleep 600"
+    );
+    let out: serde_json::Value = serde_json::from_slice(&ok(&env.bird(&["run", "w1", "--json", "--", "/bin/sh", "-c", &script])).stdout).unwrap();
+    let id = out["id"].as_str().unwrap().to_string();
+    let end = Instant::now() + Duration::from_secs(8);
+    let mut screen = String::new();
+    while Instant::now() < end {
+        screen = String::from_utf8_lossy(&env.bird(&["read", "claude-task"]).stdout).to_string();
+        if screen.contains("not_in_pane") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(screen.contains(&format!("pane={id}")), "BIRD_PANE is the pane id: {screen}");
+    assert!(screen.contains("\"old_name\":\"w1\""), "{screen}");
+    assert!(screen.contains("not_in_pane"), "a BIRD_PANE naming another pane is refused: {screen}");
+    let get: serde_json::Value = serde_json::from_slice(&ok(&env.bird(&["get", "claude-task", "--json"])).stdout).unwrap();
+    assert_eq!(get["id"], id.as_str(), "same pane, new name");
+    // Outside any pane.
+    let out = env.bird(&["rename", "--self", "x", "--json"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("not_in_pane"));
+    // The app shows the new name.
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("claude-task", 8), "{}", t.screen());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}
+
+#[test]
+fn rendered_attach_draws_under_a_top_bar_and_follows_the_panes_modes() {
+    let env = Env::new(true);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    ok(&env.bird(&["run", "w1", "--", "/bin/sh", "-c", "printf 'MARK-中文\\n\\033[?1h'; stty raw -echo; cat -v"]));
+    assert!(t.wait_for("MARK-中文", 10), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("ATTACHED", 5), "{}", t.screen());
+    let lines = t.vt.screen_lines();
+    assert!(lines[0].contains("ATTACHED") && lines[0].contains("w1") && lines[0].contains("Ctrl-] d detach"), "{}", lines[0]);
+    assert!(lines[1].starts_with("MARK-中文"), "the pane starts under the bar: {lines:?}");
+    // The pane is resized to the area under the bar.
+    let get: serde_json::Value = serde_json::from_slice(&env.bird(&["get", "w1", "--json"]).stdout).unwrap();
+    assert_eq!(get["cols"], 120);
+    assert_eq!(get["rows"], 39);
+    // Cursor keys follow the pane's application cursor mode.
+    t.send(b"\x1b[A");
+    assert!(t.wait_for("^[OA", 5), "{}", t.screen());
+    // The leader shows LEADER in the bar; d leaves.
+    t.send(b"\x1d");
+    assert!(t.wait_for("LEADER", 3), "{}", t.screen());
+    t.send(b"d");
+    assert!(t.wait_for("▸ Agents", 5), "{}", t.screen());
+
+    // Passthrough, from the setting: no top bar, the terminal goes to the pane.
+    ok(&env.bird(&["config", "tui.attach", "passthrough"]));
+    t.pump(2500);
+    t.send(b"\r");
+    let end = Instant::now() + Duration::from_secs(5);
+    while t.screen().contains("▸ Agents") && Instant::now() < end {
+        t.pump(50);
+    }
+    assert!(!t.screen().contains("ATTACHED"), "{}", t.screen());
+    assert!(t.screen().contains("MARK-中文"), "{}", t.screen());
+    t.send(b"\x1dd");
+    assert!(t.wait_for("▸ Agents", 5), "{}", t.screen());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}
+
+#[test]
+fn mouse_is_off_by_default_and_clicks_tabs_when_on() {
+    let env = Env::new(true);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    assert!(!t.vt.mode(1000) && !t.vt.mode(1006), "mouse reporting is off by default");
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+
+    ok(&env.bird(&["config", "tui.mouse", "on"]));
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    assert!(t.vt.mode(1000) && t.vt.mode(1006), "mouse reporting on");
+    let top = t.vt.screen_lines()[0].clone();
+    let x = top.find("Commands").map(|b| top[..b].chars().count()).unwrap() + 1;
+    t.send(format!("\x1b[<0;{x};1M\x1b[<0;{x};1m").as_bytes());
+    assert!(t.wait_for("▸ Commands", 3), "{}", t.screen());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+    assert!(!t.vt.mode(1000) && !t.vt.mode(1006), "mouse reporting off after quit");
+}
+
+/// The previewed agent is sized to the preview: when it opens, after a
+/// window resize, and again after an attach used the full window.
+#[test]
+fn preview_sizes_the_agent_to_fill_it() {
+    let env = Env::new(true);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    ok(&env.bird(&["run", "w1", "--", "/bin/sh", "-c", "printf 'FIT-MARK\\n'; stty raw -echo; cat -v"]));
+    assert!(t.wait_for("FIT-MARK", 10), "{}", t.screen());
+    let size = |env: &Env| {
+        let get: serde_json::Value = serde_json::from_slice(&env.bird(&["get", "w1", "--json"]).stdout).unwrap();
+        (get["cols"].as_u64().unwrap_or(0), get["rows"].as_u64().unwrap_or(0))
+    };
+    let until = |t: &mut Term, env: &Env, want: (u64, u64)| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while size(env) != want && Instant::now() < end {
+            t.pump(100);
+        }
+        size(env)
+    };
+    // 120x40: the preview is 77 wide (inner 75) and 38 high (inner 36).
+    assert_eq!(until(&mut t, &env, (75, 36)), (75, 36));
+    t.resize(100, 30);
+    assert_eq!(until(&mut t, &env, (62, 26)), (62, 26));
+    // An attach takes the full window; back in the app, the preview fits again.
+    t.send(b"\r");
+    assert!(t.wait_for("ATTACHED", 5), "{}", t.screen());
+    assert_eq!(until(&mut t, &env, (100, 29)), (100, 29));
+    t.send(b"\x1dd");
+    assert!(t.wait_for("▸ Agents", 5), "{}", t.screen());
+    assert_eq!(until(&mut t, &env, (62, 26)), (62, 26));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}
+
+/// A window resized while attached: back in the app, the whole UI is drawn
+/// at the new size (not the old one in the corner), and the agent gets the
+/// new preview size.
+#[test]
+fn resize_while_attached_redraws_the_app_at_the_new_size() {
+    let env = Env::new(true);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    ok(&env.bird(&["run", "w1", "--", "/bin/sh", "-c", "printf 'RS-MARK\\n'; stty raw -echo; cat -v"]));
+    assert!(t.wait_for("RS-MARK", 10), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("ATTACHED", 5), "{}", t.screen());
+    t.resize(150, 45);
+    t.pump(400);
+    t.send(b"\x1dd");
+    assert!(t.wait_for("▸ Agents", 5), "{}", t.screen());
+    t.pump(400);
+    let lines = t.vt.screen_lines();
+    assert!(lines[0].trim_end().ends_with("running"), "the tab bar reaches the right edge: {:?}", lines[0]);
+    assert!(lines[44].contains("quit"), "footer on the new last row: {lines:?}");
+    // 150x45: the preview is 150-44 = 106 wide (inner 104), 43 high (inner 41).
+    let end = Instant::now() + Duration::from_secs(5);
+    let size = |env: &Env| {
+        let get: serde_json::Value = serde_json::from_slice(&env.bird(&["get", "w1", "--json"]).stdout).unwrap();
+        (get["cols"].as_u64().unwrap_or(0), get["rows"].as_u64().unwrap_or(0))
+    };
+    while size(&env) != (104, 41) && Instant::now() < end {
+        t.pump(100);
+    }
+    assert_eq!(size(&env), (104, 41));
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}
+
+// Split panes -----------------------------------------------------------------
+
+/// A fake agent: prints a mark, then echoes what it gets (`cat -v`).
+fn fake_agent(env: &Env, prog: &str) -> String {
+    let dir = env.base.join("fakebin");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(prog);
+    fs::write(&path, "#!/bin/sh\nprintf 'MARK-%s\\n' \"$BIRD_MARK\"\nstty raw -echo\nexec cat -v\n").unwrap();
+    let _ = Command::new("/bin/chmod").args(["755"]).arg(&path).status();
+    path.display().to_string()
+}
+
+fn run_marked(env: &Env, name: &str, argv: &[&str]) {
+    let mark = format!("BIRD_MARK={name}");
+    let work = env.base.join("work").display().to_string();
+    let mut full = vec!["run", "--name", name, "--cwd", work.as_str(), "--", "/usr/bin/env", mark.as_str()];
+    full.extend_from_slice(argv);
+    ok(&env.bird(&full));
+}
+
+fn pane_size(env: &Env, name: &str) -> (u64, u64) {
+    let get: serde_json::Value = serde_json::from_slice(&env.bird(&["get", name, "--json"]).stdout).unwrap_or_default();
+    (get["cols"].as_u64().unwrap_or(0), get["rows"].as_u64().unwrap_or(0))
+}
+
+fn wait_size(t: &mut Term, env: &Env, name: &str, want: (u64, u64)) -> (u64, u64) {
+    let end = Instant::now() + Duration::from_secs(6);
+    while pane_size(env, name) != want && Instant::now() < end {
+        t.pump(100);
+    }
+    pane_size(env, name)
+}
+
+fn read_of(env: &Env, name: &str) -> String {
+    String::from_utf8_lossy(&env.bird(&["read", name]).stdout).to_string()
+}
+
+fn layout_file(env: &Env) -> serde_json::Value {
+    serde_json::from_str(&fs::read_to_string(env.base.join("cfg/bird/tui-layout.json")).unwrap_or_default()).unwrap_or_default()
+}
+
+/// The split view, end to end: open, split right and down to a 2x2 grid
+/// with the picker, greyed splits at 4, focus by arrows, typing to the
+/// focused agent, zoom, close (the agent keeps running), each agent sized
+/// to its pane through a window resize, and back to the app.
+#[test]
+fn split_view_layouts_menu_picker_zoom_close_and_sizes() {
+    let env = Env::new(true);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    let sh = ["/bin/sh", "-c", "printf 'MARK-%s\\n' \"$BIRD_MARK\"; stty raw -echo; exec cat -v"];
+    for n in ["a1", "a2", "a3", "a4", "a5"] {
+        run_marked(&env, n, &sh);
+    }
+    assert!(t.wait_for("a5", 10), "{}", t.screen());
+    // The list shows a1 first; v opens the split view on it.
+    t.send(b"v");
+    assert!(t.wait_for("split 1/4", 5), "{}", t.screen());
+    let lines = t.vt.screen_lines();
+    assert!(lines[2].contains("a1"), "the title bar names the agent: {}", lines[2]);
+    assert!(lines[39].contains("Ctrl-] s split") && lines[39].contains("Ctrl-] d back"), "{}", lines[39]);
+    // One pane at 120x40: the agent fills it (118 x 35).
+    assert_eq!(wait_size(&mut t, &env, "a1", (118, 35)), (118, 35));
+    assert!(t.wait_for("MARK-a1", 5), "{}", t.screen());
+
+    // Ctrl-] s: the menu; Enter on Split right: the picker; Enter: a2.
+    t.send(b"\x1ds");
+    assert!(t.wait_for("PANE", 3) && t.wait_for("Split right", 1), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("NEW PANE  split right", 3), "{}", t.screen());
+    assert!(t.screen().contains("Or start a new one") && t.screen().contains("Folder"), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("split 2/4", 5), "{}", t.screen());
+    assert_eq!(wait_size(&mut t, &env, "a1", (58, 35)), (58, 35));
+    assert_eq!(wait_size(&mut t, &env, "a2", (58, 35)), (58, 35));
+    // Typing goes to the focused (new) pane.
+    t.send(b"to-a2");
+    let end = Instant::now() + Duration::from_secs(5);
+    while !read_of(&env, "a2").contains("to-a2") && Instant::now() < end {
+        t.pump(100);
+    }
+    assert!(read_of(&env, "a2").contains("to-a2"));
+    assert!(!read_of(&env, "a1").contains("to-a2"));
+
+    // Split down (a3 under a2), then focus a1 and split down (a4): 2x2.
+    t.send(b"\x1ds");
+    assert!(t.wait_for("Split down", 3), "{}", t.screen());
+    t.send(b"\x1b[B");
+    t.pump(150);
+    t.send(b"\r");
+    assert!(t.wait_for("NEW PANE  split down", 3), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("split 3/4", 5), "{}", t.screen());
+    t.send(b"\x1d\x1b[D");
+    t.pump(200);
+    t.send(b"\x1ds");
+    assert!(t.wait_for("Split down", 3), "{}", t.screen());
+    t.send(b"\x1b[B");
+    t.pump(150);
+    t.send(b"\r\r");
+    assert!(t.wait_for("split 4/4", 5), "{}", t.screen());
+    for n in ["a1", "a2", "a3", "a4"] {
+        assert_eq!(wait_size(&mut t, &env, n, (58, 16)), (58, 16), "{n} in a 2x2 grid");
+    }
+    // At four, the splits are greyed with "4 max".
+    t.send(b"\x1ds");
+    assert!(t.wait_for("4 max", 3), "{}", t.screen());
+    assert!(t.screen().contains("4 panes: close one to split"), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("SWAP AGENT", 3), "Enter starts on Swap, the first usable row: {}", t.screen());
+    assert!(t.screen().contains("a5"), "{}", t.screen());
+    t.send(b"\x1b");
+    t.pump(300);
+    assert!(!t.screen().contains("SWAP AGENT"), "{}", t.screen());
+
+    // Zoom: the focused agent (a4) takes the whole area, then back.
+    t.send(b"\x1dz");
+    assert!(t.wait_for("split 4/4 · zoom", 3), "{}", t.screen());
+    assert_eq!(wait_size(&mut t, &env, "a4", (118, 35)), (118, 35));
+    t.send(b"\x1dz");
+    assert_eq!(wait_size(&mut t, &env, "a4", (58, 16)), (58, 16));
+    // Focus up (a1), type there.
+    t.send(b"\x1d\x1b[A");
+    t.pump(200);
+    t.send(b"to-a1");
+    let end = Instant::now() + Duration::from_secs(5);
+    while !read_of(&env, "a1").contains("to-a1") && Instant::now() < end {
+        t.pump(100);
+    }
+    assert!(read_of(&env, "a1").contains("to-a1"), "{}", t.screen());
+
+    // Close a1's pane: three left, a1 keeps running.
+    t.send(b"\x1dx");
+    assert!(t.wait_for("split 3/4", 3), "{}", t.screen());
+    assert!(t.screen().contains("a1 keeps running"), "{}", t.screen());
+    let get = String::from_utf8_lossy(&env.bird(&["get", "a1", "--json"]).stdout).to_string();
+    assert!(get.contains("\"lifecycle\":\"running\""), "{get}");
+    // The window grows: every agent follows its pane.
+    t.resize(150, 45);
+    // 3 panes at 150x45: a4 left (75 wide, full height 43), a2 / a3 right.
+    assert_eq!(wait_size(&mut t, &env, "a4", (73, 40)), (73, 40));
+    assert_eq!(wait_size(&mut t, &env, "a2", (73, 19)), (73, 19));
+    // All that splitting and resizing: no agent ever read as working.
+    let events = String::from_utf8_lossy(&env.bird(&["events", "--since", "0", "--json"]).stdout).to_string();
+    assert!(!events.contains("\"to\":\"working\""), "resizes are not work: {events}");
+    // The layout is saved as it changes.
+    let saved = layout_file(&env);
+    assert_eq!(saved["open"], true, "{saved}");
+    // Ctrl-] d: back to the app, layout kept (closed).
+    t.send(b"\x1dd");
+    assert!(t.wait_for("─ AGENTS ", 5), "{}", t.screen());
+    assert_eq!(layout_file(&env)["open"], false);
+    // v on an agent in the saved layout (a2, under a1) brings it back.
+    t.send(b"\x1b[B");
+    t.pump(200);
+    t.send(b"v");
+    assert!(t.wait_for("split 3/4", 5), "{}", t.screen());
+    t.send(b"\x1dd");
+    assert!(t.wait_for("─ AGENTS ", 5), "{}", t.screen());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}
+
+/// The new-pane form starts an agent (tool, model, folder, auto name); a
+/// right-click opens the pane menu (tui.mouse on); Change model asks, then
+/// restarts the agent with the new model; and the split view that was open
+/// at quit comes back on the next start.
+#[test]
+fn split_view_new_agent_right_click_model_and_restore() {
+    let env = Env::new(true);
+    ok(&env.bird(&["config", "tui.mouse", "on"]));
+    let claude = fake_agent(&env, "claude");
+    ok(&env.bird(&["harness", "add", "fake", "--command", &claude, "--label", "Fake"]));
+    ok(&env.bird(&["harness", "disable", "grok"]));
+    ok(&env.bird(&["harness", "disable", "claude"]));
+    ok(&env.bird(&["harness", "disable", "codex"]));
+    run_marked(&env, "c1", &[&claude, "--model", "opus"]);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("c1", 8), "{}", t.screen());
+    t.send(b"v");
+    assert!(t.wait_for("split 1/4", 5), "{}", t.screen());
+    // The title bar: harness and model.
+    assert!(t.wait_for("claude · opus", 5), "{}", t.screen());
+
+    // Right-click in the pane: the menu at the pointer.
+    t.send(b"\x1b[<2;30;10M\x1b[<2;30;10m");
+    assert!(t.wait_for("Split right", 3), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("NEW PANE", 3), "{}", t.screen());
+    // No other agent: the form has the focus. Model, then Open.
+    assert!(t.screen().contains("fake-work"), "the auto name is <tool>-<folder>: {}", t.screen());
+    t.send(b"\t");
+    t.send(b"sonnet");
+    t.send(b"\t\t\t");
+    t.send(b"\r");
+    assert!(t.wait_for("split 2/4", 8), "{}", t.screen());
+    let get: serde_json::Value = serde_json::from_slice(&env.bird(&["get", "fake-work", "--json"]).stdout).unwrap();
+    assert_eq!(get["model_requested"], "sonnet", "{get}");
+    assert_eq!(get["harness"], "fake", "{get}");
+
+    // Change model on c1: asks, then restarts it with --model haiku.
+    t.send(b"\x1d\x1b[D");
+    t.pump(200);
+    t.send(b"\x1dm");
+    assert!(t.wait_for("CHANGE MODEL  c1", 3), "{}", t.screen());
+    let pid0 = serde_json::from_slice::<serde_json::Value>(&env.bird(&["get", "c1", "--json"]).stdout).unwrap()["pid"].clone();
+    // opus (current) / sonnet / haiku: pick haiku.
+    for _ in 0..6 {
+        if t.screen().contains("●  haiku") {
+            break;
+        }
+        t.send(b"\x1b[B");
+        t.pump(200);
+    }
+    assert!(t.screen().contains("●  haiku"), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("Restart with model", 3), "{}", t.screen());
+    assert!(t.screen().contains("This restarts c1 with --model haiku"), "{}", t.screen());
+    let still: serde_json::Value = serde_json::from_slice(&env.bird(&["get", "c1", "--json"]).stdout).unwrap();
+    assert_eq!(still["pid"], pid0, "nothing changes before the confirm");
+    t.send(b"\r");
+    assert!(t.wait_for("restarted with --model haiku", 8), "{}", t.screen());
+    let get: serde_json::Value = serde_json::from_slice(&env.bird(&["get", "c1", "--json"]).stdout).unwrap();
+    assert_eq!(get["model_requested"], "haiku", "{get}");
+    assert_ne!(get["pid"], pid0);
+    assert!(t.wait_for("MARK-c1", 8), "the pane reconnects to the new process: {}", t.screen());
+
+    // Quit while the split view is open (SIGTERM): the next start brings
+    // it back with both panes.
+    unsafe { libc::kill(t.pty.pid, libc::SIGTERM) };
+    t.wait_exit(5);
+    assert_eq!(layout_file(&env)["open"], true);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("split 2/4", 8), "{}", t.screen());
+    assert!(t.screen().contains("c1") && t.screen().contains("fake-work"), "{}", t.screen());
+    t.send(b"\x1dd");
+    assert!(t.wait_for("─ AGENTS ", 5), "{}", t.screen());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}

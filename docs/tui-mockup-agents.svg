@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="932" height="492" viewBox="0 0 932 492" xml:space="preserve">
+<title>birdd — Agents</title>
+<!-- Grid: one cell is 9 x 20 px. Column c starts at x = 16 + 9c; row r has its baseline at y = 31 + 20r. -->
+<style>
+text{font-family:Menlo,"SF Mono",Monaco,Consolas,monospace;font-size:15px;fill:#c8c8c8;white-space:pre}
+.fd{fill:#b2b2b2}.dim{fill:#51597d}.teal{fill:#73daca}.blue{fill:#7aa2f7}.yel{fill:#e0af68}
+.grn{fill:#9ece6a}.ex{fill:#713d5f}.dark{fill:#0e0e0e}.red{fill:#ff5370}.org{fill:#ff9e64}
+.pur{fill:#bb9af7}.b{font-weight:bold}
+</style>
+<rect x="0" y="0" width="932" height="492" rx="10" fill="#171717"/>
+
+<!-- tab bar -->
+<rect x="16" y="16" width="900" height="20" fill="#0e0e0e"/>
+<text x="25" y="31" class="teal b">birdd</text>
+<text x="79" y="31" class="dim">│</text>
+<rect x="97" y="16" width="135" height="20" fill="#73daca"/>
+<text x="106" y="31" class="dark b">▸ Agents 6 ◆1</text>
+<text x="250" y="31" class="fd">Inbox 3</text>
+<text x="331" y="31" class="fd">Commands</text>
+<text x="421" y="31" class="fd">Config</text>
+<text x="763" y="31"><tspan class="dim">daemon </tspan><tspan class="grn">●</tspan><tspan class="fd"> running</tspan></text>
+
+<!-- left pane: agent list (focused) -->
+<rect x="20.5" y="46" width="315" height="400" rx="6" fill="none" stroke="#73daca" stroke-width="1.5"/>
+<rect x="34" y="36" width="72" height="20" fill="#73daca"/>
+<text x="34" y="51" class="dark b"> AGENTS </text>
+
+<rect x="25" y="56" width="306" height="20" fill="#383838"/>
+<rect x="25" y="56" width="4" height="20" fill="#73daca"/>
+<text x="34" y="71" class="b"><tspan class="yel">◆</tspan> codex-fix-login   <tspan class="yel">waiting</tspan>  2m</text>
+<text x="34" y="91"><tspan class="blue">●</tspan> claude-tui-design <tspan class="blue">working</tspan> 14m</text>
+<text x="34" y="111"><tspan class="grn">✓</tspan> grok-notes        <tspan class="grn">done</tspan> <tspan class="grn">•</tspan></text>
+<text x="34" y="131"><tspan class="dim">○</tspan> claude-review     <tspan class="dim">idle</tspan></text>
+<text x="34" y="151"><tspan class="dim">○</tspan> shell             <tspan class="dim">idle bg</tspan></text>
+<text x="34" y="171"><tspan class="ex">✕</tspan> <tspan class="fd">codex-old</tspan>         <tspan class="ex">exited 0</tspan></text>
+
+<!-- question box under the list -->
+<line x1="20.5" y1="326" x2="335.5" y2="326" stroke="#73daca" stroke-width="1.5"/>
+<rect x="34" y="316" width="81" height="20" fill="#171717"/>
+<text x="34" y="331" class="yel b"> WAITING </text>
+<text x="34" y="351"><tspan class="fd">codex</tspan><tspan class="dim"> · ~/src/app</tspan></text>
+<text x="34" y="371" class="b">Do you want to proceed?</text>
+<text x="34" y="391" class="dim">$ npm test -- --watch=false</text>
+<text x="34" y="411"><tspan class="yel b">1</tspan> Yes  <tspan class="yel b">2</tspan> Yes, always  <tspan class="yel b">3</tspan> No</text>
+<text x="34" y="431" class="dim">a answer · Enter attach</text>
+
+<!-- right pane: live preview (not focused) -->
+<rect x="344.5" y="46" width="567" height="400" rx="6" fill="none" stroke="#525252" stroke-width="1"/>
+<rect x="358" y="36" width="396" height="20" fill="#171717"/>
+<text x="358" y="51"><tspan class="fd"> claude-tui-design</tspan><tspan class="dim"> · </tspan><tspan class="blue">working</tspan><tspan class="dim"> · ~/src/birdd </tspan></text>
+
+<text x="358" y="71"><tspan class="grn">●</tspan> <tspan class="b">Read</tspan><tspan class="fd">(src/cli/commands.rs)</tspan></text>
+<text x="358" y="91" class="dim">  ⎿  Read 1210 lines</text>
+<text x="358" y="131"><tspan class="grn">●</tspan> <tspan class="b">Write</tspan><tspan class="fd">(docs/TUI-DESIGN.md)</tspan></text>
+<text x="358" y="151" class="dim">  ⎿  Wrote 512 lines to docs/TUI-DESIGN.md</text>
+<text x="358" y="191"><tspan class="grn">●</tspan> <tspan class="b">Update</tspan><tspan class="fd">(src/tui/render.rs)</tspan></text>
+<text x="358" y="211"><tspan class="dim">  ⎿  </tspan><tspan class="grn">+42</tspan> <tspan class="red">−3</tspan><tspan class="dim"> lines</tspan></text>
+<text x="358" y="251">● Next I'll wire the diff renderer into the frame loop and</text>
+<text x="889" y="251" class="dim">⋯</text>
+<text x="358" y="291"><tspan class="org">✻ Composing… </tspan><tspan class="dim">(14m · esc to interrupt)</tspan></text>
+<rect x="362.5" y="326" width="531" height="40" rx="4" fill="none" stroke="#6b6b6b" stroke-width="1"/>
+<text x="376" y="351">&gt;</text>
+<rect x="394" y="339" width="9" height="16" fill="#6b6b6b"/>
+<text x="358" y="391"><tspan class="pur">  ⏵⏵ accept edits on</tspan><tspan class="dim"> (shift+tab to cycle)</tspan></text>
+
+<!-- key footer -->
+<rect x="16" y="456" width="900" height="20" fill="#0e0e0e"/>
+<text x="25" y="471"><tspan class="b">Enter</tspan><tspan class="dim"> attach  </tspan><tspan class="b">a</tspan><tspan class="dim"> answer  </tspan><tspan class="b">p</tspan><tspan class="dim"> prompt  </tspan><tspan class="b">n</tspan><tspan class="dim"> new  </tspan><tspan class="b">s</tspan><tspan class="dim"> stop  </tspan><tspan class="b">r</tspan><tspan class="dim"> resume  </tspan><tspan class="b">e</tspan><tspan class="dim"> rename  </tspan><tspan class="b">?</tspan><tspan class="dim"> keys</tspan></text>
+<text x="844" y="471"><tspan class="b">q</tspan><tspan class="dim"> quit</tspan></text>
+</svg>

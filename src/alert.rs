@@ -4,9 +4,9 @@
 //! a shell:
 //!
 //! - sound: `/usr/bin/afplay <system sound>`
-//! - notification: `/usr/bin/osascript -e 'display notification "NAME: STATE" with title "Herd"'`
+//! - notification: `/usr/bin/osascript -e 'display notification "NAME: STATE" with title "Bird"'`
 //!
-//! `HERD_AFPLAY` and `HERD_OSASCRIPT` replace the binaries (tests point them
+//! `BIRD_AFPLAY` and `BIRD_OSASCRIPT` replace the binaries (tests point them
 //! at a recorder). The notification carries only the pane name and the
 //! state: no prompt text, screen text, or hook payload. Playback and display
 //! are fire-and-forget; a missing binary or sound file is skipped quietly.
@@ -54,10 +54,10 @@ pub fn plan(alerts: &Alerts, event: Event, name: &str) -> Vec<Vec<String>> {
         Event::Blocked => alerts.notify_blocked,
     };
     if want_sound {
-        out.push(sound_argv(&tool("HERD_AFPLAY", AFPLAY), event));
+        out.push(sound_argv(&tool("BIRD_AFPLAY", AFPLAY), event));
     }
     if want_note {
-        out.push(notification_argv(&tool("HERD_OSASCRIPT", OSASCRIPT), event, name));
+        out.push(notification_argv(&tool("BIRD_OSASCRIPT", OSASCRIPT), event, name));
     }
     out
 }
@@ -74,10 +74,10 @@ pub fn notification_argv(osascript: &Path, event: Event, name: &str) -> Vec<Stri
     ]
 }
 
-/// `display notification "NAME: STATE" with title "Herd"`.
+/// `display notification "NAME: STATE" with title "Bird"`.
 pub fn notification_script(event: Event, name: &str) -> String {
     format!(
-        "display notification \"{}: {}\" with title \"Herd\"",
+        "display notification \"{}: {}\" with title \"Bird\"",
         applescript_text(name),
         event.as_str()
     )
@@ -186,7 +186,7 @@ mod tests {
             vec![
                 OSASCRIPT.to_string(),
                 "-e".to_string(),
-                "display notification \"agent: blocked\" with title \"Herd\"".to_string(),
+                "display notification \"agent: blocked\" with title \"Bird\"".to_string(),
             ]
         );
         for argv in [done, blocked, note] {
@@ -233,7 +233,7 @@ mod tests {
         assert!(!inside, "unterminated string: {script}");
         assert_eq!(literals.len(), 2, "{script}");
         assert_eq!(literals[0], format!("{hostile}: done"));
-        assert_eq!(literals[1], "Herd");
+        assert_eq!(literals[1], "Bird");
         assert_eq!(applescript_text("a\nb\u{7}c"), "abc");
         assert!(applescript_text(&"z".repeat(500)).len() <= 64);
     }

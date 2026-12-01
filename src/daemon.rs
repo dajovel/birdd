@@ -1,10 +1,11 @@
-//! `herdd`: one process per user, owner of the PTYs, no network and no UI.
+//! `birdd`: one process per user, owner of the PTYs, no network and no UI.
 
 use crate::activity::{self, Activity, Source, Status};
+use crate::agentapi;
 use crate::alert;
 use crate::attach::{self, FrameReader};
 use crate::ancestry;
-use crate::error::{code, HerdError};
+use crate::error::{code, BirdError};
 use crate::hooks::{self, Report};
 use crate::keys::{key_bytes, prompt_body};
 use crate::logbuf::Logger;
@@ -12,7 +13,9 @@ use crate::name;
 use crate::persist::{self, Record};
 use crate::protocol::{self, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, VERSION};
 use crate::pty::{self, Pty};
+use crate::relaunch;
 use crate::runtime;
+use crate::sessions;
 use crate::spool;
 use crate::vt::{self, Vt};
 use serde_json::{json, Value};
@@ -48,10 +51,27 @@ const SNAPSHOT_HISTORY: usize = 1_000;
 /// Output queued for one attach. A client that falls this far behind is
 /// dropped; it can attach again and gets a fresh snapshot.
 const ATTACH_QUEUE_CAP: usize = 8 * 1024 * 1024;
-/// How often a live attach rechecks that Herd is still enabled. Both the
+/// How often a live attach rechecks that Bird is still enabled. Both the
 /// output and the input side check, so a disable ends the attach within
 /// about this long even while a write to the client is blocked.
 const ATTACH_ENABLED_CHECK: Duration = Duration::from_millis(250);
+/// How often every live pane's screen is read to update its activity when
+/// there is no hook evidence.
+const SAMPLE_EVERY: Duration = Duration::from_millis(500);
+/// A screen the agent changed this recently (not typing echo) is working.
+const MOVING_FOR: Duration = Duration::from_millis(1_500);
+/// A screen that has not changed for this long is idle.
+const STILL_FOR: Duration = Duration::from_secs(3);
+/// Screen changes this soon after input are the echo of that input.
+const ECHO_FOR: Duration = Duration::from_millis(1_200);
+/// After a resize the agent redraws for the new size (Codex can take
+/// seconds). Until the screen has been still this long, nothing on it is
+/// taken for work: the state stays as it was (a question still shows).
+const REDRAW_SETTLE: Duration = Duration::from_millis(1_000);
+/// A redraw that never settles stops being one after this long.
+const REDRAW_MAX: Duration = Duration::from_secs(10);
+/// Screens are not judged this soon after spawn: the first draw is not work.
+const SAMPLE_GRACE: Duration = Duration::from_secs(2);
 
 /// Rate-limited `config::is_enabled()` for one attach.
 struct EnabledGate {
@@ -104,8 +124,11 @@ impl Lifecycle {
 }
 
 struct Meta {
+    /// Launch cwd and argv: what `restart` runs again.
     cwd: String,
     argv: Vec<String>,
+    /// The argv actually running (a resume argv after `resume`).
+    run_argv: Vec<String>,
     lifecycle: Lifecycle,
     started_ms: u64,
     started_at: Instant,
@@ -114,11 +137,217 @@ struct Meta {
     exit_code: Option<i32>,
     status: Status,
     start_sec: u64,
-    cpu_ns: u64,
-    cpu_ready: bool,
     title_seen: String,
     title_flips: u8,
     title_flip_at: Instant,
+    /// Last input written to the pane (send, prompt, keys, attach typing).
+    last_input: Option<Instant>,
+    /// Screen sampler state: a hash of the screen text, when it last
+    /// changed, and when it last changed without input just before.
+    screen_hash: u64,
+    screen_changed: Instant,
+    agent_moved: Option<Instant>,
+    /// The screen says a background task is running (a note, not activity).
+    background: bool,
+    /// When the agent's own records were last read for its session id.
+    session_checked: Option<Instant>,
+    /// The last prompt sent through `pane.prompt` (its first 200 chars,
+    /// kept in memory only) and the line it was typed on: `pane.reply`
+    /// returns what came after it.
+    last_prompt: Option<(String, u64)>,
+    /// When the PTY was last resized: the redraw that follows is no work.
+    resized: Option<Instant>,
+    /// The resize whose redraw has settled (the screen went still after it).
+    redraw_settled: Option<Instant>,
+    /// The current turn: started by a prompt or an answer through Bird,
+    /// or by Enter typed in an attach.
+    turn: Turn,
+    /// The last turn whose `done` was sent: one per turn, never again.
+    done_reported: u64,
+    /// The hook completion count already reported (None until first
+    /// seen, so marks from before a restart never fire).
+    completion_reported: Option<u64>,
+    /// Stopped by Bird itself to relaunch it (a daemon restart, `restart`
+    /// or `resume --stop`): its exit is not an event.
+    quiet_exit: bool,
+    /// A bot's lease on this pane (`bird claim`): bot id, until (unix ms).
+    claim: Option<(String, u64)>,
+    /// How this process was started: `fresh`, `restarted`, `resumed` (the
+    /// agent's own conversation), or `clean` (a resume that had to start
+    /// fresh), and why.
+    launch: (&'static str, String),
+    /// The model and context left last read from the agent's footer, and
+    /// when.
+    telemetry: (agentapi::Telemetry, u64),
+}
+
+/// One turn of an agent: what started it, and how its end was known.
+#[derive(Clone, Debug, Default)]
+struct Turn {
+    /// 0 until the first prompt or answer; rises by one per turn.
+    id: u64,
+    kind: &'static str,
+    started_ms: u64,
+    /// The agent was seen working or waiting since the turn (re)started.
+    busy_seen: bool,
+    /// The hook completion count when the turn (re)started.
+    start_completion: u64,
+    /// How the end was known: `hook` (confirmed by the agent's own hook),
+    /// `screen` (guessed from a still screen), or `exited`; and when.
+    done: Option<(&'static str, u64)>,
+}
+
+/// The live claim, if any (an expired one is no claim).
+fn active_claim(meta: &Meta) -> Option<(String, u64)> {
+    meta.claim.clone().filter(|(_, until)| *until > unix_ms())
+}
+
+fn claim_json(meta: &Meta) -> Value {
+    match active_claim(meta) {
+        Some((bot, until)) => json!({"bot": bot, "until_ms": until}),
+        None => Value::Null,
+    }
+}
+
+/// Input from a bot: refused while another bot holds a claim on the pane.
+fn check_claim(pane: &Pane, params: &Value) -> Result<(), BirdError> {
+    let meta = lock_meta(&pane.meta);
+    let Some((owner, until)) = active_claim(&meta) else {
+        return Ok(());
+    };
+    let bot = params.get("bot").and_then(Value::as_str).unwrap_or("");
+    if bot == owner {
+        return Ok(());
+    }
+    let left = until.saturating_sub(unix_ms()) / 1000;
+    Err(BirdError::new(
+        code::CLAIMED,
+        format!("claimed by bot {owner} for {left}s more: pass --bot {owner}, or release it (bird claim NAME --release --force)"),
+    ))
+}
+
+/// The input guards, from the config (both on unless set off).
+fn guards() -> (bool, bool) {
+    let g = crate::config::guard_object();
+    (g["block_esc"] != false, g["refuse_mid_turn"] != false)
+}
+
+/// `refuse_mid_turn`: raw input to an agent while it works is refused, so
+/// it never lands in the middle of a turn. A question (waiting) may still
+/// be navigated with keys.
+fn check_mid_turn(pane: &Pane) -> Result<(), BirdError> {
+    if !guards().1 {
+        return Ok(());
+    }
+    let meta = lock_meta(&pane.meta);
+    if pane_agent(&meta).is_some() && meta.status.activity == Activity::Working {
+        return Err(BirdError::new(
+            code::BUSY,
+            "the agent is working: raw input is refused mid-turn (guard.refuse_mid_turn); wait until it is idle",
+        ));
+    }
+    Ok(())
+}
+
+/// A lone Escape byte (not the start of a CSI or SS3 sequence such as an
+/// arrow key).
+fn has_lone_esc(bytes: &[u8]) -> bool {
+    bytes.iter().enumerate().any(|(i, b)| *b == 0x1b && !matches!(bytes.get(i + 1), Some(b'[') | Some(b'O')))
+}
+
+fn esc_blocked() -> BirdError {
+    BirdError::new(code::BLOCKED, "Escape is blocked (guard.block_esc): bird config guard.block_esc off to allow it")
+}
+
+/// `pane.claim {name, bot, ttl_ms?, release?, force?}`: take, renew, or
+/// release a bot's lease on a pane. Another bot's live claim is refused
+/// (`claimed`) unless `force` (for the person at the keyboard).
+fn pane_claim(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
+    let pane = lookup(server, params)?;
+    let bot = params.get("bot").and_then(Value::as_str).unwrap_or("");
+    let release = params.get("release").and_then(Value::as_bool).unwrap_or(false);
+    let force = params.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let mut meta = lock_meta(&pane.meta);
+    if let Some((owner, until)) = active_claim(&meta) {
+        if owner != bot && !force {
+            let left = until.saturating_sub(unix_ms()) / 1000;
+            return Err(BirdError::new(code::CLAIMED, format!("claimed by bot {owner} for {left}s more")));
+        }
+    }
+    if release {
+        meta.claim = None;
+    } else {
+        if !crate::name::validate(bot) {
+            return Err(BirdError::new(code::INVALID_REQUEST, "--bot ID: [A-Za-z0-9._-], 1 to 64 characters"));
+        }
+        let ttl = params.get("ttl_ms").and_then(Value::as_u64).unwrap_or(30 * 60 * 1000).clamp(1000, 24 * 3600 * 1000);
+        meta.claim = Some((bot.to_string(), unix_ms() + ttl));
+    }
+    let out = json!({"name": pane.name(), "claim": claim_json(&meta)});
+    drop(meta);
+    server.log.event("pane_claim", &[("name", &pane.name()), ("bot", bot), ("release", if release { "true" } else { "false" })]);
+    Ok(out)
+}
+
+fn turn_json(t: &Turn) -> Value {
+    if t.id == 0 {
+        return Value::Null;
+    }
+    json!({
+        "id": t.id,
+        "kind": t.kind,
+        "started_ms": t.started_ms,
+        "done": t.done.is_some(),
+        "done_by": t.done.map(|(by, _)| by),
+        "done_ms": t.done.map(|(_, ms)| ms),
+    })
+}
+
+/// A prompt starts a new turn. An answer continues the open turn (the
+/// agent asked mid-turn), or starts one when none is open.
+fn start_turn(meta: &mut Meta, kind: &'static str) -> u64 {
+    let open = meta.turn.id > 0 && meta.turn.done.is_none();
+    if !(kind == "answer" && open) {
+        meta.turn.id += 1;
+        meta.turn.kind = kind;
+        meta.turn.done = None;
+    }
+    meta.turn.started_ms = unix_ms();
+    meta.turn.busy_seen = false;
+    meta.turn.start_completion = meta.status.completion_id;
+    meta.turn.id
+}
+
+/// Settle the open turn from what the pane shows now: done once the agent
+/// is idle again after it was seen busy (or a hook completion arrived, or
+/// the screen changed and went still), labelled `hook` when the agent's
+/// own hook says so, else `screen`.
+fn update_turn(meta: &mut Meta) {
+    if meta.turn.id == 0 || meta.turn.done.is_some() {
+        return;
+    }
+    let state = bot_state(meta);
+    if matches!(state, "working" | "waiting") {
+        meta.turn.busy_seen = true;
+        return;
+    }
+    let now = unix_ms();
+    let hook_done = meta.status.completion_id > meta.turn.start_completion;
+    let moved = meta.last_change_ms > meta.turn.started_ms && now.saturating_sub(meta.turn.started_ms) > 3000;
+    if let Some(by) = turn_end(state, meta.turn.busy_seen, hook_done, moved, meta.status.source == Source::Hook) {
+        meta.turn.done = Some((by, now));
+    }
+}
+
+/// How a turn ended, if it has: `exited`; else idle after being seen busy
+/// (or after a hook completion, or a screen that changed and went still).
+/// `hook` only when the agent's own hook reported it.
+fn turn_end(state: &str, busy_seen: bool, hook_done: bool, moved: bool, hook_source: bool) -> Option<&'static str> {
+    match state {
+        "exited" => Some("exited"),
+        "idle" if hook_done || (busy_seen || moved) => Some(if hook_source || hook_done { "hook" } else { "screen" }),
+        _ => None,
+    }
 }
 
 /// Reap state. Signalling and reaping both happen under this lock, so a
@@ -132,6 +361,8 @@ struct Proc {
 struct Pane {
     /// Changed only by `pane.rename`, under the pane map and memory locks.
     name: Mutex<String>,
+    /// When the PTY was last resized (a leaf lock: taken under the vt lock).
+    resized: Mutex<Option<Instant>>,
     id: String,
     pid: i32,
     writer: Mutex<OwnedFd>,
@@ -174,10 +405,34 @@ struct Server {
     panes: Mutex<HashMap<String, Arc<Pane>>>,
     memory: Mutex<BTreeMap<String, Record>>,
     shutdown: AtomicBool,
+    /// The daemon is stopping its panes to exit: their exits are no events.
+    stopping: AtomicBool,
     clients: AtomicUsize,
+    started_ms: u64,
+    /// Set by `daemon.restart`: the panes live at shutdown are marked to be
+    /// started again by the next daemon.
+    relaunch: AtomicBool,
+    /// State changes for `events.list` (bots poll it instead of a push).
+    events: Mutex<Events>,
+    /// Feeds the webhook notifier thread (see `notify.rs`).
+    notifier: Mutex<Option<mpsc::Sender<NotifyMsg>>>,
+    /// The last hook report per agent kind (event name, unix ms, whether
+    /// it matched a pane): `hooks.health`.
+    hook_seen: Mutex<HashMap<String, (String, u64, bool)>>,
 }
 
-pub fn run() -> Result<(), HerdError> {
+/// Up to EVENTS_KEPT state changes, numbered from 1, and the last state
+/// seen per pane id. A cursor is `<boot>.<seq>`: a different boot (a new
+/// daemon) starts the list over.
+struct Events {
+    seq: u64,
+    ring: std::collections::VecDeque<Value>,
+    last: HashMap<String, (String, &'static str)>,
+}
+
+const EVENTS_KEPT: usize = 500;
+
+pub fn run() -> Result<(), BirdError> {
     if !crate::config::is_enabled() {
         return Err(crate::config::disabled_error());
     }
@@ -185,7 +440,7 @@ pub fn run() -> Result<(), HerdError> {
     runtime::ensure_runtime_dir(&runtime_dir)?;
     let socket = runtime::socket_path(&runtime_dir);
     if socket.as_os_str().len() >= 100 {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "socket path is too long",
         ));
@@ -194,7 +449,7 @@ pub fn run() -> Result<(), HerdError> {
         Ok(Some(file)) => file,
         Ok(None) => std::process::exit(0),
         Err(_) => {
-            return Err(HerdError::new(
+            return Err(BirdError::new(
                 code::UNAVAILABLE,
                 "could not lock the runtime directory",
             ))
@@ -217,6 +472,7 @@ pub fn run() -> Result<(), HerdError> {
         .as_ref()
         .map(|dir| persist::load(dir))
         .unwrap_or_default();
+    prune_inbox(&log, data_dir.as_deref(), &memory);
     let server = Arc::new(Server {
         pid: std::process::id(),
         instance: random_hex(16),
@@ -227,9 +483,22 @@ pub fn run() -> Result<(), HerdError> {
         panes: Mutex::new(HashMap::new()),
         memory: Mutex::new(memory),
         shutdown: AtomicBool::new(false),
+        stopping: AtomicBool::new(false),
         clients: AtomicUsize::new(0),
+        started_ms: unix_ms(),
+        relaunch: AtomicBool::new(false),
+        events: Mutex::new(Events {
+            seq: 0,
+            ring: std::collections::VecDeque::new(),
+            last: HashMap::new(),
+        }),
+        notifier: Mutex::new(None),
+        hook_seen: Mutex::new(HashMap::new()),
     });
+    let tx = spawn_notifier(Arc::clone(&server));
+    *server.notifier.lock().unwrap_or_else(|e| e.into_inner()) = tx;
     log.event("daemon_start", &[("pid", &server.pid.to_string())]);
+    relaunch_marked(&server);
     serve(listener, server);
     Ok(())
 }
@@ -271,25 +540,25 @@ fn daemonize() {
     }
 }
 
-fn bind_socket(path: &Path) -> Result<UnixListener, HerdError> {
+fn bind_socket(path: &Path) -> Result<UnixListener, BirdError> {
     let _ = fs::remove_file(path);
     let listener = UnixListener::bind(path).map_err(|_| {
-        HerdError::new(code::UNAVAILABLE, "could not bind the socket")
+        BirdError::new(code::UNAVAILABLE, "could not bind the socket")
     })?;
     // `fchmod` on a socket descriptor is rejected here, so chmod the path.
     // `lstat` before and after keeps a symlink from being the chmod target.
     let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-        HerdError::new(code::UNAVAILABLE, "could not set the socket mode")
+        BirdError::new(code::UNAVAILABLE, "could not set the socket mode")
     })?;
     if !socket_mode_is(&c_path, None) {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "could not set the socket mode",
         ));
     }
     let rc = unsafe { libc::chmod(c_path.as_ptr(), 0o600) };
     if rc != 0 || !socket_mode_is(&c_path, Some(0o600)) {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "could not set the socket mode",
         ));
@@ -313,9 +582,15 @@ fn socket_mode_is(path: &CString, mode: Option<u16>) -> bool {
 
 fn serve(listener: UnixListener, server: Arc<Server>) {
     let _ = listener.set_nonblocking(true);
+    let mut sampled = Instant::now();
     loop {
         if server.shutdown.load(Ordering::SeqCst) {
             break;
+        }
+        if sampled.elapsed() >= SAMPLE_EVERY {
+            sampled = Instant::now();
+            sample_screens(&server);
+            watch_states(&server);
         }
         let mut poll_fd = libc::pollfd {
             fd: listener.as_raw_fd(),
@@ -444,13 +719,35 @@ fn peer_uid(fd: i32) -> Option<u32> {
 }
 
 fn finish_shutdown(server: &Arc<Server>) -> ! {
+    // From here on, panes exit because the daemon stops them: no events.
+    server.stopping.store(true, Ordering::SeqCst);
     let panes: Vec<Arc<Pane>> = {
         let map = lock_map(&server.panes);
         map.values().cloned().collect()
     };
+    let relaunch = server.relaunch.load(Ordering::SeqCst);
+    let live: Vec<String> = panes
+        .iter()
+        .filter(|pane| !is_exited(pane))
+        .map(|pane| pane.name())
+        .collect();
     for pane in &panes {
         let _ = stop_pane(server, pane);
         remember_pane(server, pane);
+    }
+    if relaunch && !live.is_empty() {
+        let snapshot = {
+            let mut memory = lock_memory(&server.memory);
+            for name in &live {
+                if let Some(rec) = memory.get_mut(name) {
+                    rec.relaunch = true;
+                }
+            }
+            memory.clone()
+        };
+        if let Some(dir) = &server.data_dir {
+            let _ = persist::store(dir, &snapshot);
+        }
     }
     let _ = fs::remove_file(&server.socket);
     server
@@ -478,7 +775,7 @@ fn dispatch(server: &Arc<Server>, line: &str, peer: Option<i32>) -> (Value, bool
     }
     let method = parsed.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let params = parsed.get("params").cloned().unwrap_or_else(|| json!({}));
-    // New work is refused while Herd is disabled, even for a client that
+    // New work is refused while Bird is disabled, even for a client that
     // talks to the socket directly. Inspect and wind-down methods still work.
     if is_new_work(method) && !crate::config::is_enabled() {
         let err = crate::config::disabled_error();
@@ -497,13 +794,42 @@ fn dispatch(server: &Arc<Server>, line: &str, peer: Option<i32>) -> (Value, bool
         "pane.stop" => stop_method(server, &params),
         "pane.seen" => seen_pane(server, &params),
         "pane.seen_all" => Ok(seen_all(server)),
+        "pane.rename" if params.get("self") == Some(&Value::Bool(true)) => rename_self(server, &params, peer),
         "pane.rename" => rename_pane(server, &params),
+        "pane.remove" => remove_pane(server, &params),
+        "pane.restart" => restart_method(server, &params, false),
+        "pane.resume" => restart_method(server, &params, true),
         "hook.report" => hook_report(server, &params, peer),
+        "hooks.health" => Ok(hooks_health(server)),
+        "pane.claim" => pane_claim(server, &params),
+        "config.get" => Ok(crate::config::settings_json()),
+        "pane.state" => pane_state(server, &params),
+        "pane.lines" => pane_lines(server, &params),
+        "pane.reply" => pane_reply(server, &params),
+        "pane.pending" => Ok(pane_pending(server)),
+        "pane.answer" => pane_answer(server, &params),
+        "events.list" => Ok(events_list(server, &params)),
+        "notify.send" => notify_send(server, &params, peer),
+        "notify.test" => notify_test(),
+        "notify.replay" => notify_replay(server, &params),
+        "config.set" => config_set(&params),
         "daemon.stop" => {
             return (ok_response(id, json!({"stopping": true})), true);
         }
-        "" => Err(HerdError::new(code::INVALID_REQUEST, "missing method")),
-        _ => Err(HerdError::new(code::INVALID_REQUEST, "unknown method")),
+        "daemon.restart" => {
+            server.relaunch.store(true, Ordering::SeqCst);
+            let live: Vec<String> = lock_map(&server.panes)
+                .values()
+                .filter(|pane| !is_exited(pane))
+                .map(|pane| pane.name())
+                .collect();
+            return (
+                ok_response(id, json!({"stopping": true, "relaunch": live})),
+                true,
+            );
+        }
+        "" => Err(BirdError::new(code::INVALID_REQUEST, "missing method")),
+        _ => Err(BirdError::new(code::INVALID_REQUEST, "unknown method")),
     };
     (respond(id, result), false)
 }
@@ -511,11 +837,18 @@ fn dispatch(server: &Arc<Server>, line: &str, peer: Option<i32>) -> (Value, bool
 fn is_new_work(method: &str) -> bool {
     matches!(
         method,
-        "pane.spawn" | "pane.send_text" | "pane.prompt" | "pane.send_keys" | "pane.attach"
+        "pane.spawn"
+            | "pane.send_text"
+            | "pane.prompt"
+            | "pane.send_keys"
+            | "pane.attach"
+            | "pane.restart"
+            | "pane.resume"
+            | "daemon.restart"
     )
 }
 
-fn respond(id: Value, result: Result<Value, HerdError>) -> Value {
+fn respond(id: Value, result: Result<Value, BirdError>) -> Value {
     match result {
         Ok(value) => ok_response(id, value),
         Err(err) => error_response(id, err.code, &err.message),
@@ -539,17 +872,18 @@ fn hello_result(server: &Arc<Server>) -> Value {
         "pid": server.pid,
         "socket": server.socket,
         "instance": server.instance,
+        "started_unix_ms": server.started_ms,
     })
 }
 
-fn spawn_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+fn spawn_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let name = required_str(params, "name")?;
     if !name::validate(name) {
-        return Err(HerdError::new(code::INVALID_NAME, "invalid pane name"));
+        return Err(BirdError::new(code::INVALID_NAME, "invalid pane name"));
     }
     let argv = required_strings(params, "argv")?;
     if argv.is_empty() {
-        return Err(HerdError::new(code::INVALID_REQUEST, "missing argv"));
+        return Err(BirdError::new(code::INVALID_REQUEST, "missing argv"));
     }
     let cwd = params
         .get("cwd")
@@ -557,16 +891,42 @@ fn spawn_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> 
         .unwrap_or("/")
         .to_string();
     if name_taken(server, name) {
-        return Err(HerdError::new(code::NAME_TAKEN, "pane name is taken"));
+        return Err(BirdError::new(code::NAME_TAKEN, "pane name is taken"));
     }
+    // Optional: start the agent on this earlier session (`claude --resume`).
+    let resume = params.get("resume_session").and_then(|v| v.as_str());
+    let (pane, resumed) = launch(server, name, &argv, &cwd, resume)?;
+    Ok(launch_reply(&pane, resumed))
+}
+
+/// Start `argv` (or its resume form for `resume_session`) as pane `name`.
+/// The pane keeps `argv` as its launch argv either way.
+fn launch(
+    server: &Arc<Server>,
+    name: &str,
+    argv: &[String],
+    cwd: &str,
+    resume_session: Option<&str>,
+) -> Result<(Arc<Pane>, bool), BirdError> {
+    let resumed_argv = resume_session.and_then(|sid| relaunch::resume_argv(argv, sid));
+    let resumed = resumed_argv.is_some();
+    let run_argv = resumed_argv.unwrap_or_else(|| argv.to_vec());
     let owned_env = parent_env();
     let pairs: Vec<(&str, &str)> = owned_env
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     let socket = server.socket.to_string_lossy().into_owned();
-    let env = pty::build_child_env(&pairs, &server.instance, &socket);
-    let pty = match pty::spawn(&argv, Path::new(&cwd), &env) {
+    let mut env = pty::build_child_env(&pairs, &server.instance, &socket);
+    // The pane's stable id, so an agent can name its own pane
+    // (`bird rename --self`). Decided here so the child sees it.
+    let planned_id = lock_memory(&server.memory)
+        .get(name)
+        .map(|rec| rec.id.clone())
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(new_pane_id);
+    env.push(("BIRD_PANE".to_string(), planned_id.clone()));
+    let pty = match pty::spawn(&run_argv, Path::new(cwd), &env) {
         Ok(pty) => pty,
         Err(err) => {
             server
@@ -575,14 +935,83 @@ fn spawn_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> 
             return Err(err);
         }
     };
-    let pane = install_pane(server, name, &cwd, &argv, pty)?;
-    let lifecycle = lock_meta(&pane.meta).lifecycle.as_str();
-    Ok(json!({
+    let session = if resumed { resume_session } else { None };
+    let pane = install_pane(server, name, cwd, argv, &run_argv, pty, session, planned_id)?;
+    lock_meta(&pane.meta).launch = match resume_session {
+        None => ("fresh", String::new()),
+        Some(_) if resumed => ("resumed", String::new()),
+        Some(sid) => ("clean", clean_reason(argv, sid).to_string()),
+    };
+    Ok((pane, resumed))
+}
+
+fn launch_reply(pane: &Pane, resumed: bool) -> Value {
+    let meta = lock_meta(&pane.meta);
+    json!({
         "name": pane.name(),
         "id": pane.id,
         "pid": pane.pid,
-        "lifecycle": lifecycle,
-    }))
+        "lifecycle": meta.lifecycle.as_str(),
+        "resumed": resumed,
+        "launch": launch_json(&meta),
+        "argv": meta.run_argv,
+    })
+}
+
+/// Why a resume started clean instead of reopening the conversation.
+fn clean_reason(argv: &[String], session: &str) -> &'static str {
+    if relaunch::agent_of(argv).is_none() {
+        "not an agent Bird can resume (only claude, codex, grok)"
+    } else if session.is_empty() {
+        "no session id known: the hooks are off and none was found in the agent's own records"
+    } else {
+        "the stored session id is not usable"
+    }
+}
+
+fn launch_json(meta: &Meta) -> Value {
+    json!({
+        "mode": meta.launch.0,
+        "why": if meta.launch.1.is_empty() { Value::Null } else { json!(meta.launch.1) },
+        "session_id": if meta.launch.0 == "resumed" { json!(meta.status.session_id) } else { Value::Null },
+    })
+}
+
+/// Model and context left, from the agent's footer now or as last seen:
+/// `{"model","model_requested","model_seen","context_left","seen_ms"}`.
+fn telemetry_json(pane: &Pane) -> Value {
+    let screen = lock_vt(&pane.vt).screen_lines();
+    let now = agentapi::telemetry(&screen);
+    let mut meta = lock_meta(&pane.meta);
+    if now.model.is_some() || now.context_left.is_some() {
+        let mut t = meta.telemetry.0.clone();
+        if now.model.is_some() {
+            t.model = now.model;
+        }
+        if now.context_left.is_some() {
+            t.context_left = now.context_left;
+        }
+        meta.telemetry = (t, unix_ms());
+    }
+    let requested = agentapi::requested_model(&meta.argv);
+    let (t, ms) = &meta.telemetry;
+    json!({
+        "model": t.model.clone().or(requested.clone()),
+        "model_requested": requested,
+        "model_seen": t.model,
+        "context_left": t.context_left,
+        "seen_ms": if *ms == 0 { Value::Null } else { json!(ms) },
+    })
+}
+
+fn add_telemetry(body: &mut Value, pane: &Pane) {
+    let t = telemetry_json(pane);
+    if let Some(obj) = t.as_object() {
+        for (k, v) in obj {
+            let key = if k == "seen_ms" { "telemetry_ms".to_string() } else { k.clone() };
+            body[key] = v.clone();
+        }
+    }
 }
 
 fn install_pane(
@@ -590,29 +1019,45 @@ fn install_pane(
     name: &str,
     cwd: &str,
     argv: &[String],
+    run_argv: &[String],
     pty: Pty,
-) -> Result<Arc<Pane>, HerdError> {
+    session: Option<&str>,
+    planned_id: String,
+) -> Result<Arc<Pane>, BirdError> {
     let writer = pty.master.try_clone().map_err(|_| {
         let _ = pty::kill_ladder(pty.pid);
-        HerdError::new(code::SPAWN_FAILED, "spawn failed")
+        BirdError::new(code::SPAWN_FAILED, "spawn failed")
     })?;
     let start_sec = ancestry::proc_info(pty.pid)
         .map(|info| info.start_sec)
         .unwrap_or(0);
-    let mut status = {
+    // The name keeps its id across stop, restart, resume, and daemon
+    // restarts, until `bird remove`.
+    let (mut status, id) = {
         let memory = lock_memory(&server.memory);
-        restore_status(memory.get(name), pty.pid, start_sec)
+        let rec = memory.get(name);
+        let id = rec
+            .map(|rec| rec.id.clone())
+            .filter(|id| !id.is_empty())
+            .unwrap_or(planned_id);
+        (restore_status(rec, pty.pid, start_sec), id)
     };
     if status.cwd.is_empty() {
         status.cwd = cwd.to_string();
     }
+    if let Some(session) = session {
+        status.session_id = session.to_string();
+    }
+    let mut meta = new_meta(cwd, argv, status, start_sec);
+    meta.run_argv = run_argv.to_vec();
     let pane = Arc::new(Pane {
         name: Mutex::new(name.to_string()),
-        id: random_hex(8),
+        resized: Mutex::new(None),
+        id,
         pid: pty.pid,
         writer: Mutex::new(writer),
         vt: Mutex::new(Vt::new(vt::DEFAULT_COLS, vt::DEFAULT_ROWS)),
-        meta: Mutex::new(new_meta(cwd, argv, status, start_sec)),
+        meta: Mutex::new(meta),
         proc: Mutex::new(Proc::default()),
         attach: Mutex::new(Attachers::default()),
     });
@@ -621,7 +1066,7 @@ fn install_pane(
         if map.get(name).is_some_and(|existing| !is_exited(existing)) {
             drop(map);
             let _ = pty::kill_ladder(pty.pid);
-            return Err(HerdError::new(code::NAME_TAKEN, "pane name is taken"));
+            return Err(BirdError::new(code::NAME_TAKEN, "pane name is taken"));
         }
         map.insert(name.to_string(), Arc::clone(&pane));
     }
@@ -638,7 +1083,7 @@ fn install_pane(
         .spawn(move || reader_loop(reader_server, reader_pane, reader_fd))
         .map_err(|_| {
             let _ = pty::kill_ladder(pane.pid);
-            HerdError::new(code::SPAWN_FAILED, "spawn failed")
+            BirdError::new(code::SPAWN_FAILED, "spawn failed")
         })?;
     Ok(pane)
 }
@@ -648,6 +1093,7 @@ fn new_meta(cwd: &str, argv: &[String], status: Status, start_sec: u64) -> Meta 
     Meta {
         cwd: cwd.to_string(),
         argv: argv.to_vec(),
+        run_argv: argv.to_vec(),
         lifecycle: Lifecycle::Starting,
         started_ms: now,
         started_at: Instant::now(),
@@ -656,11 +1102,25 @@ fn new_meta(cwd: &str, argv: &[String], status: Status, start_sec: u64) -> Meta 
         exit_code: None,
         status,
         start_sec,
-        cpu_ns: 0,
-        cpu_ready: false,
         title_seen: String::new(),
         title_flips: 0,
         title_flip_at: Instant::now(),
+        last_input: None,
+        screen_hash: 0,
+        screen_changed: Instant::now(),
+        agent_moved: None,
+        background: false,
+        session_checked: None,
+        last_prompt: None,
+        resized: None,
+        redraw_settled: None,
+        turn: Turn::default(),
+        done_reported: 0,
+        completion_reported: None,
+        quiet_exit: false,
+        claim: None,
+        launch: ("fresh", String::new()),
+        telemetry: (agentapi::Telemetry::default(), 0),
     }
 }
 
@@ -744,21 +1204,21 @@ fn attach_request(line: &str) -> Option<(Value, Value)> {
     Some((id, params))
 }
 
-fn attach_size(params: &Value) -> Result<Option<(u16, u16)>, HerdError> {
-    let get = |key: &str| -> Result<Option<u16>, HerdError> {
+fn attach_size(params: &Value) -> Result<Option<(u16, u16)>, BirdError> {
+    let get = |key: &str| -> Result<Option<u16>, BirdError> {
         match params.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(v) => v
                 .as_u64()
                 .filter(|n| (1..=vt::MAX_DIM as u64).contains(n))
                 .map(|n| Some(n as u16))
-                .ok_or_else(|| HerdError::new(code::INVALID_REQUEST, "invalid size")),
+                .ok_or_else(|| BirdError::new(code::INVALID_REQUEST, "invalid size")),
         }
     };
     match (get("cols")?, get("rows")?) {
         (Some(cols), Some(rows)) => Ok(Some((cols, rows))),
         (None, None) => Ok(None),
-        _ => Err(HerdError::new(code::INVALID_REQUEST, "give both cols and rows")),
+        _ => Err(BirdError::new(code::INVALID_REQUEST, "give both cols and rows")),
     }
 }
 
@@ -778,17 +1238,19 @@ fn resize_locked(pane: &Pane, vt: &mut Vt, cols: u16, rows: u16) {
     unsafe { libc::ioctl(writer.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
     drop(writer);
     vt.resize(cols as usize, rows as usize);
+    // The agent redraws for the new size: that is not work.
+    *pane.resized.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
 }
 
 /// Run one attach on `conn` until the client detaches, the pane exits, the
-/// client falls too far behind, or Herd is disabled.
+/// client falls too far behind, or Bird is disabled.
 ///
 /// Writer rule: one writable attach per pane. A second `write` attach is
 /// refused with `attach_busy`; `observe` attaches are unlimited, see the same
 /// stream, and have their input ignored. Resize is applied from the writer,
 /// or from an observer while no writer is attached.
 fn attach_session(server: &Arc<Server>, mut conn: Conn, id: Value, params: &Value) {
-    let fail = |conn: &mut Conn, err: HerdError| {
+    let fail = |conn: &mut Conn, err: BirdError| {
         let _ = conn.write_json(&error_response(id.clone(), err.code, &err.message));
     };
     if !crate::config::is_enabled() {
@@ -799,12 +1261,12 @@ fn attach_session(server: &Arc<Server>, mut conn: Conn, id: Value, params: &Valu
         Err(err) => return fail(&mut conn, err),
     };
     if is_exited(&pane) {
-        return fail(&mut conn, HerdError::new(code::UNAVAILABLE, "pane has exited"));
+        return fail(&mut conn, BirdError::new(code::UNAVAILABLE, "pane has exited"));
     }
     let writable = match params.get("mode").and_then(|v| v.as_str()).unwrap_or("write") {
         "write" => true,
         "observe" => false,
-        _ => return fail(&mut conn, HerdError::new(code::INVALID_REQUEST, "mode must be write or observe")),
+        _ => return fail(&mut conn, BirdError::new(code::INVALID_REQUEST, "mode must be write or observe")),
     };
     let size = match attach_size(params) {
         Ok(size) => size,
@@ -821,7 +1283,7 @@ fn attach_session(server: &Arc<Server>, mut conn: Conn, id: Value, params: &Valu
             drop(vt);
             return fail(
                 &mut conn,
-                HerdError::new(code::ATTACH_BUSY, "pane already has a writable attach"),
+                BirdError::new(code::ATTACH_BUSY, "pane already has a writable attach"),
             );
         }
         if let Some((cols, rows)) = size {
@@ -901,6 +1363,9 @@ fn attach_input(pane: &Pane, conn: &mut Conn, attach_id: u64, writable: bool) {
                     if writable && write_pane(pane, &payload).is_err() {
                         return;
                     }
+                    if writable && payload.contains(&b'\r') {
+                        typed_enter(pane);
+                    }
                 }
                 attach::FRAME_RESIZE => {
                     let Some((cols, rows)) = attach::parse_resize(&payload) else {
@@ -934,6 +1399,26 @@ fn attach_input(pane: &Pane, conn: &mut Conn, attach_id: u64, writable: bool) {
             {}
             Err(_) => return,
         }
+    }
+}
+
+/// Enter typed in an attach is a turn too, so the person's own prompt
+/// ends in one `done` like a bot's: an answer while a question waits,
+/// else a new turn when none is open.
+fn typed_enter(pane: &Pane) {
+    let mut meta = lock_meta(&pane.meta);
+    if pane_agent(&meta).is_none() {
+        return;
+    }
+    let open = meta.turn.id > 0 && meta.turn.done.is_none();
+    match bot_state(&meta) {
+        "waiting" => {
+            start_turn(&mut meta, "answer");
+        }
+        "idle" if !open => {
+            start_turn(&mut meta, "input");
+        }
+        _ => {}
     }
 }
 
@@ -1000,10 +1485,28 @@ fn summary(pane: &Pane) -> Value {
     body["pid"] = json!(pane.pid);
     body["cwd"] = json!(shown_cwd(&meta));
     body["cmd"] = json!(meta.argv.first().cloned().unwrap_or_default());
+    body["id"] = json!(pane.id);
+    body["exit_code"] = json!(meta.exit_code);
+    body["resumed"] = json!(meta.run_argv != meta.argv);
+    body["launch"] = launch_json(&meta);
+    body["background"] = json!(meta.background && meta.lifecycle != Lifecycle::Exited);
+    add_relaunch_fields(&mut body, &meta.argv, &meta.status.session_id);
+    drop(meta);
+    add_telemetry(&mut body, pane);
     body
 }
 
-fn get_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+/// `agent` (claude, codex, grok, or null) and `resumable`: whether
+/// `resume` would reopen the agent's conversation instead of starting clean.
+fn add_relaunch_fields(body: &mut Value, argv: &[String], session_id: &str) {
+    body["agent"] = json!(relaunch::agent_of(argv).map(|a| a.as_str()));
+    body["resumable"] = json!(relaunch::resume_argv(argv, session_id).is_some());
+    body["restartable"] = json!(!argv.is_empty());
+    // The harness (`harnesses.json`) this argv came from, or null.
+    body["harness"] = json!(crate::harness::hints_for(argv).map(|(name, _)| name));
+}
+
+fn get_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let pane = match lookup(server, params) {
         Ok(pane) => pane,
         Err(err) if err.code == code::NOT_FOUND => return remembered_get(server, params),
@@ -1012,13 +1515,15 @@ fn get_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
     let meta = lock_meta(&pane.meta);
     let vt = lock_vt(&pane.vt);
     let (row, col) = vt.cursor();
-    Ok(json!({
+    let mut body = json!({
         "name": pane.name(),
         "id": pane.id,
         "pid": pane.pid,
         "started_unix_ms": meta.started_ms,
         "cwd": shown_cwd(&meta),
+        "launch_cwd": meta.cwd,
         "argv": meta.argv,
+        "run_argv": meta.run_argv,
         "cols": vt.cols(),
         "rows": vt.rows(),
         "cursor_row": row,
@@ -1033,20 +1538,33 @@ fn get_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
         "evidence": meta.status.source.as_str(),
         "completion_id": meta.status.completion_id,
         "acked_id": meta.status.acked_id,
+        "turn": turn_json(&meta.turn),
+        "claim": claim_json(&meta),
         "session_id": meta.status.session_id,
         "last_change_unix_ms": meta.last_change_ms,
         "exit_code": meta.exit_code,
-    }))
+        "agent": relaunch::agent_of(&meta.argv).map(|a| a.as_str()),
+        "resumable": relaunch::resume_argv(&meta.argv, &meta.status.session_id).is_some(),
+        "restartable": !meta.argv.is_empty(),
+        "harness": crate::harness::hints_for(&meta.argv).map(|(name, _)| name),
+        "screen_kept": true,
+        "background": meta.background && meta.lifecycle != Lifecycle::Exited,
+        "launch": launch_json(&meta),
+    });
+    drop(meta);
+    drop(vt);
+    add_telemetry(&mut body, &pane);
+    Ok(body)
 }
 
-fn read_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+fn read_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let pane = lookup(server, params)?;
     let history = params.get("history").and_then(|v| v.as_bool()).unwrap_or(false);
     let screen = params.get("screen").and_then(|v| v.as_bool()).unwrap_or(false);
     let lines_n = match params.get("lines") {
         None | Some(Value::Null) => None,
         Some(value) => Some(value.as_u64().ok_or_else(|| {
-            HerdError::new(code::INVALID_REQUEST, "lines must be a number")
+            BirdError::new(code::INVALID_REQUEST, "lines must be a number")
         })? as usize),
     };
     let vt = lock_vt(&pane.vt);
@@ -1093,10 +1611,18 @@ fn fit_lines(lines: Vec<String>, budget: usize) -> (Vec<String>, bool) {
     (lines.into_iter().skip(skip).collect(), true)
 }
 
-fn send_text(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+fn send_text(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let pane = lookup(server, params)?;
     let text = required_str(params, "text")?;
+    check_claim(&pane, params)?;
+    if guards().0 && has_lone_esc(text.as_bytes()) {
+        return Err(esc_blocked());
+    }
+    check_mid_turn(&pane)?;
     let bytes = write_pane(&pane, text.as_bytes())?;
+    if text.contains('\r') {
+        typed_enter(&pane);
+    }
     server.log.event(
         "pane_send",
         &[
@@ -1107,9 +1633,31 @@ fn send_text(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
     Ok(json!({"bytes": bytes}))
 }
 
-fn prompt(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+fn prompt(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let pane = lookup(server, params)?;
     let text = required_str(params, "text")?;
+    check_claim(&pane, params)?;
+    if params.get("if_ready").and_then(|v| v.as_bool()).unwrap_or(false) {
+        ready_for_prompt(&pane)?;
+    }
+    let turn;
+    {
+        let line = lock_vt(&pane.vt).cursor_line();
+        let mut meta = lock_meta(&pane.meta);
+        meta.last_prompt = Some((text.chars().take(200).collect(), line));
+        turn = start_turn(&mut meta, "prompt");
+        // A safe prompt starts a turn: say so now, so a second prompt or a
+        // poll right after this one does not see the old `idle`. The screen
+        // sampler settles it again (idle after the screen goes still).
+        if params.get("if_ready").and_then(|v| v.as_bool()).unwrap_or(false)
+            && meta.status.source != Source::Hook
+        {
+            meta.status.activity = Activity::Working;
+            meta.status.source = Source::Screen;
+            meta.screen_changed = Instant::now();
+            meta.last_change_ms = unix_ms();
+        }
+    }
     let paste = lock_vt(&pane.vt).bracketed_paste();
     let body = prompt_body(text, paste);
     let written_at = Instant::now();
@@ -1123,22 +1671,41 @@ fn prompt(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
         &[
             ("name", &pane.name()),
             ("bytes", &bytes.to_string()),
+            ("turn", &turn.to_string()),
         ],
     );
     if params.get("wait").and_then(|v| v.as_bool()).unwrap_or(false) {
-        return wait_on(&pane, params, Some("quiet"), Some(written_at));
+        let mut out = wait_on(&pane, params, Some("quiet"), Some(written_at))?;
+        out["turn"] = json!(turn);
+        return Ok(out);
     }
-    Ok(json!({"bytes": bytes}))
+    Ok(json!({"bytes": bytes, "turn": turn}))
 }
 
-fn send_keys(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+fn send_keys(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let pane = lookup(server, params)?;
     let keys = required_strings(params, "keys")?;
-    let mut bytes = 0usize;
+    check_claim(&pane, params)?;
+    if guards().0 && keys.iter().any(|k| k == "Esc") {
+        return Err(esc_blocked());
+    }
+    check_mid_turn(&pane)?;
+    // Check every name first, so a typo sends nothing.
+    let mut seqs = Vec::new();
     for key in &keys {
-        let seq = key_bytes(key)
-            .ok_or_else(|| HerdError::new(code::INVALID_REQUEST, "unknown key"))?;
+        seqs.push(key_bytes(key).ok_or_else(|| {
+            BirdError::new(
+                code::INVALID_REQUEST,
+                format!("unknown key {key:?}: use a letter or digit, or one of {}", crate::keys::NAMES.join(" ")),
+            )
+        })?);
+    }
+    let mut bytes = 0usize;
+    for seq in seqs {
         bytes += write_pane(&pane, seq)?;
+        if seq.contains(&b'\r') {
+            typed_enter(&pane);
+        }
     }
     server.log.event(
         "pane_keys",
@@ -1151,7 +1718,7 @@ fn send_keys(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
     Ok(json!({"bytes": bytes}))
 }
 
-fn wait_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+fn wait_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let pane = lookup(server, params)?;
     wait_on(&pane, params, Some("exited"), None)
 }
@@ -1163,7 +1730,7 @@ fn wait_on(
     params: &Value,
     default_until: Option<&str>,
     after: Option<Instant>,
-) -> Result<Value, HerdError> {
+) -> Result<Value, BirdError> {
     let until = params
         .get("until")
         .and_then(|v| v.as_str())
@@ -1173,7 +1740,7 @@ fn wait_on(
         until,
         "exited" | "quiet" | "running" | "working" | "idle" | "blocked" | "done"
     ) {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::INVALID_REQUEST,
             "state is not available",
         ));
@@ -1182,10 +1749,10 @@ fn wait_on(
         None | Some(Value::Null) => 30_000u64,
         Some(value) => value
             .as_u64()
-            .ok_or_else(|| HerdError::new(code::INVALID_REQUEST, "timeout must be a number"))?,
+            .ok_or_else(|| BirdError::new(code::INVALID_REQUEST, "timeout must be a number"))?,
     };
     if timeout_ms > MAX_WAIT_MS {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::INVALID_REQUEST,
             "timeout is too large",
         ));
@@ -1215,7 +1782,7 @@ fn wait_on(
             return Ok(state_value(pane));
         }
         if start.elapsed() >= budget {
-            return Err(HerdError::new(code::TIMEOUT, "timed out"));
+            return Err(BirdError::new(code::TIMEOUT, "timed out"));
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -1226,7 +1793,7 @@ fn state_value(pane: &Pane) -> Value {
     status_fields(&pane.name(), &meta)
 }
 
-fn stop_method(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+fn stop_method(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let pane = lookup(server, params)?;
     let code = stop_pane(server, &pane)?;
     Ok(json!({
@@ -1237,8 +1804,10 @@ fn stop_method(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError>
     }))
 }
 
-fn stop_pane(server: &Arc<Server>, pane: &Pane) -> Result<Option<i32>, HerdError> {
+fn stop_pane(server: &Arc<Server>, pane: &Pane) -> Result<Option<i32>, BirdError> {
     let signalled = !is_exited(pane);
+    // The conversation it has open now, so a later resume reopens that one.
+    refresh_session(server, pane, true);
     let result = stop_process(pane);
     if signalled {
         server.log.event(
@@ -1253,7 +1822,7 @@ fn stop_pane(server: &Arc<Server>, pane: &Pane) -> Result<Option<i32>, HerdError
 /// Stop the pane's process group. A pane that has already exited (and was
 /// reaped) is never signalled, and neither is a pid whose start time no
 /// longer matches the process this pane started.
-fn stop_process(pane: &Pane) -> Result<Option<i32>, HerdError> {
+fn stop_process(pane: &Pane) -> Result<Option<i32>, BirdError> {
     if is_exited(pane) || lock_proc(&pane.proc).reaped {
         return Ok(mark_exited(pane));
     }
@@ -1262,12 +1831,12 @@ fn stop_process(pane: &Pane) -> Result<Option<i32>, HerdError> {
         return Ok(mark_exited(pane));
     }
     if !process_matches(pane) {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::UNAVAILABLE,
             "pane process identity changed; not signalled",
         ));
     }
-    Err(HerdError::new(code::UNAVAILABLE, "pane did not exit"))
+    Err(BirdError::new(code::UNAVAILABLE, "pane did not exit"))
 }
 
 /// Send `sig` to the pane's group only while the process is unreaped and
@@ -1318,23 +1887,52 @@ fn mark_exited(pane: &Pane) -> Option<i32> {
     meta.exit_code
 }
 
-fn write_pane(pane: &Pane, bytes: &[u8]) -> Result<usize, HerdError> {
-    let writer = lock_fd(&pane.writer);
-    pty::write_master(writer.as_raw_fd(), bytes).map_err(|_| {
-        HerdError::new(code::UNAVAILABLE, "pane is not accepting input")
-    })?;
+fn write_pane(pane: &Pane, bytes: &[u8]) -> Result<usize, BirdError> {
+    {
+        let writer = lock_fd(&pane.writer);
+        pty::write_master(writer.as_raw_fd(), bytes).map_err(|_| {
+            BirdError::new(code::UNAVAILABLE, "pane is not accepting input")
+        })?;
+    }
+    lock_meta(&pane.meta).last_input = Some(Instant::now());
     Ok(bytes.len())
 }
 
-fn lookup(server: &Arc<Server>, params: &Value) -> Result<Arc<Pane>, HerdError> {
-    let name = required_str(params, "name")?;
-    if !name::validate(name) {
-        return Err(HerdError::new(code::INVALID_NAME, "invalid pane name"));
+fn lookup(server: &Arc<Server>, params: &Value) -> Result<Arc<Pane>, BirdError> {
+    let name = resolve(server, params)?;
+    let map = lock_map(&server.panes);
+    map.get(&name)
+        .cloned()
+        .ok_or_else(|| BirdError::new(code::NOT_FOUND, "no such pane"))
+}
+
+/// The pane name for `params.id` or `params.name`. `name` may also hold a
+/// pane id: a name wins over an id when both match.
+fn resolve(server: &Arc<Server>, params: &Value) -> Result<String, BirdError> {
+    let key = match params.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        Some(id) => id,
+        None => required_str(params, "name")?,
+    };
+    if !name::validate(key) {
+        return Err(BirdError::new(code::INVALID_NAME, "invalid pane name"));
     }
     let map = lock_map(&server.panes);
-    map.get(name)
-        .cloned()
-        .ok_or_else(|| HerdError::new(code::NOT_FOUND, "no such pane"))
+    let memory = lock_memory(&server.memory);
+    if map.contains_key(key) || memory.contains_key(key) {
+        return Ok(key.to_string());
+    }
+    if let Some(pane) = map.values().find(|pane| pane.id == key) {
+        return Ok(pane.name());
+    }
+    if let Some(rec) = memory.values().find(|rec| rec.id == key && !map.contains_key(&rec.name)) {
+        return Ok(rec.name.clone());
+    }
+    Err(BirdError::new(code::NOT_FOUND, "no such pane"))
+}
+
+/// A new stable pane id: 12 hex characters (also a valid pane name).
+fn new_pane_id() -> String {
+    random_hex(6)
 }
 
 fn name_taken(server: &Arc<Server>, name: &str) -> bool {
@@ -1356,27 +1954,27 @@ fn exit_status(status: i32) -> i32 {
     }
 }
 
-fn required_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, HerdError> {
+fn required_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, BirdError> {
     params
         .get(key)
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| HerdError::new(code::INVALID_REQUEST, "invalid request"))
+        .ok_or_else(|| BirdError::new(code::INVALID_REQUEST, "invalid request"))
 }
 
-fn required_strings(params: &Value, key: &str) -> Result<Vec<String>, HerdError> {
+fn required_strings(params: &Value, key: &str) -> Result<Vec<String>, BirdError> {
     let Some(value) = params.get(key) else {
-        return Err(HerdError::new(code::INVALID_REQUEST, "invalid request"));
+        return Err(BirdError::new(code::INVALID_REQUEST, "invalid request"));
     };
     let Some(items) = value.as_array() else {
-        return Err(HerdError::new(code::INVALID_REQUEST, "invalid request"));
+        return Err(BirdError::new(code::INVALID_REQUEST, "invalid request"));
     };
     items
         .iter()
         .map(|item| {
             item.as_str()
                 .map(str::to_string)
-                .ok_or_else(|| HerdError::new(code::INVALID_REQUEST, "invalid request"))
+                .ok_or_else(|| BirdError::new(code::INVALID_REQUEST, "invalid request"))
         })
         .collect()
 }
@@ -1429,8 +2027,9 @@ fn status_fields(name: &str, meta: &Meta) -> Value {
 }
 
 fn remembered_summary(rec: &Record) -> Value {
-    json!({
+    let mut body = json!({
         "name": rec.name,
+        "id": rec.id,
         "pid": 0,
         "lifecycle": "exited",
         "session_ended": rec.status.session_ended,
@@ -1441,20 +2040,23 @@ fn remembered_summary(rec: &Record) -> Value {
         "completion_id": rec.status.completion_id,
         "acked_id": rec.status.acked_id,
         "session_id": rec.status.session_id,
-        "cwd": rec.status.cwd,
-        "cmd": "",
-    })
+        "cwd": if rec.status.cwd.is_empty() { &rec.launch_cwd } else { &rec.status.cwd },
+        "cmd": rec.argv.first().cloned().unwrap_or_default(),
+        "argv": rec.argv,
+        "exit_code": Value::Null,
+        "screen_kept": false,
+        "background": false,
+    });
+    add_relaunch_fields(&mut body, &rec.argv, &rec.status.session_id);
+    body
 }
 
-fn remembered_get(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
-    let name = required_str(params, "name")?;
-    if !name::validate(name) {
-        return Err(HerdError::new(code::INVALID_NAME, "invalid pane name"));
-    }
+fn remembered_get(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
+    let name = resolve(server, params)?;
     let memory = lock_memory(&server.memory);
     let rec = memory
-        .get(name)
-        .ok_or_else(|| HerdError::new(code::NOT_FOUND, "no such pane"))?;
+        .get(&name)
+        .ok_or_else(|| BirdError::new(code::NOT_FOUND, "no such pane"))?;
     Ok(remembered_summary(rec))
 }
 
@@ -1494,68 +2096,418 @@ fn note_output_hints(pane: &Pane, before: &str, after: &str) {
         meta.title_flips = meta.title_flips.saturating_add(1);
         meta.title_flip_at = Instant::now();
         meta.title_seen = after.to_string();
-        if meta.title_flips >= 2 {
-            let _ = activity::note_hint(&mut meta.status, Activity::Working);
-        }
     }
-    if let Some(now_ns) = ancestry::cpu_ns(pane.pid) {
-        if meta.cpu_ready {
-            if let Some(working) = activity::hint_from_cpu(meta.cpu_ns, now_ns, 1) {
-                if working || meta.status.source == Source::Hint {
-                    let requested = if working {
-                        Activity::Working
-                    } else {
-                        Activity::Idle
-                    };
-                    let _ = activity::note_hint(&mut meta.status, requested);
-                }
+}
+
+/// How often a live agent's own records are read for its session id.
+const SESSION_EVERY: Duration = Duration::from_secs(5);
+
+/// Read the session id a live agent pane has open from the agent's own
+/// records (see `sessions`), so `resume` reopens that conversation even when
+/// no hook reported it. `force` skips the SESSION_EVERY wait. A changed id
+/// is kept in the pane's memory record. Returns true when it changed.
+fn refresh_session(server: &Arc<Server>, pane: &Pane, force: bool) -> bool {
+    let now = Instant::now();
+    let agent = {
+        let mut meta = lock_meta(&pane.meta);
+        if is_exited_meta(&meta) {
+            return false;
+        }
+        let due = force
+            || meta
+                .session_checked
+                .is_none_or(|at| now.saturating_duration_since(at) >= SESSION_EVERY);
+        if !due {
+            return false;
+        }
+        meta.session_checked = Some(now);
+        match relaunch::agent_of(&meta.run_argv).or_else(|| relaunch::agent_of(&meta.argv)) {
+            Some(agent) => agent,
+            None => return false,
+        }
+    };
+    if !process_matches(pane) {
+        return false;
+    }
+    let Some(id) = sessions::discover(agent, &sessions::process_tree(pane.pid)) else {
+        return false;
+    };
+    let changed = {
+        let mut meta = lock_meta(&pane.meta);
+        let changed = meta.status.session_id != id;
+        meta.status.session_id = id;
+        changed
+    };
+    if changed {
+        remember_pane(server, pane);
+    }
+    changed
+}
+
+/// Activity from the screen, for every live pane without hook evidence.
+/// Called from the accept loop every SAMPLE_EVERY.
+fn sample_screens(server: &Arc<Server>) {
+    let panes: Vec<Arc<Pane>> = lock_map(&server.panes).values().cloned().collect();
+    for pane in panes {
+        if is_exited(&pane) {
+            continue;
+        }
+        refresh_session(server, &pane, false);
+        let lines = lock_vt(&pane.vt).screen_lines();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&lines, &mut hasher);
+        let hash = std::hash::Hasher::finish(&hasher);
+        let resized = *pane.resized.lock().unwrap_or_else(|e| e.into_inner());
+        let mut meta = lock_meta(&pane.meta);
+        meta.resized = resized;
+        if let Some(next) = judge_screen(&mut meta, &lines, hash, Instant::now()) {
+            if activity::note_screen(&mut meta.status, next) {
+                meta.last_change_ms = unix_ms();
             }
         }
-        meta.cpu_ns = now_ns;
-        meta.cpu_ready = true;
+    }
+}
+
+/// Whether the screen is still the redraw for the last resize: from the
+/// resize until the screen has been still for `REDRAW_SETTLE` (at most
+/// `REDRAW_MAX`). Once settled, it stays settled until the next resize.
+fn redrawing(meta: &mut Meta, now: Instant) -> bool {
+    let Some(at) = meta.resized else { return false };
+    if meta.redraw_settled == Some(at) {
+        return false;
+    }
+    let since = now.saturating_duration_since(at);
+    let quiet = now.saturating_duration_since(meta.screen_changed) >= REDRAW_SETTLE;
+    if since >= REDRAW_MAX || (since >= REDRAW_SETTLE && quiet) {
+        meta.redraw_settled = Some(at);
+        return false;
+    }
+    true
+}
+
+/// What a pane is doing, from its screen. Markers win (an approval prompt is
+/// waiting, an "esc to interrupt" line is working). Otherwise a screen the
+/// agent keeps changing, or a terminal title that keeps flipping (a spinner),
+/// is working, and one that stays still is idle. Changes right after input
+/// are typing echo, and changes right after a resize are the redraw for the
+/// new size (an app opening, a window resized): neither counts. `None` keeps
+/// the current state.
+fn judge_screen(meta: &mut Meta, lines: &[String], hash: u64, now: Instant) -> Option<Activity> {
+    let typed = meta.last_input.is_some_and(|at| now.saturating_duration_since(at) < ECHO_FOR);
+    let changed = hash != meta.screen_hash;
+    if changed {
+        meta.screen_hash = hash;
+        meta.screen_changed = now;
+    }
+    let redrawing = redrawing(meta, now);
+    if changed && !typed && !redrawing {
+        meta.agent_moved = Some(now);
+    }
+    if now.saturating_duration_since(meta.started_at) < SAMPLE_GRACE {
+        return None;
+    }
+    if redrawing {
+        // Whatever the redraw shows (old spinner lines, a reflowed footer,
+        // a title set again) is not work; only a question counts.
+        let hinted = crate::harness::hints_for(&meta.argv).is_some_and(|(_, hints)| activity::screen_has_hint(lines, &hints));
+        let blocked = hinted || activity::classify_screen(lines) == Some(Activity::Blocked);
+        return blocked.then_some(Activity::Blocked);
+    }
+    meta.background = activity::background_screen(lines);
+    // A harness's own waiting/permission hints mark a question, like the
+    // built-in waiting markers.
+    if let Some((_, hints)) = crate::harness::hints_for(&meta.argv) {
+        if activity::screen_has_hint(lines, &hints) {
+            return Some(Activity::Blocked);
+        }
+    }
+    if let Some(marked) = activity::classify_screen(lines) {
+        return Some(marked);
+    }
+    // Active title evidence is the agent's own: a braille spinner frame set
+    // recently, or a title that keeps flipping. It beats the background
+    // note below (waiting was checked above and still wins).
+    let since_title = now.saturating_duration_since(meta.title_flip_at);
+    let braille = activity::spinner_title(&meta.title_seen) && since_title < STILL_FOR;
+    let spinning = meta.title_flips >= 2 && since_title < Duration::from_secs(2);
+    if braille || spinning {
+        return Some(Activity::Working);
+    }
+    // The agent is free while its background task runs; a footer that
+    // ticks (elapsed time, task count) is not work.
+    if meta.background {
+        return Some(Activity::Idle);
+    }
+    // Only changes after the grace: the first draw is not work.
+    let moving = meta.agent_moved.is_some_and(|at| {
+        at >= meta.started_at + SAMPLE_GRACE && now.saturating_duration_since(at) < MOVING_FOR
+    });
+    if moving {
+        Some(Activity::Working)
+    } else if now.saturating_duration_since(meta.screen_changed) >= STILL_FOR {
+        Some(Activity::Idle)
+    } else {
+        None
+    }
+}
+
+/// `pane.remove`: drop an exited pane (or a remembered name) from the list.
+/// A live pane is refused unless `stop` is true, which stops it first.
+fn remove_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
+    let name = resolve(server, params)?;
+    let name = name.as_str();
+    let stop = params.get("stop").and_then(|v| v.as_bool()).unwrap_or(false);
+    let live = lock_map(&server.panes).get(name).cloned();
+    let mut stopped = false;
+    if let Some(pane) = &live {
+        if !is_exited(pane) {
+            if !stop {
+                return Err(BirdError::new(
+                    code::PANE_RUNNING,
+                    "pane is still running; stop it first",
+                ));
+            }
+            lock_meta(&pane.meta).quiet_exit = true;
+            stop_pane(server, pane)?;
+            stopped = true;
+        }
+    }
+    let (found, snapshot) = {
+        let mut map = lock_map(&server.panes);
+        let mut memory = lock_memory(&server.memory);
+        // The same pane only: a new pane may have taken the name meanwhile.
+        let mut found = false;
+        let mut id = None;
+        if let Some(pane) = &live {
+            if map.get(name).is_some_and(|p| Arc::ptr_eq(p, pane)) {
+                map.remove(name);
+                lock_attach(&pane.attach).list.clear();
+                found = true;
+                id = Some(pane.id.clone());
+            }
+        }
+        if !map.contains_key(name) {
+            if let Some(rec) = memory.remove(name) {
+                found = true;
+                id = id.or(Some(rec.id));
+            }
+        }
+        (found, (memory.clone(), id))
+    };
+    let (snapshot, removed_id) = snapshot;
+    if !found {
+        return Err(BirdError::new(code::NOT_FOUND, "no such pane"));
+    }
+    if let Some(dir) = &server.data_dir {
+        let _ = persist::store(dir, &snapshot);
+    }
+    server.log.event("pane_remove", &[("name", name)]);
+    // Removed for good: its inbox entries go too (a stop or exit keeps them).
+    let mut forgotten = 0;
+    if let Ok(dir) = crate::inbox::dir() {
+        match crate::inbox::forget_pane(&dir, removed_id.as_deref().unwrap_or(""), name) {
+            Ok(n) => forgotten = n,
+            Err(_) => server.log.event("inbox_forget_failed", &[("name", name)]),
+        }
+    }
+    if forgotten > 0 {
+        server.log.event("inbox_forget", &[("name", name), ("entries", &forgotten.to_string())]);
+    }
+    Ok(json!({"name": name, "removed": true, "stopped": stopped, "inbox_deleted": forgotten}))
+}
+
+/// `pane.restart` (`resume` false) and `pane.resume` (`resume` true): start
+/// the named pane again with its launch argv and cwd, keeping its name and
+/// id. Resume uses the agent's stored session id and falls back to a clean
+/// restart when there is none. A live pane is refused unless `stop` is true.
+fn restart_method(server: &Arc<Server>, params: &Value, resume: bool) -> Result<Value, BirdError> {
+    let name = resolve(server, params)?;
+    let stop = params.get("stop").and_then(|v| v.as_bool()).unwrap_or(false);
+    let model = params.get("model").and_then(Value::as_str).filter(|m| !m.is_empty());
+    if let Some(m) = model {
+        if m.len() > 100 || !m.chars().all(|c| c.is_ascii_alphanumeric() || "._:/-[]".contains(c)) {
+            return Err(BirdError::new(code::INVALID_REQUEST, "--model takes one model name, such as opus or gpt-5.5"));
+        }
+    }
+    let (pane, resumed) = relaunch_pane(server, &name, resume, stop, model)?;
+    if !resume {
+        lock_meta(&pane.meta).launch = ("restarted", String::new());
+    }
+    server.log.event(
+        if resume { "pane_resume" } else { "pane_restart" },
+        &[("name", &name), ("resumed", if resumed { "true" } else { "false" })],
+    );
+    Ok(launch_reply(&pane, resumed))
+}
+
+fn relaunch_pane(
+    server: &Arc<Server>,
+    name: &str,
+    resume: bool,
+    stop: bool,
+    model: Option<&str>,
+) -> Result<(Arc<Pane>, bool), BirdError> {
+    let live = lock_map(&server.panes).get(name).cloned();
+    if let Some(pane) = &live {
+        refresh_session(server, pane, true);
+    }
+    let (argv, cwd, session) = match &live {
+        Some(pane) => {
+            let meta = lock_meta(&pane.meta);
+            (meta.argv.clone(), meta.cwd.clone(), meta.status.session_id.clone())
+        }
+        None => {
+            let memory = lock_memory(&server.memory);
+            let rec = memory
+                .get(name)
+                .ok_or_else(|| BirdError::new(code::NOT_FOUND, "no such pane"))?;
+            let cwd = if rec.launch_cwd.is_empty() {
+                rec.status.cwd.clone()
+            } else {
+                rec.launch_cwd.clone()
+            };
+            (rec.argv.clone(), cwd, rec.status.session_id.clone())
+        }
+    };
+    if argv.is_empty() {
+        return Err(BirdError::new(
+            code::INVALID_REQUEST,
+            "no launch command is stored for this pane; start it with bird run",
+        ));
+    }
+    let cwd = if cwd.is_empty() { "/".to_string() } else { cwd };
+    if let Some(pane) = &live {
+        if !is_exited(pane) {
+            if !stop {
+                return Err(BirdError::new(
+                    code::PANE_RUNNING,
+                    "pane is still running; stop it first",
+                ));
+            }
+            lock_meta(&pane.meta).quiet_exit = true;
+            stop_pane(server, pane)?;
+        }
+    }
+    // A new model for this launch (and the ones after it).
+    let argv = match model {
+        Some(m) => agentapi::with_model(&argv, m),
+        None => argv,
+    };
+    let session = if resume { Some(session.as_str()) } else { None };
+    launch(server, name, &argv, &cwd, session)
+}
+
+/// Start the panes `bird daemon restart` marked, resuming where possible.
+fn relaunch_marked(server: &Arc<Server>) {
+    let (marked, snapshot) = {
+        let mut memory = lock_memory(&server.memory);
+        let marked: Vec<String> = memory
+            .values()
+            .filter(|rec| rec.relaunch)
+            .map(|rec| rec.name.clone())
+            .collect();
+        if marked.is_empty() {
+            return;
+        }
+        for name in &marked {
+            if let Some(rec) = memory.get_mut(name) {
+                rec.relaunch = false;
+            }
+        }
+        (marked, memory.clone())
+    };
+    if let Some(dir) = &server.data_dir {
+        let _ = persist::store(dir, &snapshot);
+    }
+    for name in marked {
+        match relaunch_pane(server, &name, true, false, None) {
+            Ok((_, resumed)) => server.log.event(
+                "pane_relaunch",
+                &[("name", &name), ("resumed", if resumed { "true" } else { "false" })],
+            ),
+            Err(err) => server
+                .log
+                .event("pane_relaunch_failed", &[("name", &name), ("code", err.code)]),
+        }
     }
 }
 
 fn remember_pane(server: &Arc<Server>, pane: &Pane) {
-    let (status, start_sec) = {
+    let (status, start_sec, argv, cwd) = {
         let meta = lock_meta(&pane.meta);
-        (meta.status.clone(), meta.start_sec)
+        (meta.status.clone(), meta.start_sec, meta.argv.clone(), meta.cwd.clone())
     };
-    // Read the name while holding the memory lock: a concurrent rename holds
-    // the same lock, so the record cannot land under a stale name.
-    let mut memory = lock_memory(&server.memory);
+    // Read the name while holding the map and memory locks: a concurrent
+    // rename holds the same locks, so the record cannot land under a stale
+    // name. A pane that was removed or replaced (restart, resume) under its
+    // name no longer owns the record and leaves it alone.
+    let map = lock_map(&server.panes);
     let name = pane.name();
+    if !map.get(&name).is_some_and(|p| std::ptr::eq(Arc::as_ptr(p), pane)) {
+        return;
+    }
+    let mut memory = lock_memory(&server.memory);
     let rec = Record {
-        name: name.clone(),
-        status,
         last_pid: pane.pid.max(0) as u32,
         start_sec,
+        id: pane.id.clone(),
+        argv,
+        launch_cwd: cwd,
+        relaunch: false,
+        ..Record::new(&name, status)
     };
     memory.insert(name, rec);
     let snapshot = memory.clone();
     drop(memory);
+    drop(map);
     if let Some(dir) = &server.data_dir {
         let _ = persist::store(dir, &snapshot);
     }
 }
 
-fn rename_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+/// `pane.rename {"self": true, "new_name", "pane_id"?}`: rename the pane the
+/// caller runs in, found from the connecting process's ancestors (as for
+/// `notify.send`). Refused with `not_in_pane` outside a pane, or when
+/// `pane_id` (the caller's `BIRD_PANE`) names another pane.
+fn rename_self(server: &Arc<Server>, params: &Value, peer: Option<i32>) -> Result<Value, BirdError> {
+    let new = required_str(params, "new_name")?;
+    let ancestors = peer.map(ancestry::ancestors).unwrap_or_default();
+    let pane = find_live(server, &ancestors, "")
+        .ok_or_else(|| BirdError::new(code::NOT_IN_PANE, "not running inside a Bird pane"))?;
+    if let Some(want) = params.get("pane_id").and_then(Value::as_str).filter(|v| !v.is_empty()) {
+        if want != pane.id {
+            return Err(BirdError::new(code::NOT_IN_PANE, "BIRD_PANE names another pane"));
+        }
+    }
+    let old = pane.name();
+    if old == new {
+        let meta = lock_meta(&pane.meta);
+        let mut body = status_fields(&old, &meta);
+        body["old_name"] = json!(old);
+        return Ok(body);
+    }
+    let mut p = json!({"name": old, "new_name": new});
+    p["self"] = json!(true);
+    rename_pane(server, &p)
+}
+
+fn rename_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let old = required_str(params, "name")?;
     let new = required_str(params, "new_name")?;
     if !name::validate(old) || !name::validate(new) {
-        return Err(HerdError::new(code::INVALID_NAME, "invalid pane name"));
+        return Err(BirdError::new(code::INVALID_NAME, "invalid pane name"));
     }
     if old == new {
-        return Err(HerdError::new(code::NAME_TAKEN, "pane name is taken"));
+        return Err(BirdError::new(code::NAME_TAKEN, "pane name is taken"));
     }
     let (live, snapshot) = {
         let mut map = lock_map(&server.panes);
         let mut memory = lock_memory(&server.memory);
         if map.contains_key(new) || memory.contains_key(new) {
-            return Err(HerdError::new(code::NAME_TAKEN, "pane name is taken"));
+            return Err(BirdError::new(code::NAME_TAKEN, "pane name is taken"));
         }
         if !map.contains_key(old) && !memory.contains_key(old) {
-            return Err(HerdError::new(code::NOT_FOUND, "no such pane"));
+            return Err(BirdError::new(code::NOT_FOUND, "no such pane"));
         }
         let live = map.remove(old);
         if let Some(pane) = &live {
@@ -1587,7 +2539,7 @@ fn rename_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError>
             let memory = lock_memory(&server.memory);
             let rec = memory
                 .get(new)
-                .ok_or_else(|| HerdError::new(code::NOT_FOUND, "no such pane"))?;
+                .ok_or_else(|| BirdError::new(code::NOT_FOUND, "no such pane"))?;
             let mut body = remembered_summary(rec);
             body["old_name"] = json!(old);
             Ok(body)
@@ -1595,13 +2547,16 @@ fn rename_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError>
     }
 }
 
-fn seen_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
+fn seen_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
     let name = required_str(params, "name")?;
     if !name::validate(name) {
-        return Err(HerdError::new(code::INVALID_NAME, "invalid pane name"));
+        return Err(BirdError::new(code::INVALID_NAME, "invalid pane name"));
     }
     let id = params.get("completion_id").and_then(|v| v.as_u64());
-    if let Some(pane) = lock_map(&server.panes).get(name).cloned() {
+    // Bind first: the map guard must not live through the block, since
+    // remember_pane takes the map lock too.
+    let live = lock_map(&server.panes).get(name).cloned();
+    if let Some(pane) = live {
         let view = {
             let mut meta = lock_meta(&pane.meta);
             let id = id.unwrap_or(meta.status.completion_id);
@@ -1618,7 +2573,7 @@ fn seen_pane(server: &Arc<Server>, params: &Value) -> Result<Value, HerdError> {
     }
     let mut memory = lock_memory(&server.memory);
     let Some(rec) = memory.get_mut(name) else {
-        return Err(HerdError::new(code::NOT_FOUND, "no such pane"));
+        return Err(BirdError::new(code::NOT_FOUND, "no such pane"));
     };
     let id = id.unwrap_or(rec.status.completion_id);
     activity::acknowledge(&mut rec.status, id);
@@ -1666,14 +2621,1041 @@ fn seen_all(server: &Arc<Server>) -> Value {
     json!({"seen": names.len()})
 }
 
-fn hook_report(server: &Arc<Server>, params: &Value, peer: Option<i32>) -> Result<Value, HerdError> {
+// Bot API: compact, poll-friendly views (see AGENTS.md "For bots"). ----------
+
+/// The one-word state a bot acts on (`agentapi::state_word`).
+fn bot_state(meta: &Meta) -> &'static str {
+    agentapi::state_word(meta.lifecycle.as_str(), meta.status.activity.as_str())
+}
+
+fn pane_agent(meta: &Meta) -> Option<&'static str> {
+    relaunch::agent_of(&meta.run_argv)
+        .or_else(|| relaunch::agent_of(&meta.argv))
+        .map(|a| a.as_str())
+}
+
+/// Agent panes (claude, codex, grok) take a prompt only between turns: not
+/// while working, and not while a question waits for an answer. Other
+/// programs are not gated.
+fn ready_for_prompt(pane: &Pane) -> Result<(), BirdError> {
+    let meta = lock_meta(&pane.meta);
+    if meta.lifecycle == Lifecycle::Exited {
+        return Err(BirdError::new(code::UNAVAILABLE, "the agent has exited"));
+    }
+    if pane_agent(&meta).is_none() {
+        return Ok(());
+    }
+    match meta.status.activity {
+        Activity::Idle | Activity::Done => Ok(()),
+        Activity::Blocked => Err(BirdError::new(
+            code::WAITING,
+            "the agent is waiting for an answer: bird state shows the question, bird answer replies",
+        )),
+        Activity::Working => Err(BirdError::new(
+            code::BUSY,
+            "the agent is working: wait until it is idle (bird wait NAME --until idle)",
+        )),
+        Activity::Unknown => Err(BirdError::new(
+            code::BUSY,
+            "the agent's state is not known yet: retry in a few seconds",
+        )),
+    }
+}
+
+fn question_json(q: &agentapi::Question) -> Value {
+    json!({
+        "id": q.id(),
+        "text": q.text,
+        "options": q.options.iter().map(|(n, label)| json!([n, label])).collect::<Vec<_>>(),
+        "multi": q.multi,
+        "selected": q.selected(),
+        "free_text": q.text_choice().map(|c| json!({"key": c.key, "label": c.label})),
+        "choices": q.choices.iter().map(|c| {
+            let mut v = json!({"key": c.key, "label": c.label});
+            if !c.about.is_empty() {
+                v["about"] = json!(c.about);
+            }
+            if c.text {
+                v["text"] = json!(true);
+            }
+            v
+        }).collect::<Vec<_>>(),
+    })
+}
+
+/// `pane.state {name}`: `{name, agent, state, cursor}`, plus `question`
+/// (text and `[number, label]` options) while the agent waits.
+fn pane_state(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
+    let pane = lookup(server, params)?;
+    let (screen, cursor) = {
+        let vt = lock_vt(&pane.vt);
+        let screen = vt.screen_lines();
+        let content = vt::trim_trailing_empty(screen.clone());
+        (screen, vt.top_line() + agentapi::chrome_start(&content) as u64)
+    };
+    let meta = lock_meta(&pane.meta);
+    let state = bot_state(&meta);
+    let mut body = json!({
+        "name": pane.name(),
+        "agent": pane_agent(&meta),
+        "state": state,
+        "cursor": cursor,
+    });
+    if meta.turn.id > 0 {
+        body["turn"] = turn_json(&meta.turn);
+    }
+    if meta.claim.is_some() {
+        body["claim"] = claim_json(&meta);
+    }
+    drop(meta);
+    add_telemetry(&mut body, &pane);
+    if state == "waiting" {
+        if let Some(q) = agentapi::question(&screen) {
+            body["question"] = question_json(&q);
+        }
+    }
+    Ok(body)
+}
+
+/// `pane.lines {name, since}`: lines numbered `since` and up (history, then
+/// the screen), `from` (the first number given), and `cursor` for the next
+/// call. `gap` is set when older lines than `from` were asked for but are no
+/// longer kept (or did not fit in one reply).
+fn pane_lines(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
+    let pane = lookup(server, params)?;
+    let since = match params.get("since") {
+        None | Some(Value::Null) => 0,
+        Some(v) => v.as_u64().ok_or_else(|| {
+            BirdError::new(code::INVALID_REQUEST, "since must be a line number")
+        })?,
+    };
+    let vt = lock_vt(&pane.vt);
+    let (first, lines) = vt.lines_since(since);
+    let alt = vt.alt_screen();
+    drop(vt);
+    let total = lines.len();
+    let (lines, _) = fit_lines(lines, READ_BUDGET);
+    let first = first + (total - lines.len()) as u64;
+    // The agent's bottom chrome (input box, footer, spinner or timing line)
+    // is left out; the next read starts where it starts, since the agent
+    // draws its next output there.
+    let mut lines = lines;
+    lines.truncate(agentapi::chrome_start(&lines));
+    let cursor = first + lines.len() as u64;
+    let mut body = json!({
+        "from": first,
+        "cursor": cursor,
+        "lines": lines,
+    });
+    if first > since {
+        body["gap"] = json!(true);
+    }
+    if alt {
+        body["alt"] = json!(true);
+    }
+    Ok(body)
+}
+
+/// The agent's answer to the last prompt sent through Bird, without its
+/// screen chrome.
+fn reply_of(pane: &Pane) -> Option<String> {
+    let (prompt, line) = lock_meta(&pane.meta).last_prompt.clone()?;
+    let vt = lock_vt(&pane.vt);
+    let lines = if vt.alt_screen() {
+        vt.screen_lines()
+    } else {
+        // The echo may be redrawn a little above the line it was typed on.
+        vt.lines_since(line.saturating_sub(10)).1
+    };
+    Some(agentapi::reply_text(&lines, &prompt))
+}
+
+/// `pane.reply {name}`: `{name, state, reply}` for the last prompt sent
+/// through Bird.
+fn pane_reply(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
+    let pane = lookup(server, params)?;
+    let reply = reply_of(&pane).ok_or_else(|| {
+        BirdError::new(code::INVALID_REQUEST, "no prompt was sent to this pane through bird")
+    })?;
+    let meta = lock_meta(&pane.meta);
+    Ok(json!({"name": pane.name(), "state": bot_state(&meta), "reply": reply, "turn": turn_json(&meta.turn)}))
+}
+
+/// `pane.pending`: every agent waiting for an answer, with its question.
+fn pane_pending(server: &Arc<Server>) -> Value {
+    let panes: Vec<Arc<Pane>> = lock_map(&server.panes).values().cloned().collect();
+    let mut out = Vec::new();
+    for pane in panes {
+        let (state, agent) = {
+            let meta = lock_meta(&pane.meta);
+            (bot_state(&meta), pane_agent(&meta))
+        };
+        if state != "waiting" {
+            continue;
+        }
+        let screen = lock_vt(&pane.vt).screen_lines();
+        let mut item = json!({"name": pane.name(), "agent": agent});
+        match agentapi::question(&screen) {
+            Some(q) => item["question"] = question_json(&q),
+            None => item["question"] = Value::Null,
+        }
+        out.push(item);
+    }
+    out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    json!({"pending": out})
+}
+
+/// `pane.answer {name, choice | text, question?}`: answer the question the
+/// agent waits on. `choice` picks options by key or label (several, comma
+/// separated, only for checkboxes); `text` fills the free-text field.
+/// `question` (an id from `pane.state`) refuses an answer meant for another
+/// question. An ambiguous label is refused, never guessed. Nothing is chosen
+/// for the caller: no default, no auto-approve. The reply says whether the
+/// question moved on (`advanced`).
+fn pane_answer(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
+    let pane = lookup(server, params)?;
+    let choice = params.get("choice").and_then(Value::as_str);
+    let text = params.get("text").and_then(Value::as_str);
+    if choice.is_some() == text.is_some() {
+        return Err(BirdError::new(code::INVALID_REQUEST, "give a choice or --text, not both"));
+    }
+    check_claim(&pane, params)?;
+    if bot_state(&lock_meta(&pane.meta)) != "waiting" {
+        return Err(BirdError::new(code::NOT_WAITING, "the agent is not waiting for an answer"));
+    }
+    let screen = lock_vt(&pane.vt).screen_lines();
+    let q = agentapi::question(&screen).ok_or_else(|| {
+        BirdError::new(
+            code::INVALID_REQUEST,
+            "no options on screen: read it (bird read) and use bird keys",
+        )
+    })?;
+    let qid = q.id();
+    let check_stale = params.get("question").and_then(Value::as_str);
+    if let Some(want) = check_stale {
+        if want != qid {
+            return Err(BirdError::new(
+                code::STALE_QUESTION,
+                format!("the open question is {qid}, not {want}: read it again (bird state)"),
+            ));
+        }
+    }
+    let turn = start_turn(&mut lock_meta(&pane.meta), "answer");
+    let same = |now: &[String]| agentapi::question(now).is_some_and(|a| a.id() == qid);
+    let selected = |now: &[String]| agentapi::question(now).and_then(|a| a.selected().map(str::to_string));
+    let mut entered = false;
+    let chose: Value;
+    let label: String;
+    if let Some(text) = text {
+        let field = q.text_choice().ok_or_else(|| {
+            BirdError::new(code::INVALID_REQUEST, "this question has no free-text field: pick an option")
+        })?;
+        let clean = crate::keys::answer_text(text);
+        if clean.is_empty() {
+            return Err(BirdError::new(code::INVALID_REQUEST, "the text is empty"));
+        }
+        write_pane(&pane, field.key.as_bytes())?;
+        // Let the field open (or the selection move) before typing.
+        let start = Instant::now();
+        let before = screen.clone();
+        while start.elapsed() < Duration::from_millis(1200) {
+            thread::sleep(Duration::from_millis(100));
+            if lock_vt(&pane.vt).screen_lines() != before {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(150));
+        let paste = lock_vt(&pane.vt).mode(2004);
+        write_pane(&pane, &prompt_body(&clean, paste))?;
+        thread::sleep(Duration::from_millis(150));
+        write_pane(&pane, b"\r")?;
+        entered = true;
+        chose = json!(field.key);
+        label = field.label.clone();
+    } else {
+        let picked = agentapi::pick(&q, choice.unwrap_or("")).map_err(|e| match e {
+            agentapi::PickError::NoMatch => BirdError::new(code::INVALID_REQUEST, "no option matches that choice"),
+            agentapi::PickError::Ambiguous(keys) => BirdError::new(
+                code::AMBIGUOUS,
+                format!("that matches options {}: give the number", keys.join(", ")),
+            ),
+            agentapi::PickError::NotMulti => BirdError::new(code::INVALID_REQUEST, "this question takes one option"),
+            agentapi::PickError::NeedsText => {
+                BirdError::new(code::INVALID_REQUEST, "that is the free-text field: use --text \"...\"")
+            }
+        })?;
+        let keys: Vec<String> = picked.iter().map(|c| c.key.clone()).collect();
+        for key in &keys {
+            write_pane(&pane, key.as_bytes())?;
+            if keys.len() > 1 {
+                thread::sleep(Duration::from_millis(150));
+            }
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1500) {
+            thread::sleep(Duration::from_millis(100));
+            let now = lock_vt(&pane.vt).screen_lines();
+            if !same(&now) {
+                break;
+            }
+            if start.elapsed() < Duration::from_millis(400) {
+                continue;
+            }
+            // Same question still up: Enter only once the selection shows
+            // exactly what was asked for.
+            let ok = if q.multi {
+                agentapi::question(&now).is_some_and(|a| {
+                    a.choices.iter().all(|c| c.selected == keys.contains(&c.key))
+                })
+            } else {
+                selected(&now).as_deref() == Some(keys[0].as_str())
+            };
+            if ok {
+                write_pane(&pane, b"\r")?;
+                entered = true;
+                break;
+            }
+        }
+        chose = if keys.len() == 1 {
+            keys[0].parse::<u32>().map(|n| json!(n)).unwrap_or_else(|_| json!(keys[0]))
+        } else {
+            json!(keys)
+        };
+        label = picked.iter().map(|c| c.label.as_str()).collect::<Vec<_>>().join(", ");
+    }
+    // Did the question move on? Wait a little for it to go (or change).
+    let start = Instant::now();
+    let mut advanced = false;
+    while start.elapsed() < Duration::from_millis(2500) {
+        if !same(&lock_vt(&pane.vt).screen_lines()) {
+            advanced = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    if advanced {
+        let mut meta = lock_meta(&pane.meta);
+        if meta.status.source != Source::Hook {
+            meta.status.activity = Activity::Working;
+            meta.status.source = Source::Screen;
+            meta.screen_changed = Instant::now();
+            meta.last_change_ms = unix_ms();
+        }
+    }
+    server.log.event("pane_answer", &[("name", &pane.name()), ("option", &chose.to_string()), ("advanced", if advanced { "true" } else { "false" })]);
+    let mut out = json!({"name": pane.name(), "question": qid, "chose": chose, "label": label, "enter": entered, "advanced": advanced, "turn": turn});
+    if text.is_some() {
+        out["text"] = json!(true);
+    }
+    if !advanced {
+        out["warning"] = json!("the question is still on screen: read it (bird state) before answering again");
+    }
+    Ok(out)
+}
+
+/// Record state changes: called from the accept loop every SAMPLE_EVERY.
+fn watch_states(server: &Arc<Server>) {
+    let panes: Vec<Arc<Pane>> = lock_map(&server.panes).values().cloned().collect();
+    let mut done = Vec::new();
+    for p in &panes {
+        let mut meta = lock_meta(&p.meta);
+        update_turn(&mut meta);
+        if take_done(&mut meta) {
+            done.push(p.name());
+        }
+    }
+    let quiet: Vec<String> = panes.iter().filter(|p| lock_meta(&p.meta).quiet_exit).map(|p| p.name()).collect();
+    let stopping = server.stopping.load(Ordering::SeqCst);
+    let now: Vec<(String, String, &'static str)> = panes
+        .iter()
+        .map(|p| (p.id.clone(), p.name(), bot_state(&lock_meta(&p.meta))))
+        .collect();
+    let mut ev = server.events.lock().unwrap_or_else(|e| e.into_inner());
+    let mut changes = Vec::new();
+    for (id, name, state) in &now {
+        let prev = ev.last.get(id).map(|(_, s)| *s);
+        if prev != Some(*state) {
+            push_event(&mut ev, name, prev, state);
+            let relaunched = *state == "exited" && (stopping || quiet.contains(name));
+            if let (Some(from), false) = (prev, relaunched) {
+                changes.push(NotifyMsg::Transition { name: name.clone(), from, to: state });
+            }
+        }
+        ev.last.insert(id.clone(), (name.clone(), state));
+    }
+    let gone: Vec<String> = ev
+        .last
+        .keys()
+        .filter(|id| !now.iter().any(|(i, _, _)| i == *id))
+        .cloned()
+        .collect();
+    for id in gone {
+        if let Some((name, state)) = ev.last.remove(&id) {
+            push_event(&mut ev, &name, Some(state), "removed");
+        }
+    }
+    drop(ev);
+    changes.extend(done.into_iter().map(|name| NotifyMsg::Done { name }));
+    if !changes.is_empty() {
+        if let Some(tx) = server.notifier.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            for change in changes {
+                let _ = tx.send(change);
+            }
+        }
+    }
+}
+
+// Webhook notifications (see notify.rs). -------------------------------------
+
+enum NotifyMsg {
+    Transition { name: String, from: &'static str, to: &'static str },
+    /// A turn ended (or the agent's hook reported a completion): `done`.
+    Done { name: String },
+    Note { name: Option<String>, text: String },
+    /// Inbox entries to POST again (`bird notify replay`).
+    Replay(Vec<Value>),
+}
+
+/// A transition waiting out its hold, or a note to send.
+struct NotifyPending {
+    event: &'static str,
+    name: String,
+    from: Option<&'static str>,
+    to: Option<&'static str>,
+    text: Option<String>,
+    due: Instant,
+    /// The inbox entry recorded for it, once its hold ran out.
+    inbox: Option<u64>,
+}
+
+
+/// The notifier runs on its own thread: holds, rate limits, retries, and the
+/// curl POSTs never block the daemon's accept loop.
+fn spawn_notifier(server: Arc<Server>) -> Option<mpsc::Sender<NotifyMsg>> {
+    let (tx, rx) = mpsc::channel::<NotifyMsg>();
+    thread::Builder::new()
+        .name("notifier".into())
+        .spawn(move || notifier_loop(server, rx))
+        .ok()?;
+    Some(tx)
+}
+
+/// The event a state change sends. `done` is not one: a still screen
+/// after startup or a redraw is no finished turn. It comes from
+/// `take_done`, once per turn.
+fn notify_event(from: &str, to: &str) -> Option<&'static str> {
+    match (from, to) {
+        (_, "waiting") => Some("waiting"),
+        (_, "exited") => Some("exited"),
+        _ => None,
+    }
+}
+
+/// Whether a `done` is due now: the open turn (a prompt, an answer, or
+/// Enter typed in an attach) has ended and was not reported yet, or the
+/// agent's own hook reported a new completion. Each is reported once.
+fn take_done(meta: &mut Meta) -> bool {
+    let completion = meta.status.completion_id;
+    let seen = *meta.completion_reported.get_or_insert(completion);
+    let turn_over = meta.turn.id > meta.done_reported && matches!(meta.turn.done, Some((by, _)) if by != "exited");
+    let hook = completion > seen;
+    if turn_over {
+        meta.done_reported = meta.turn.id;
+    }
+    meta.completion_reported = Some(completion);
+    turn_over || hook
+}
+
+fn notifier_loop(server: Arc<Server>, rx: mpsc::Receiver<NotifyMsg>) {
+    // Transitions by pane name (the newest replaces an older one), notes in order.
+    let mut held: HashMap<String, NotifyPending> = HashMap::new();
+    let mut notes: Vec<NotifyPending> = Vec::new();
+    // The delivery queue lives on disk: what a restart interrupted is sent now.
+    let qdir = crate::inbox::dir().ok();
+    let mut outbox: Vec<crate::outbox::Item> = qdir.as_deref().map(crate::outbox::load).unwrap_or_default();
+    let mut health = qdir.as_deref().map(crate::outbox::load_health).unwrap_or_else(|| json!({}));
+    let mut eids: u64 = 0;
+    if !outbox.is_empty() {
+        server.log.event("notify_requeued", &[("count", &outbox.len().to_string())]);
+    }
+    let mut last_sent: HashMap<String, Instant> = HashMap::new();
+    let mut hour: std::collections::VecDeque<Instant> = std::collections::VecDeque::new();
+    let mut warned: Option<&'static str> = None;
+    let mut inbox_writer: Option<crate::inbox::Writer> = None;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(msg) => {
+                let settings = crate::notify::Settings::load();
+                let now = Instant::now();
+                match msg {
+                    NotifyMsg::Transition { name, from, to } => {
+                        // A state that did not last: drop what it would have sent.
+                        if held.get(&name).is_some_and(|p| p.to != Some(to)) {
+                            held.remove(&name);
+                        }
+                        if let Some(event) = notify_event(from, to) {
+                            let wait = if event == "exited" { Duration::ZERO } else { settings.hold };
+                            held.insert(
+                                name.clone(),
+                                NotifyPending { event, name, from: Some(from), to: Some(to), text: None, due: now + wait, inbox: None },
+                            );
+                        }
+                    }
+                    NotifyMsg::Done { name } => {
+                        held.insert(
+                            name.clone(),
+                            NotifyPending { event: "done", name, from: Some("working"), to: Some("idle"), text: None, due: now + settings.hold, inbox: None },
+                        );
+                    }
+                    NotifyMsg::Note { name, text } => notes.push(NotifyPending {
+                        event: "notify",
+                        name: name.unwrap_or_default(),
+                        from: None,
+                        to: None,
+                        text: Some(text),
+                        due: now,
+                        inbox: None,
+                    }),
+                    NotifyMsg::Replay(entries) => {
+                        let now_ms = unix_ms();
+                        let routing = crate::notify::Settings::load();
+                        for e in entries {
+                            let event = e["kind"].as_str().unwrap_or("notify").to_string();
+                            let eid = crate::outbox::new_eid(now_ms, &mut eids);
+                            let mut body = json!({
+                                "event": event, "name": e["name"], "agent": e["agent"], "from": e["from"], "to": e["to"],
+                                "question": e["question"], "reply_tail": e["text"], "cursor": e["cursor"], "ts": e["ts"],
+                                "inbox": e["seq"], "turn": e["turn"], "done_by": e["done_by"], "replay": true, "event_id": eid,
+                            });
+                            if event == "notify" {
+                                body["text"] = e["text"].clone();
+                            }
+                            let name = e["name"].as_str().unwrap_or("").to_string();
+                            for (k, route) in routing.destinations(&name).into_iter().enumerate() {
+                                let eid = if k == 0 { eid.clone() } else { crate::outbox::new_eid(now_ms, &mut eids) };
+                                body["event_id"] = json!(eid);
+                                body["route"] = json!(route);
+                                outbox.push(crate::outbox::Item {
+                                    eid, event: event.clone(), name: name.clone(), route,
+                                    body: body.to_string(), attempt: 0, next_ms: now_ms, created_ms: now_ms,
+                                });
+                            }
+                        }
+                        if let Some(d) = qdir.as_deref() {
+                            let _ = crate::outbox::save(d, &outbox);
+                        }
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        if held.is_empty() && notes.is_empty() && outbox.is_empty() {
+            continue;
+        }
+        let settings = crate::notify::Settings::load();
+        let inbox = crate::inbox::Settings::load();
+        let now = Instant::now();
+        let notify_on = settings.enabled && settings.url.is_some();
+        if !notify_on && !inbox.enabled {
+            held.clear();
+            notes.clear();
+            if !outbox.is_empty() {
+                outbox.clear();
+                if let Some(d) = qdir.as_deref() {
+                    let _ = crate::outbox::save(d, &outbox);
+                }
+            }
+            continue;
+        }
+        if !notify_on && !outbox.is_empty() {
+            // Off sends nothing: the queue goes too (a question asked while
+            // off is still in the inbox).
+            outbox.clear();
+            if let Some(d) = qdir.as_deref() {
+                let _ = crate::outbox::save(d, &outbox);
+            }
+        }
+        let mut dirty = false;
+        // Due transitions and notes become POSTs, within the rate limits.
+        let mut due: Vec<NotifyPending> = Vec::new();
+        let names: Vec<String> = held.iter().filter(|(_, p)| p.due <= now).map(|(n, _)| n.clone()).collect();
+        for name in names {
+            if let Some(p) = held.remove(&name) {
+                due.push(p);
+            }
+        }
+        let (ready, later): (Vec<_>, Vec<_>) = notes.drain(..).partition(|p| p.due <= now);
+        notes = later;
+        due.extend(ready);
+        while hour.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(3600)) {
+            hour.pop_front();
+        }
+        for mut p in due {
+            if p.event == "exited" && server.stopping.load(Ordering::SeqCst) {
+                continue; // the daemon itself is stopping it
+            }
+            if let Some(to) = p.to {
+                let current = lock_map(&server.panes)
+                    .get(&p.name)
+                    .map(|pane| bot_state(&lock_meta(&pane.meta)));
+                if current != Some(to) {
+                    continue; // it changed again before the hold ran out
+                }
+            }
+            // The inbox records every event once, before notify's filters
+            // and rate limits.
+            if inbox.enabled && p.inbox.is_none() {
+                p.inbox = inbox_record(&server, &mut inbox_writer, &p, inbox.max_entries);
+            }
+            if !notify_on || !settings.wants(p.event) {
+                continue;
+            }
+            if let Some(at) = last_sent.get(&p.name) {
+                let next = *at + settings.agent_gap;
+                if next > now {
+                    p.due = next;
+                    if p.to.is_some() {
+                        held.insert(p.name.clone(), p);
+                    } else {
+                        notes.push(p);
+                    }
+                    continue;
+                }
+            }
+            if hour.len() >= settings.max_per_hour {
+                if !crate::outbox::must_deliver(p.event) {
+                    server.log.event("notify_dropped", &[("event", p.event), ("name", &p.name), ("why", "rate")]);
+                    crate::outbox::note(&mut health, "dropped", p.event, "rate limit", unix_ms());
+                    dirty = true;
+                    continue;
+                }
+                // A question always goes out, over the hourly limit too.
+                server.log.event("notify_over_rate", &[("event", p.event), ("name", &p.name)]);
+            }
+            let now_ms = unix_ms();
+            let eid = crate::outbox::new_eid(now_ms, &mut eids);
+            let mut body = notify_body(&server, p.event, &p.name, p.from, p.to, p.text.as_deref());
+            if inbox.enabled {
+                body["inbox"] = json!(p.inbox);
+            }
+            last_sent.insert(p.name.clone(), now);
+            hour.push_back(now);
+            // One delivery per destination: each matching route, else the
+            // default url. Each has its own event id.
+            for (k, route) in settings.destinations(&p.name).into_iter().enumerate() {
+                let eid = if k == 0 { eid.clone() } else { crate::outbox::new_eid(now_ms, &mut eids) };
+                body["event_id"] = json!(eid);
+                body["route"] = json!(route);
+                outbox.push(crate::outbox::Item {
+                    eid,
+                    event: p.event.to_string(),
+                    name: p.name.clone(),
+                    route,
+                    body: body.to_string(),
+                    attempt: 0,
+                    next_ms: now_ms,
+                    created_ms: now_ms,
+                });
+            }
+            dirty = true;
+        }
+        // Send what is due; retry network errors with backoff. Questions
+        // keep retrying; the rest give up after a few tries.
+        let mut keep = Vec::new();
+        let mut pending: std::collections::VecDeque<crate::outbox::Item> = std::mem::take(&mut outbox).into();
+        while let Some(mut out) = pending.pop_front() {
+            let now_ms = unix_ms();
+            if out.next_ms > now_ms || !notify_on {
+                keep.push(out);
+                continue;
+            }
+            dirty = true;
+            let age = now_ms.saturating_sub(out.created_ms);
+            let retry = |out: &mut crate::outbox::Item, why: &str, health: &mut Value| -> bool {
+                match crate::outbox::backoff(&out.event, out.attempt, age) {
+                    Some(wait) => {
+                        out.attempt += 1;
+                        out.next_ms = now_ms + wait.as_millis() as u64;
+                        server.log.event("notify_retry", &[("event", &out.event), ("name", &out.name), ("why", why)]);
+                        crate::outbox::note(health, "retry", &out.event, why, now_ms);
+                        true
+                    }
+                    None => {
+                        server.log.event("notify_dropped", &[("event", &out.event), ("name", &out.name), ("why", why)]);
+                        crate::outbox::note(health, "dropped", &out.event, why, now_ms);
+                        false
+                    }
+                }
+            };
+            let Some((url, secret_file)) = settings.target(&out.route) else {
+                server.log.event("notify_dropped", &[("event", &out.event), ("name", &out.name), ("why", "route_removed")]);
+                crate::outbox::note(&mut health, "dropped", &out.event, "route removed", now_ms);
+                continue;
+            };
+            let secret = match crate::notify::read_secret(&secret_file) {
+                Ok(secret) => {
+                    warned = None;
+                    secret
+                }
+                Err(problem) => {
+                    if warned != Some(problem.code()) {
+                        warned = Some(problem.code());
+                        server.log.event("notify_secret", &[("problem", problem.code())]);
+                    }
+                    // The secret file may be fixed: a question waits for it.
+                    if crate::outbox::must_deliver(&out.event) && retry(&mut out, "secret", &mut health) {
+                        keep.push(out);
+                    } else if !crate::outbox::must_deliver(&out.event) {
+                        server.log.event("notify_dropped", &[("event", &out.event), ("name", &out.name), ("why", "secret")]);
+                        crate::outbox::note(&mut health, "dropped", &out.event, "secret", now_ms);
+                    }
+                    continue;
+                }
+            };
+            match crate::notify::post(&url, &secret, &out.body) {
+                crate::notify::Outcome::Sent(code) => {
+                    server.log.event("notify_sent", &[("event", &out.event), ("name", &out.name), ("route", &out.route), ("status", &code.to_string())]);
+                    crate::outbox::note(&mut health, "sent", &out.event, &code.to_string(), unix_ms());
+                }
+                crate::notify::Outcome::Retry(why) => {
+                    if retry(&mut out, &why, &mut health) {
+                        keep.push(out);
+                    }
+                }
+                crate::notify::Outcome::Fail(why) => {
+                    server.log.event("notify_dropped", &[("event", &out.event), ("name", &out.name), ("why", &why)]);
+                    crate::outbox::note(&mut health, "dropped", &out.event, &why, now_ms);
+                }
+            }
+            // Keep the queue on disk current after every attempt.
+            if let Some(d) = qdir.as_deref() {
+                let rest: Vec<_> = keep.iter().chain(pending.iter()).cloned().collect();
+                let _ = crate::outbox::save(d, &rest);
+            }
+        }
+        outbox = keep;
+        if dirty {
+            if let Some(d) = qdir.as_deref() {
+                let _ = crate::outbox::save(d, &outbox);
+                crate::outbox::save_health(d, &health);
+            }
+        }
+    }
+}
+
+/// `{event, name, agent, from, to, question, reply_tail, cursor, ts}` (and
+/// `text` for a note). `reply_tail`: the end (500 chars) of the reply to the
+/// last prompt, or of the screen's text.
+fn notify_body(
+    server: &Arc<Server>,
+    event: &str,
+    name: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+    text: Option<&str>,
+) -> Value {
+    let pane = lock_map(&server.panes).get(name).cloned();
+    let mut body = json!({
+        "event": event,
+        "name": if name.is_empty() { Value::Null } else { json!(name) },
+        "agent": Value::Null,
+        "from": from,
+        "to": to,
+        "question": Value::Null,
+        "reply_tail": "",
+        "cursor": Value::Null,
+        "ts": unix_ms(),
+    });
+    if let Some(text) = text {
+        body["text"] = json!(text);
+    }
+    if let Some(pane) = pane {
+        {
+            let meta = lock_meta(&pane.meta);
+            body["agent"] = json!(pane_agent(&meta));
+            body["turn"] = turn_json(&meta.turn);
+            if event == "done" {
+                // Confirmed by the agent's hook, or guessed from the screen.
+                body["done_by"] = json!(meta.turn.done.map(|(by, _)| by).unwrap_or(
+                    if meta.status.source == Source::Hook { "hook" } else { "screen" },
+                ));
+            }
+        }
+        let (screen, top) = {
+            let vt = lock_vt(&pane.vt);
+            (vt.screen_lines(), vt.top_line())
+        };
+        let content = vt::trim_trailing_empty(screen.clone());
+        let edge = agentapi::chrome_start(&content);
+        body["cursor"] = json!(top + edge as u64);
+        if to == Some("waiting") {
+            if let Some(q) = agentapi::question(&screen) {
+                body["question"] = question_json(&q);
+            }
+        }
+        let reply = reply_of(&pane).unwrap_or_else(|| content[..edge].join("\n"));
+        let reply = match body["question"]["text"].as_str() {
+            Some(q) => agentapi::before_question(&reply, q),
+            None => reply,
+        };
+        // Cut at the question, the box around it may leave an edge behind.
+        let lines: Vec<String> = reply.lines().map(str::to_string).collect();
+        let reply = lines[..agentapi::chrome_start(&lines)].join("\n");
+        body["reply_tail"] = json!(crate::notify::tail(reply.trim(), 500));
+    }
+    body
+}
+
+/// On start: drop inbox entries of panes this daemon no longer remembers
+/// (removed while no daemon ran, or with an older one). Skipped when the
+/// state file exists but held no panes, so an unreadable state file never
+/// empties the inbox.
+fn prune_inbox(log: &Logger, data_dir: Option<&Path>, memory: &BTreeMap<String, persist::Record>) {
+    let Some(data_dir) = data_dir else { return };
+    if memory.is_empty() && persist::state_file_exists(data_dir) {
+        return;
+    }
+    let Ok(dir) = crate::inbox::dir() else { return };
+    let known: std::collections::HashSet<String> = memory.values().map(|rec| rec.id.clone()).collect();
+    match crate::inbox::prune(&dir, &known) {
+        Ok(0) => {}
+        Ok(n) => log.event("inbox_prune", &[("entries", &n.to_string())]),
+        Err(_) => log.event("inbox_prune_failed", &[]),
+    }
+}
+
+/// Append the inbox entry for one due event: `{seq, ts, name, agent, kind,
+/// from, to, text, question, cursor}`. `text` is the note, the question, or
+/// the end of the reply. Failures are logged, never fatal.
+fn inbox_record(
+    server: &Arc<Server>,
+    writer: &mut Option<crate::inbox::Writer>,
+    p: &NotifyPending,
+    max_entries: usize,
+) -> Option<u64> {
+    if writer.is_none() {
+        *writer = crate::inbox::dir().ok().map(crate::inbox::Writer::open);
+    }
+    let body = notify_body(server, p.event, &p.name, p.from, p.to, p.text.as_deref());
+    let text = match p.text.as_deref() {
+        Some(note) => note.to_string(),
+        None => match body["question"]["text"].as_str() {
+            Some(q) => q.to_string(),
+            None => body["reply_tail"].as_str().unwrap_or("").to_string(),
+        },
+    };
+    // The pane id ties the entry to the pane through renames, so removing
+    // the pane (and pruning on start) finds it.
+    let live_id = lock_map(&server.panes).get(&p.name).map(|pane| pane.id.clone());
+    let id = live_id.or_else(|| {
+        lock_memory(&server.memory).get(&p.name).map(|rec| rec.id.clone()).filter(|id| !id.is_empty())
+    });
+    let fields = json!({
+        "id": id,
+        "name": body["name"],
+        "agent": body["agent"],
+        "kind": p.event,
+        "from": p.from,
+        "to": p.to,
+        "text": text,
+        "question": body["question"],
+        "cursor": body["cursor"],
+        "turn": body["turn"]["id"],
+        "done_by": body["done_by"],
+    });
+    let result = writer.as_mut()?.append(fields, unix_ms(), max_entries);
+    match result {
+        Ok(seq) => Some(seq),
+        Err(_) => {
+            server.log.event("inbox_dropped", &[("event", p.event), ("name", &p.name)]);
+            None
+        }
+    }
+}
+
+/// `notify.replay {since}`: POST the inbox entries numbered above `since`
+/// again (at most 100), each with `replay: true` and a new `event_id`.
+fn notify_replay(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> {
+    let since = params.get("since").and_then(Value::as_u64).unwrap_or(0);
+    notify_ready()?;
+    let dir = crate::inbox::dir()?;
+    let page = crate::inbox::query(&dir, since, 100);
+    let entries = page["entries"].as_array().cloned().unwrap_or_default();
+    let n = entries.len();
+    if n > 0 {
+        let tx = server.notifier.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        tx.ok_or_else(|| BirdError::new(code::UNAVAILABLE, "the notifier is not running"))?
+            .send(NotifyMsg::Replay(entries))
+            .map_err(|_| BirdError::new(code::UNAVAILABLE, "the notifier is not running"))?;
+    }
+    Ok(json!({"queued": n, "more": page["more"], "gap": page["gap"]}))
+}
+
+fn notify_ready() -> Result<(crate::notify::Settings, String, String), BirdError> {
+    let settings = crate::notify::Settings::load();
+    let (url, secret) = settings.ready().map_err(|why| BirdError::new(code::UNAVAILABLE, why))?;
+    Ok((settings, url, secret))
+}
+
+/// `notify.send {text, agent?}`: queue a note (event `notify`). The pane name
+/// is `agent`, or the pane the caller runs in.
+fn notify_send(server: &Arc<Server>, params: &Value, peer: Option<i32>) -> Result<Value, BirdError> {
+    let text = required_str(params, "text")?;
+    if text.trim().is_empty() || text.chars().count() > 2000 {
+        return Err(BirdError::new(code::INVALID_REQUEST, "text must be 1 to 2000 characters"));
+    }
+    // With the inbox on, a note is always recorded there; the webhook gets
+    // it only when notify is on. With the inbox off, notify must take it.
+    let inbox_on = crate::inbox::Settings::load().enabled;
+    let webhook = (|| {
+        let (settings, _, _) = notify_ready()?;
+        if !settings.enabled {
+            return Err(BirdError::new(code::UNAVAILABLE, "notify is off; nothing is sent: bird notify on"));
+        }
+        if !settings.wants("notify") {
+            return Err(BirdError::new(code::UNAVAILABLE, "the notify event is filtered out (notify.events)"));
+        }
+        Ok(())
+    })();
+    if let (Err(err), false) = (&webhook, inbox_on) {
+        return Err(BirdError::new(err.code, err.message.clone()));
+    }
+    let name = match params.get("agent").and_then(|v| v.as_str()).filter(|a| !a.is_empty()) {
+        Some(agent) => Some(agent.to_string()),
+        None => {
+            let ancestors = peer.map(ancestry::ancestors).unwrap_or_default();
+            find_live(server, &ancestors, "").map(|pane| pane.name())
+        }
+    };
+    let sent = server
+        .notifier
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|tx| tx.send(NotifyMsg::Note { name: name.clone(), text: text.to_string() }).is_ok());
+    if !sent {
+        return Err(BirdError::new(code::UNAVAILABLE, "the notifier is not running"));
+    }
+    if inbox_on {
+        return Ok(json!({"queued": true, "name": name, "inbox": true, "notify": webhook.is_ok()}));
+    }
+    Ok(json!({"queued": true, "name": name}))
+}
+
+/// `notify.test`: one POST now (event `test`), and its HTTP status. It
+/// works while notify is off, and says so in `enabled`.
+fn notify_test() -> Result<Value, BirdError> {
+    let (settings, url, secret) = notify_ready()?;
+    let body = json!({
+        "event": "test",
+        "name": Value::Null,
+        "agent": Value::Null,
+        "from": Value::Null,
+        "to": Value::Null,
+        "question": Value::Null,
+        "reply_tail": "",
+        "cursor": Value::Null,
+        "ts": unix_ms(),
+        "text": "birdd test notification",
+    });
+    match crate::notify::post(&url, &secret, &body.to_string()) {
+        crate::notify::Outcome::Sent(code) => Ok(json!({"sent": true, "status": code, "enabled": settings.enabled})),
+        crate::notify::Outcome::Retry(why) | crate::notify::Outcome::Fail(why) => Err(BirdError::new(
+            code::UNAVAILABLE,
+            format!("the webhook did not take the test: {why}"),
+        )),
+    }
+}
+
+fn push_event(ev: &mut Events, name: &str, from: Option<&str>, to: &str) {
+    ev.seq += 1;
+    let seq = ev.seq;
+    ev.ring.push_back(json!({"seq": seq, "t": unix_ms(), "name": name, "from": from, "to": to}));
+    while ev.ring.len() > EVENTS_KEPT {
+        ev.ring.pop_front();
+    }
+}
+
+/// `events.list {since}`: state changes after cursor `since` (from an earlier
+/// reply), and the new `cursor`. Without `since`: the last 20. `reset` says
+/// the cursor came from another daemon run (everything kept is returned);
+/// `gap` says changes between the cursor and the first one returned are gone.
+fn events_list(server: &Arc<Server>, params: &Value) -> Value {
+    let boot = format!("{:x}", server.started_ms);
+    let ev = server.events.lock().unwrap_or_else(|e| e.into_inner());
+    let cursor = format!("{boot}.{}", ev.seq);
+    let since = params.get("since").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let Some(since) = since else {
+        let skip = ev.ring.len().saturating_sub(20);
+        let events: Vec<Value> = ev.ring.iter().skip(skip).cloned().collect();
+        return json!({"cursor": cursor, "events": events});
+    };
+    let (from_boot, from_seq) = since
+        .split_once('.')
+        .map(|(b, s)| (b.to_string(), s.parse::<u64>().unwrap_or(0)))
+        .unwrap_or_default();
+    let reset = from_boot != boot;
+    let after = if reset { 0 } else { from_seq };
+    let events: Vec<Value> = ev
+        .ring
+        .iter()
+        .filter(|e| e["seq"].as_u64().unwrap_or(0) > after)
+        .cloned()
+        .collect();
+    let oldest = ev.ring.front().and_then(|e| e["seq"].as_u64()).unwrap_or(ev.seq + 1);
+    let mut body = json!({"cursor": cursor, "events": events});
+    if reset {
+        body["reset"] = json!(true);
+    } else if after + 1 < oldest && after < ev.seq {
+        body["gap"] = json!(true);
+    }
+    body
+}
+
+/// `config.set {"key": K, "value": bool}`: change one setting
+/// (`sounds`, `notifications`, `show_last_screen`); replies with every setting.
+fn config_set(params: &Value) -> Result<Value, BirdError> {
+    let key = params.get("key").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(value) = params.get("value").and_then(|v| v.as_bool()) else {
+        return Err(BirdError::new(code::INVALID_REQUEST, "value must be true or false"));
+    };
+    crate::config::set_flag(key, value)?;
+    Ok(crate::config::settings_json())
+}
+
+fn hook_report(server: &Arc<Server>, params: &Value, peer: Option<i32>) -> Result<Value, BirdError> {
     let Some(report) = report_from_params(params) else {
         return Ok(json!({"applied": false}));
     };
     let Some(effect) = hooks::effect(&report) else {
+        note_hook(server, &report, false);
         return Ok(json!({"applied": false}));
     };
-    apply_report(server, &report, effect, peer.map(ancestry::ancestors).unwrap_or_default())
+    let out = apply_report(server, &report, effect, peer.map(ancestry::ancestors).unwrap_or_default());
+    let applied = out.as_ref().is_ok_and(|v| v["applied"] == true);
+    note_hook(server, &report, applied);
+    out
+}
+
+/// Remember the last hook report per agent kind, for `bird hooks status`.
+fn note_hook(server: &Arc<Server>, report: &Report, applied: bool) {
+    server
+        .hook_seen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(report.kind.clone(), (report.event.clone(), unix_ms(), applied));
+}
+
+/// `hooks.health`: per agent kind, the last hook event this daemon got
+/// (`{"event","ms","applied"}`), and when the daemon started.
+fn hooks_health(server: &Arc<Server>) -> Value {
+    let seen = server.hook_seen.lock().unwrap_or_else(|e| e.into_inner());
+    let mut kinds = serde_json::Map::new();
+    for (kind, (event, ms, applied)) in seen.iter() {
+        kinds.insert(kind.clone(), json!({"event": event, "ms": ms, "applied": applied}));
+    }
+    json!({"since_ms": server.started_ms, "kinds": kinds})
 }
 
 fn apply_report(
@@ -1681,7 +3663,7 @@ fn apply_report(
     report: &Report,
     effect: activity::Effect,
     ancestors: Vec<i32>,
-) -> Result<Value, HerdError> {
+) -> Result<Value, BirdError> {
     if let Some(pane) = find_live(server, &ancestors, &report.session_id) {
         apply_live(server, &pane, report, effect);
         return Ok(json!({"applied": true, "name": pane.name()}));
@@ -1877,7 +3859,7 @@ struct Conn {
 }
 
 impl Conn {
-    fn read_line(&mut self, max: usize) -> Result<Option<Vec<u8>>, HerdError> {
+    fn read_line(&mut self, max: usize) -> Result<Option<Vec<u8>>, BirdError> {
         loop {
             if let Some(index) = self.buf.iter().position(|b| *b == b'\n') {
                 let mut line: Vec<u8> = self.buf.drain(..=index).collect();
@@ -1890,7 +3872,7 @@ impl Conn {
                 return Ok(Some(line));
             }
             if self.buf.len() > max {
-                return Err(HerdError::new(
+                return Err(BirdError::new(
                     code::TOO_LARGE,
                     "request exceeds 65536 bytes",
                 ));
@@ -1901,7 +3883,7 @@ impl Conn {
                     if self.buf.is_empty() {
                         return Ok(None);
                     }
-                    return Err(HerdError::new(
+                    return Err(BirdError::new(
                         code::INVALID_REQUEST,
                         "truncated request",
                     ));
@@ -1912,10 +3894,10 @@ impl Conn {
                     if err.kind() == std::io::ErrorKind::WouldBlock
                         || err.kind() == std::io::ErrorKind::TimedOut =>
                 {
-                    return Err(HerdError::new(code::TIMEOUT, "connection idle"))
+                    return Err(BirdError::new(code::TIMEOUT, "connection idle"))
                 }
                 Err(_) => {
-                    return Err(HerdError::new(code::INVALID_REQUEST, "read failed"))
+                    return Err(BirdError::new(code::INVALID_REQUEST, "read failed"))
                 }
             }
         }
@@ -1948,6 +3930,7 @@ mod tests {
         meta.lifecycle = Lifecycle::Running;
         Pane {
             name: Mutex::new("t".into()),
+            resized: Mutex::new(None),
             id: "t".into(),
             pid,
             writer: Mutex::new(OwnedFd::from(null)),
@@ -1956,6 +3939,157 @@ mod tests {
             proc: Mutex::new(Proc::default()),
             attach: Mutex::new(Attachers::default()),
         }
+    }
+
+    #[test]
+    fn a_resize_redraw_is_not_work_however_long_until_it_settles() {
+        let t0 = Instant::now();
+        let mut meta = new_meta("/", &[], Status::new(), 0);
+        meta.started_at = t0;
+        let plain = vec!["> ".to_string()];
+        judge_screen(&mut meta, &plain, 1, t0);
+        let at = t0 + SAMPLE_GRACE + STILL_FOR;
+        assert_eq!(judge_screen(&mut meta, &plain, 1, at), Some(Activity::Idle));
+        // Resized: a Codex-like redraw that keeps changing for 4 s, an old
+        // spinner line among its frames. Nothing in it is work.
+        meta.resized = Some(at);
+        let old_spinner = vec!["• Working (3s • esc to interrupt)".to_string(), "> ".to_string()];
+        for i in 0..8u64 {
+            let frame = if i == 3 { &old_spinner } else { &plain };
+            let got = judge_screen(&mut meta, frame, 10 + i, at + Duration::from_millis(500 * i));
+            assert_eq!(got, None, "frame {i}: the state stays as it was");
+        }
+        // A question during the redraw still shows.
+        let ask = vec!["Do you want to proceed?".to_string(), "❯ 1. Yes".to_string(), "  2. No".to_string()];
+        let t = at + Duration::from_millis(4000);
+        assert_eq!(judge_screen(&mut meta, &ask, 30, t), Some(Activity::Blocked));
+        assert_eq!(judge_screen(&mut meta, &plain, 31, t + Duration::from_millis(500)), None);
+        // Still for REDRAW_SETTLE: settled, idle; the next change is work.
+        let t = t + Duration::from_millis(500) + REDRAW_SETTLE;
+        assert_ne!(judge_screen(&mut meta, &plain, 31, t), Some(Activity::Working));
+        assert!(!redrawing(&mut meta, t));
+        assert_eq!(judge_screen(&mut meta, &plain, 32, t + Duration::from_millis(500)), Some(Activity::Working));
+        // A real spinner after a resize shows once the redraw settled.
+        let t = t + Duration::from_secs(20);
+        meta.resized = Some(t);
+        assert_eq!(judge_screen(&mut meta, &old_spinner, 40, t + Duration::from_millis(200)), None);
+        assert_eq!(judge_screen(&mut meta, &old_spinner, 40, t + Duration::from_millis(1300)), Some(Activity::Working));
+        // A redraw that never settles ends after REDRAW_MAX.
+        let t = t + Duration::from_secs(20);
+        meta.resized = Some(t);
+        for i in 0..25u64 {
+            judge_screen(&mut meta, &plain, 100 + i, t + Duration::from_millis(400 * i));
+        }
+        assert!(!redrawing(&mut meta, t + REDRAW_MAX));
+    }
+
+    #[test]
+    fn title_spinner_beats_the_background_note_but_not_waiting() {
+        let t0 = Instant::now();
+        let mut meta = new_meta("/", &[], Status::new(), 0);
+        meta.started_at = t0;
+        let footer = vec!["> ".to_string(), "  ⏵⏵ auto mode on · 1 shell · ← 1 agent".to_string()];
+        let at = t0 + SAMPLE_GRACE + STILL_FOR;
+        // No title evidence: the shell footer alone is idle, with the note.
+        assert_eq!(judge_screen(&mut meta, &footer, 1, at), Some(Activity::Idle));
+        assert!(meta.background);
+        // A braille frame in the title, set just now: working, no verb line needed.
+        meta.title_seen = "⠋ Claude Code".to_string();
+        meta.title_flip_at = at;
+        let at = at + Duration::from_millis(500);
+        assert_eq!(judge_screen(&mut meta, &footer, 1, at), Some(Activity::Working));
+        assert!(meta.background, "the note stays next to working");
+        // A title that keeps flipping (any glyphs): working too.
+        meta.title_seen = "✳ Claude Code".to_string();
+        meta.title_flips = 3;
+        meta.title_flip_at = at;
+        let at = at + Duration::from_millis(500);
+        assert_eq!(judge_screen(&mut meta, &footer, 1, at), Some(Activity::Working));
+        // A waiting prompt still wins over the title spinner.
+        meta.title_seen = "⠙ Claude Code".to_string();
+        meta.title_flip_at = at;
+        let mut ask = footer.clone();
+        ask.extend(["❯ 1. Allow".to_string(), "  2. Deny".to_string()]);
+        let at = at + Duration::from_millis(500);
+        assert_eq!(judge_screen(&mut meta, &ask, 2, at), Some(Activity::Blocked));
+        // A stale braille frame (no title change for STILL_FOR) is evidence no more.
+        meta.title_flips = 0;
+        let at = at + STILL_FOR + Duration::from_millis(100);
+        assert_eq!(judge_screen(&mut meta, &footer, 1, at), Some(Activity::Idle));
+    }
+
+    #[test]
+    fn screen_judge_tells_working_waiting_idle_and_ignores_typing() {
+        let t0 = Instant::now();
+        let mut meta = new_meta("/", &[], Status::new(), 0);
+        meta.started_at = t0;
+        let plain = vec!["> ".to_string()];
+        // The first draw, inside the grace, is not judged.
+        assert_eq!(judge_screen(&mut meta, &plain, 1, t0 + Duration::from_millis(100)), None);
+        // Still past the grace: idle.
+        let at = t0 + SAMPLE_GRACE + STILL_FOR;
+        assert_eq!(judge_screen(&mut meta, &plain, 1, at), Some(Activity::Idle));
+        // The agent changes the screen on its own: working.
+        let at = at + Duration::from_millis(500);
+        assert_eq!(judge_screen(&mut meta, &plain, 2, at), Some(Activity::Working));
+        let at = at + Duration::from_millis(500);
+        assert_eq!(judge_screen(&mut meta, &plain, 3, at), Some(Activity::Working));
+        // It stops: undecided for a moment, then idle.
+        let at = at + MOVING_FOR;
+        assert_eq!(judge_screen(&mut meta, &plain, 3, at), None);
+        let at = at + STILL_FOR;
+        assert_eq!(judge_screen(&mut meta, &plain, 3, at), Some(Activity::Idle));
+        // Typing echo right after input is not work.
+        meta.last_input = Some(at);
+        let at = at + Duration::from_millis(200);
+        assert_eq!(judge_screen(&mut meta, &plain, 4, at), None);
+        // An approval prompt is waiting, even on a still screen.
+        let ask = vec!["Do you want to proceed?".to_string(), "❯ 1. Yes".to_string()];
+        let at = at + STILL_FOR;
+        assert_eq!(judge_screen(&mut meta, &ask, 5, at), Some(Activity::Blocked));
+        let busy = vec!["✻ Working… (esc to interrupt)".to_string()];
+        let at = at + STILL_FOR;
+        assert_eq!(judge_screen(&mut meta, &busy, 5, at), Some(Activity::Working));
+        // A background task with a ticking footer: idle, with the note.
+        let bg = |n: u32| vec!["> ".to_string(), format!("  1 background task · {n}s")];
+        let at = at + Duration::from_millis(500);
+        assert_eq!(judge_screen(&mut meta, &bg(1), 6, at), Some(Activity::Idle));
+        let at = at + Duration::from_millis(500);
+        assert_eq!(judge_screen(&mut meta, &bg(2), 7, at), Some(Activity::Idle));
+        assert!(meta.background);
+        // The permission box wins over the moving screen.
+        let mut ask = bg(3);
+        ask.extend(["❯ 1. Allow".to_string(), "  2. Deny".to_string()]);
+        let at = at + Duration::from_millis(500);
+        assert_eq!(judge_screen(&mut meta, &ask, 8, at), Some(Activity::Blocked));
+        // Auto-mode Claude: only the spinner glyph and elapsed time change,
+        // no "esc to interrupt" anywhere. Working, then idle once done.
+        let spin = |g: &str| vec![format!("{g} Shenaniganing…"), "  Tip: Use /voice for push-to-talk dictation".to_string(), "> ".to_string()];
+        let mut at = at;
+        for (i, g) in ["*", "✶", "✻", "✽", "*"].iter().enumerate() {
+            at += Duration::from_millis(500);
+            assert_eq!(judge_screen(&mut meta, &spin(g), 20 + i as u64, at), Some(Activity::Working), "frame {i}");
+        }
+        // The same frame for a while (a still spinner) is still working.
+        at += STILL_FOR + STILL_FOR;
+        assert_eq!(judge_screen(&mut meta, &spin("*"), 24, at), Some(Activity::Working));
+        // A "Running in the background" line left in the transcript does
+        // not turn a spinning turn into idle (the regression the user hit).
+        let mixed = vec![
+            "⏺ Bash(sleep 10)".to_string(),
+            "  ⎿  Running in the background (↓ to manage)".to_string(),
+            "* Shenaniganing…".to_string(),
+            "> ".to_string(),
+        ];
+        at += Duration::from_millis(500);
+        assert_eq!(judge_screen(&mut meta, &mixed, 25, at), Some(Activity::Working));
+        at += STILL_FOR;
+        assert_eq!(judge_screen(&mut meta, &mixed, 25, at), Some(Activity::Working));
+        let fin = vec!["* Brewed for 8s · done 8:33 AM".to_string(), "> ".to_string()];
+        at += Duration::from_millis(500);
+        judge_screen(&mut meta, &fin, 30, at);
+        at += MOVING_FOR + STILL_FOR;
+        assert_eq!(judge_screen(&mut meta, &fin, 30, at), Some(Activity::Idle));
     }
 
     fn alive(child: &mut std::process::Child) -> bool {
@@ -2045,10 +4179,9 @@ mod tests {
         status.session_id = "old-session".into();
         status.cwd = "/old".into();
         Record {
-            name: "agent".into(),
-            status,
             last_pid: pid,
             start_sec,
+            ..Record::new("agent", status)
         }
     }
 
@@ -2097,5 +4230,36 @@ mod tests {
         let (all, cut) = fit_lines(vec!["a".into(), "b".into()], 1000);
         assert!(!cut);
         assert_eq!(all, vec!["a".to_string(), "b".to_string()]);
+    }
+}
+#[cfg(test)]
+mod turn_tests {
+    use super::turn_end;
+
+    #[test]
+    fn a_turn_ends_confirmed_by_a_hook_or_guessed_from_the_screen() {
+        assert_eq!(turn_end("idle", true, false, false, false), Some("screen"));
+        assert_eq!(turn_end("idle", true, false, false, true), Some("hook"));
+        assert_eq!(turn_end("idle", false, true, false, false), Some("hook"), "a hook completion");
+        assert_eq!(turn_end("idle", false, false, true, false), Some("screen"), "changed and went still");
+        assert_eq!(turn_end("idle", false, false, false, false), None, "the old idle before it started");
+        assert_eq!(turn_end("working", true, false, false, true), None);
+        assert_eq!(turn_end("waiting", true, false, false, false), None);
+        assert_eq!(turn_end("exited", false, false, false, false), Some("exited"));
+    }
+}
+
+#[cfg(test)]
+mod answer_tests {
+    #[test]
+    fn the_selected_option_is_found_above_blank_rows() {
+        let mut lines: Vec<String> = ["❯ count to 3", "│ Do you want to proceed? │", "│ ❯ 1. Yes │", "│   2. No  │", "  Enter to select"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        lines.extend(std::iter::repeat_n(String::new(), 40));
+        let sel = |l: &[String]| crate::agentapi::question(l).and_then(|q| q.selected().map(str::to_string));
+        assert_eq!(sel(&lines).as_deref(), Some("1"));
+        assert_eq!(sel(&["  1. Yes".to_string(), "  2. No".to_string()]), None);
     }
 }

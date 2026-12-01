@@ -1,4 +1,5 @@
-//! Allowlisted hook payloads for Claude Code and Codex.
+//! Allowlisted hook payloads for Claude Code, Codex, and Grok (which
+//! sends Claude-style payloads).
 //!
 //! Only the event name, session id, cwd, notification type, and tool name
 //! are kept. Prompt text and tool input are dropped before the value is
@@ -20,7 +21,7 @@ pub struct Report {
 }
 
 pub fn parse_allowlisted(kind: &str, bytes: &[u8]) -> Option<Report> {
-    if kind != "claude" && kind != "codex" {
+    if !matches!(kind, "claude" | "codex" | "grok") {
         return None;
     }
     if bytes.is_empty() || bytes.len() > MAX_HOOK_BYTES {

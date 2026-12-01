@@ -3,7 +3,7 @@
 //! payload cannot become a second log record.
 //!
 //! The log is capped. When the next record would pass the cap, the current
-//! file moves to `herdd.log.1` (replacing any older one) and a fresh file
+//! file moves to `birdd.log.1` (replacing any older one) and a fresh file
 //! starts, so at most two capped files exist.
 
 use std::fs::{self, File, OpenOptions};
@@ -135,7 +135,7 @@ mod tests {
     #[test]
     fn log_is_capped_and_rotates_once() {
         let dir = std::env::temp_dir().join(format!(
-            "herd-log-{}-{}",
+            "bird-log-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -143,7 +143,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir(&dir).unwrap();
-        let path = dir.join("herdd.log");
+        let path = dir.join("birdd.log");
         let cap = 512;
         let log = Logger::with_cap(&path, cap).unwrap();
         for n in 0..500 {

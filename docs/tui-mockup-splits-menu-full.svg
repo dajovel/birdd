@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="932" height="492" viewBox="0 0 932 492" xml:space="preserve">
+<title>birdd — Split menu (4 panes)</title>
+<!-- Grid: one cell is 9 x 20 px. Column c starts at x = 16 + 9c; row r has its baseline at y = 31 + 20r. -->
+<style>
+text{font-family:Menlo,"SF Mono",Monaco,Consolas,monospace;font-size:15px;fill:#c8c8c8;white-space:pre}
+.fd{fill:#b2b2b2}.dim{fill:#51597d}.teal{fill:#73daca}.blue{fill:#7aa2f7}.yel{fill:#e0af68}
+.grn{fill:#9ece6a}.ex{fill:#713d5f}.dark{fill:#0e0e0e}.red{fill:#ff5370}.org{fill:#ff9e64}
+.pur{fill:#bb9af7}.gry{fill:#5a5a5a}.b{font-weight:bold}
+</style>
+<rect x="0" y="0" width="932" height="492" rx="10" fill="#171717"/>
+<rect x="16" y="16" width="900" height="20" fill="#0e0e0e"/>
+<text x="25" y="31"><tspan class="teal b">birdd</tspan></text>
+<text x="79" y="31"><tspan class="dim">│</tspan></text>
+<rect x="97" y="16" width="135" height="20" fill="#73daca"/>
+<text x="106" y="31"><tspan class="dark b">▸ Agents 7 ◆1</tspan></text>
+<text x="250" y="31"><tspan class="fd">Inbox 3</tspan></text>
+<text x="331" y="31"><tspan class="fd">Commands</tspan></text>
+<text x="421" y="31"><tspan class="fd">Config</tspan></text>
+<text x="556" y="31"><tspan class="dim">split 4/4</tspan></text>
+<text x="763" y="31"><tspan class="dim">daemon </tspan><tspan class="grn">●</tspan><tspan class="fd"> running</tspan></text>
+<rect x="20.5" y="46" width="441" height="180" rx="6" fill="none" stroke="#525252" stroke-width="1"/>
+<rect x="25" y="56" width="432" height="20" fill="#242424"/>
+<text x="25" y="71"><tspan class="blue"> ● </tspan><tspan class="fd">claude-herd</tspan><tspan>  </tspan><tspan class="fd">claude</tspan><tspan class="dim"> · </tspan><tspan class="fd">Opus 5.5</tspan><tspan class="dim"> · </tspan><tspan class="blue">working</tspan></text>
+<text x="34" y="91"><tspan class="grn">● </tspan><tspan class="b">Read</tspan><tspan class="fd">(src/tui/split.rs)</tspan></text>
+<text x="34" y="111"><tspan class="dim">  ⎿  Read 412 lines</tspan></text>
+<text x="34" y="151"><tspan class="grn">● </tspan><tspan class="b">Update</tspan><tspan class="fd">(src/tui/mod.rs)</tspan></text>
+<text x="34" y="171"><tspan class="dim">  ⎿  </tspan><tspan class="grn">+38</tspan><tspan> </tspan><tspan class="red">−6</tspan><tspan class="dim"> lines</tspan></text>
+<text x="34" y="211"><tspan>● Splitting the preview into a pane tree; eac…</tspan></text>
+<rect x="470.5" y="46" width="441" height="180" rx="6" fill="none" stroke="#73daca" stroke-width="1.5"/>
+<rect x="475" y="56" width="432" height="20" fill="#2a3b39"/>
+<text x="475" y="71"><tspan class="yel"> ◆ </tspan><tspan class="b">codex-rating</tspan><tspan>  </tspan><tspan class="fd">codex</tspan><tspan class="dim"> · </tspan><tspan class="fd">gpt-5.5 high</tspan><tspan class="dim"> · </tspan><tspan class="yel">waiting</tspan></text>
+<text x="484" y="91"><tspan class="fd">• </tspan><tspan class="b">Ran </tspan><tspan class="fd">cargo test --test panes</tspan></text>
+<text x="484" y="111"><tspan class="dim">  └ 30 passed</tspan></text>
+<text x="484" y="151"><tspan class="b">Allow this command?</tspan></text>
+<text x="484" y="171"><tspan class="dim">$ git push origin birdd-tui</tspan></text>
+<text x="484" y="191"><tspan class="yel">› 1. </tspan><tspan>Yes, proceed</tspan></text>
+<text x="484" y="211"><tspan>  2. Yes, and don&#x27;t ask again</tspan></text>
+<rect x="20.5" y="246" width="441" height="200" rx="6" fill="none" stroke="#525252" stroke-width="1"/>
+<rect x="25" y="256" width="432" height="20" fill="#242424"/>
+<text x="25" y="271"><tspan class="dim"> ○ </tspan><tspan class="fd">grok-nvim</tspan><tspan>  </tspan><tspan class="fd">grok</tspan><tspan class="dim"> · </tspan><tspan class="fd">Grok 4.7 (high)</tspan><tspan class="dim"> · </tspan><tspan class="dim">idle</tspan></text>
+<text x="34" y="291"><tspan>Updated lua/herd/float.lua: the float now ope…</tspan></text>
+<text x="34" y="311"><tspan>on the agent under the cursor.</tspan></text>
+<text x="34" y="351"><tspan class="gry">╭──────────────────────────────────────╮</tspan></text>
+<text x="34" y="371"><tspan class="gry">│ </tspan><tspan class="teal">❯</tspan><tspan class="gry">                                    │</tspan></text>
+<text x="34" y="391"><tspan class="gry">╰──────────────── Grok 4.7 (high) ─────╯</tspan></text>
+<rect x="470.5" y="246" width="441" height="200" rx="6" fill="none" stroke="#525252" stroke-width="1"/>
+<rect x="475" y="256" width="432" height="20" fill="#242424"/>
+<text x="475" y="271"><tspan class="grn"> ✓ </tspan><tspan class="fd">codex-herd</tspan><tspan>  </tspan><tspan class="fd">codex</tspan><tspan class="dim"> · </tspan><tspan class="fd">gpt-5.5 high</tspan><tspan class="dim"> · </tspan><tspan class="grn">done</tspan></text>
+<text x="484" y="291"><tspan>• Reviewed the split-pane plan.</tspan></text>
+<text x="484" y="311"><tspan class="fd">  Four panes at most keeps each one ≥ 40 cols</tspan></text>
+<text x="484" y="331"><tspan class="fd">  at 160 cols, and ≥ 10 rows at 48 rows.</tspan></text>
+<text x="484" y="371"><tspan class="dim">› Ask Codex to do anything</tspan></text>
+<text x="484" y="411"><tspan class="dim">  gpt-5.5 high · 71% left · ~/herd</tspan></text>
+<rect x="16" y="456" width="900" height="20" fill="#0e0e0e"/>
+<text x="25" y="471"><tspan class="b">Ctrl-] s</tspan><tspan class="dim"> split  </tspan><tspan class="b">Ctrl-] ←↑↓→</tspan><tspan class="dim"> focus  </tspan><tspan class="b">Ctrl-] z</tspan><tspan class="dim"> zoom  </tspan><tspan class="b">Ctrl-] x</tspan><tspan class="dim"> close pane  </tspan><tspan class="b">?</tspan><tspan class="dim"> keys  </tspan></text>
+<text x="844" y="471"><tspan class="b">q</tspan><tspan class="dim"> quit</tspan></text>
+<rect x="502" y="116" width="342" height="200" fill="#000" opacity="0.35" transform="translate(4 4)"/>
+<rect x="502" y="116" width="342" height="200" fill="#242424"/>
+<rect x="506.5" y="126" width="333" height="180" rx="6" fill="none" stroke="#73daca" stroke-width="1.5"/>
+<rect x="520" y="116" width="54" height="20" fill="#73daca"/>
+<text x="520" y="131"><tspan class="dark b"> PANE </tspan></text>
+<text x="529" y="171"><tspan class="gry">→ </tspan><tspan class="gry">Split right</tspan></text>
+<text x="781" y="171"><tspan class="gry">4 max</tspan></text>
+<text x="529" y="191"><tspan class="gry">↓ </tspan><tspan class="gry">Split down</tspan></text>
+<text x="781" y="191"><tspan class="gry">4 max</tspan></text>
+<rect x="511" y="196" width="324" height="20" fill="#383838"/>
+<rect x="511" y="196" width="4.05" height="20" fill="#73daca"/>
+<text x="529" y="211"><tspan class="teal">⇄ </tspan><tspan class=" b">Swap agent…</tspan></text>
+<text x="817" y="211"><tspan class="dim">w</tspan></text>
+<text x="529" y="231"><tspan class="teal">◇ </tspan><tspan>Change model…</tspan></text>
+<text x="817" y="231"><tspan class="dim">m</tspan></text>
+<text x="529" y="251"><tspan class="teal">✕ </tspan><tspan>Close pane</tspan></text>
+<text x="817" y="251"><tspan class="dim">x</tspan></text>
+<text x="529" y="291"><tspan class="dim">4 panes: close one to split</tspan></text>
+</svg>

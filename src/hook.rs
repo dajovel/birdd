@@ -1,6 +1,6 @@
-//! `herd hook`: read one payload, forward allowlisted fields, always exit 0.
+//! `bird hook`: read one payload, forward allowlisted fields, always exit 0.
 //!
-//! This path never starts `herdd` and never prints.
+//! This path never starts `birdd` and never prints.
 
 use crate::ancestry;
 use crate::client;
@@ -39,7 +39,7 @@ pub fn ingest(args: &[String]) {
             return;
         }
     }
-    // Spool only into the real runtime directory. `HERD_SOCKET` names a
+    // Spool only into the real runtime directory. `BIRD_SOCKET` names a
     // socket to try; its parent is never created, chmod'd, or written.
     if let Ok(runtime) = runtime::runtime_dir() {
         let _ = spool::append(&runtime, &report, &chain);
@@ -75,7 +75,7 @@ fn read_payload(args: &[String]) -> Option<Vec<u8>> {
 }
 
 fn socket_path() -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os("HERD_SOCKET") {
+    if let Some(value) = std::env::var_os("BIRD_SOCKET") {
         if !value.is_empty() {
             return Some(PathBuf::from(value));
         }

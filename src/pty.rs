@@ -3,7 +3,7 @@
 //! The child path after `fork` uses only async-signal-safe calls: `setsid`,
 //! `ioctl`, `dup2`, `close`, `chdir`, `execve`, `write`, `_exit`.
 
-use crate::error::{code, HerdError};
+use crate::error::{code, BirdError};
 use std::ffi::CString;
 use std::fs;
 use std::io;
@@ -58,9 +58,9 @@ pub fn build_child_env(
     }
     out.push(("TERM".to_string(), "xterm-256color".to_string()));
     out.push(("COLORTERM".to_string(), "truecolor".to_string()));
-    out.push(("TERM_PROGRAM".to_string(), "herd".to_string()));
-    out.push(("HERD_INSTANCE_ID".to_string(), instance_id.to_string()));
-    out.push(("HERD_SOCKET".to_string(), socket.to_string()));
+    out.push(("TERM_PROGRAM".to_string(), "bird".to_string()));
+    out.push(("BIRD_INSTANCE_ID".to_string(), instance_id.to_string()));
+    out.push(("BIRD_SOCKET".to_string(), socket.to_string()));
     out
 }
 
@@ -72,9 +72,9 @@ pub fn spawn(
     argv: &[String],
     cwd: &Path,
     env_pairs: &[(String, String)],
-) -> Result<Pty, HerdError> {
+) -> Result<Pty, BirdError> {
     if argv.is_empty() || argv.iter().any(|arg| arg.is_empty() || arg.contains('\0')) {
-        return Err(HerdError::new(code::INVALID_REQUEST, "invalid argv"));
+        return Err(BirdError::new(code::INVALID_REQUEST, "invalid argv"));
     }
     let path_env = env_pairs
         .iter()
@@ -82,7 +82,7 @@ pub fn spawn(
         .map(|(_, v)| v.as_str())
         .unwrap_or("/usr/bin:/bin");
     let program = resolve_program(&argv[0], cwd, path_env).ok_or_else(|| {
-        HerdError::new(code::SPAWN_FAILED, "spawn failed: program not found")
+        BirdError::new(code::SPAWN_FAILED, "spawn failed: program not found")
     })?;
 
     let mut master: RawFd = -1;
@@ -103,7 +103,7 @@ pub fn spawn(
         )
     };
     if rc != 0 {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::SPAWN_FAILED,
             "spawn failed: could not allocate a pty",
         ));
@@ -113,17 +113,17 @@ pub fn spawn(
     set_cloexec(master_fd.as_raw_fd());
     set_cloexec(slave_fd.as_raw_fd());
     if let Err(err) = configure_slave(slave_fd.as_raw_fd()) {
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::SPAWN_FAILED,
             format!("spawn failed: {err}"),
         ));
     }
 
     let prog = CString::new(program.as_os_str().as_bytes()).map_err(|_| {
-        HerdError::new(code::SPAWN_FAILED, "spawn failed: program path")
+        BirdError::new(code::SPAWN_FAILED, "spawn failed: program path")
     })?;
     let cwd_c = CString::new(cwd.as_os_str().as_bytes()).map_err(|_| {
-        HerdError::new(code::SPAWN_FAILED, "spawn failed: cwd")
+        BirdError::new(code::SPAWN_FAILED, "spawn failed: cwd")
     })?;
     let argv_c = cstring_list(argv)?;
     let env_c = env_cstrings(env_pairs)?;
@@ -135,7 +135,7 @@ pub fn spawn(
 
     let mut pipes = [0; 2];
     if unsafe { libc::pipe(pipes.as_mut_ptr()) } != 0 {
-        return Err(HerdError::new(code::SPAWN_FAILED, "spawn failed: pipe"));
+        return Err(BirdError::new(code::SPAWN_FAILED, "spawn failed: pipe"));
     }
     set_cloexec(pipes[0]);
     set_cloexec(pipes[1]);
@@ -146,7 +146,7 @@ pub fn spawn(
             libc::close(pipes[0]);
             libc::close(pipes[1]);
         }
-        return Err(HerdError::new(code::SPAWN_FAILED, "spawn failed: fork"));
+        return Err(BirdError::new(code::SPAWN_FAILED, "spawn failed: fork"));
     }
     if pid == 0 {
         // Forked child. Do not allocate, lock, or return into Rust destructors.
@@ -172,7 +172,7 @@ pub fn spawn(
         let mut status = 0;
         unsafe { libc::waitpid(pid, &mut status, 0) };
         let detail = io::Error::from_raw_os_error(errno);
-        return Err(HerdError::new(
+        return Err(BirdError::new(
             code::SPAWN_FAILED,
             format!("spawn failed: {detail}"),
         ));
@@ -183,22 +183,22 @@ pub fn spawn(
     })
 }
 
-fn cstring_list(values: &[String]) -> Result<Vec<CString>, HerdError> {
+fn cstring_list(values: &[String]) -> Result<Vec<CString>, BirdError> {
     values
         .iter()
         .map(|value| {
             CString::new(value.as_str())
-                .map_err(|_| HerdError::new(code::INVALID_REQUEST, "invalid argv"))
+                .map_err(|_| BirdError::new(code::INVALID_REQUEST, "invalid argv"))
         })
         .collect()
 }
 
-fn env_cstrings(pairs: &[(String, String)]) -> Result<Vec<CString>, HerdError> {
+fn env_cstrings(pairs: &[(String, String)]) -> Result<Vec<CString>, BirdError> {
     pairs
         .iter()
         .map(|(key, value)| {
             CString::new(format!("{key}={value}"))
-                .map_err(|_| HerdError::new(code::SPAWN_FAILED, "spawn failed: environment"))
+                .map_err(|_| BirdError::new(code::SPAWN_FAILED, "spawn failed: environment"))
         })
         .collect()
 }
@@ -485,7 +485,7 @@ mod tests {
             ("GHOSTTY_RESOURCES_DIR", "/tmp/g"),
             ("KITTY_WINDOW_ID", "9"),
         ];
-        let env = build_child_env(&parent, "abc", "/tmp/herd.sock");
+        let env = build_child_env(&parent, "abc", "/tmp/bird.sock");
         let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         assert!(keys.contains(&"HOME"));
         assert!(keys.contains(&"PATH"));
@@ -496,14 +496,14 @@ mod tests {
         );
         assert_eq!(
             env.iter().find(|(k, _)| k == "TERM_PROGRAM").map(|(_, v)| v.as_str()),
-            Some("herd")
+            Some("bird")
         );
         assert_eq!(
             env.iter().find(|(k, _)| k == "COLORTERM").map(|(_, v)| v.as_str()),
             Some("truecolor")
         );
-        assert!(env.iter().any(|(k, v)| k == "HERD_INSTANCE_ID" && v == "abc"));
-        assert!(env.iter().any(|(k, v)| k == "HERD_SOCKET" && v == "/tmp/herd.sock"));
+        assert!(env.iter().any(|(k, v)| k == "BIRD_INSTANCE_ID" && v == "abc"));
+        assert!(env.iter().any(|(k, v)| k == "BIRD_SOCKET" && v == "/tmp/bird.sock"));
         assert!(!env.iter().any(|(_, v)| v.contains("secret-session")));
     }
 

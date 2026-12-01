@@ -15,7 +15,7 @@ static GUARD_SEQ: AtomicU64 = AtomicU64::new(0);
 const CANARY: &str = "CANARYHOOKPROMPT";
 
 struct Guard {
-    herd: PathBuf,
+    bird: PathBuf,
     dir: PathBuf,
     config_home: PathBuf,
     data_home: PathBuf,
@@ -34,7 +34,7 @@ impl Guard {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base = std::env::temp_dir().join(format!("herd-m2-{nanos}-{n}"));
+        let base = std::env::temp_dir().join(format!("bird-m2-{nanos}-{n}"));
         let dir = base.join("rt");
         let config_home = base.join("cfg");
         let data_home = base.join("data");
@@ -42,7 +42,7 @@ impl Guard {
         fs::create_dir_all(&config_home).unwrap();
         fs::create_dir_all(&data_home).unwrap();
         Self {
-            herd: PathBuf::from(env!("CARGO_BIN_EXE_herd")),
+            bird: PathBuf::from(env!("CARGO_BIN_EXE_bird")),
             dir,
             config_home,
             data_home,
@@ -50,8 +50,8 @@ impl Guard {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(&self.herd);
-        cmd.env("HERD_RUNTIME_DIR", &self.dir);
+        let mut cmd = Command::new(&self.bird);
+        cmd.env("BIRD_RUNTIME_DIR", &self.dir);
         cmd.env("XDG_CONFIG_HOME", &self.config_home);
         cmd.env("XDG_DATA_HOME", &self.data_home);
         cmd
@@ -73,7 +73,7 @@ impl Drop for Guard {
 }
 
 fn helper() -> &'static str {
-    env!("CARGO_BIN_EXE_herd_m2_helper")
+    env!("CARGO_BIN_EXE_bird_m2_helper")
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -141,7 +141,7 @@ fn wait_hooked(guard: &Guard, name: &str, count: usize) -> String {
     let mut last = String::new();
     while start.elapsed() < Duration::from_secs(5) {
         last = read_text(guard, name);
-        if last.matches("HERD_M2_HOOKED").count() >= count {
+        if last.matches("BIRD_M2_HOOKED").count() >= count {
             return last;
         }
         std::thread::sleep(Duration::from_millis(30));
@@ -190,7 +190,7 @@ fn wait_until(guard: &Guard, name: &str, until: &str) -> Value {
     let output = must(
         guard
             .command()
-            .args(["wait", "--json", name, "--until", until, "--timeout", "10000"])
+            .args(["wait", "--json", name, "--until", until, "--timeout", "10000ms"])
             .output()
             .unwrap(),
     );
@@ -202,10 +202,10 @@ fn user_marks() -> Vec<(PathBuf, bool, Option<SystemTime>)> {
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
         for rel in [
-            ".config/herd",
-            ".config/herd/config.json",
-            ".local/share/herd",
-            ".local/share/herd/state.json",
+            ".config/bird",
+            ".config/bird/config.json",
+            ".local/share/bird",
+            ".local/share/bird/state.json",
         ] {
             paths.push(home.join(rel));
         }
@@ -233,15 +233,15 @@ fn assert_user_untouched(before: &[(PathBuf, bool, Option<SystemTime>)]) {
 fn hooks_drive_done_seen_and_a_restart_drops_the_process() {
     let marks = user_marks();
     let guard = Guard::new();
-    let herd = guard.herd.to_string_lossy().into_owned();
+    let bird = guard.bird.to_string_lossy().into_owned();
     must(
         guard
             .command()
-            .args(["run", "agent", "--", helper(), &herd, "claude"])
+            .args(["run", "agent", "--", helper(), &bird, "claude"])
             .output()
             .unwrap(),
     );
-    wait_screen(&guard, "agent", "HERD_M2_READY");
+    wait_screen(&guard, "agent", "BIRD_M2_READY");
     let before = pane(&guard, "agent");
     assert_eq!(before["lifecycle"], "running");
     assert_eq!(before["activity"], "unknown");
@@ -325,15 +325,15 @@ fn hooks_drive_done_seen_and_a_restart_drops_the_process() {
     assert_ne!(restored["activity"], "done");
     let reread = guard.command().args(["read", "agent"]).output().unwrap();
     assert!(!success(&reread), "screen came back\n{}", explain(&reread));
-    assert!(!text(&reread.stdout).contains("HERD_M2_READY"));
+    assert!(!text(&reread.stdout).contains("BIRD_M2_READY"));
 
-    let state_path = guard.data_home.join("herd").join("state.json");
+    let state_path = guard.data_home.join("bird").join("state.json");
     let state = fs::read_to_string(&state_path).unwrap_or_default();
     assert!(state.contains("agent"), "{state}");
     assert!(!state.contains(CANARY), "{state}");
     assert_eq!(mode_of(&state_path), 0o600);
     assert_eq!(mode_of(state_path.parent().unwrap()), 0o700);
-    let log = fs::read_to_string(guard.dir.join("herdd.log")).unwrap_or_default();
+    let log = fs::read_to_string(guard.dir.join("birdd.log")).unwrap_or_default();
     assert!(!log.contains(CANARY), "{log}");
     let spool = guard.dir.join("hooks.spool");
     if spool.exists() {
@@ -354,7 +354,7 @@ fn hook_spools_when_the_daemon_is_down_and_stays_quiet() {
     assert!(success(&output), "{}", explain(&output));
     assert!(output.stdout.is_empty(), "{}", explain(&output));
     assert!(output.stderr.is_empty(), "{}", explain(&output));
-    assert!(!guard.dir.join("herd.sock").exists());
+    assert!(!guard.dir.join("bird.sock").exists());
     let spool = guard.dir.join("hooks.spool");
     let body = fs::read_to_string(&spool).expect("spool missing");
     assert!(body.contains("UserPromptSubmit"), "{body}");
@@ -365,7 +365,7 @@ fn hook_spools_when_the_daemon_is_down_and_stays_quiet() {
     let status_text = text(&status.stdout);
     assert!(status_text.contains("enabled: false"), "{status_text}");
     assert!(status_text.contains("daemon: stopped"), "{status_text}");
-    assert!(!guard.dir.join("herd.sock").exists());
+    assert!(!guard.dir.join("bird.sock").exists());
     assert_user_untouched(&marks);
 }
 
@@ -416,7 +416,7 @@ fn hooks_install_is_opt_in_and_uses_only_the_fixture() {
     let shown = text(&first.stdout);
     assert!(shown.contains("hook claude"), "{shown}");
     assert!(!shown.contains("sh -c"), "{shown}");
-    assert!(dir.join("settings.json.herd-bak").is_file());
+    assert!(dir.join("settings.json.bird-bak").is_file());
     let installed = fs::read_to_string(dir.join("settings.json")).unwrap();
     assert!(installed.contains("hook claude"), "{installed}");
     assert!(installed.contains("\"keep\""), "{installed}");
@@ -464,7 +464,7 @@ fn send_hook_hist(guard: &Guard, name: &str, body: &str, hooked: usize) {
     let start = Instant::now();
     loop {
         let all = read_history(guard, name);
-        if all.matches("HERD_M2_HOOKED").count() >= hooked {
+        if all.matches("BIRD_M2_HOOKED").count() >= hooked {
             return;
         }
         assert!(start.elapsed() < Duration::from_secs(5), "hook {hooked} not seen\n{all}");
@@ -476,15 +476,15 @@ fn send_hook_hist(guard: &Guard, name: &str, body: &str, hooked: usize) {
 fn seen_id_idle_matches_done_session_end_and_a_fresh_run_starts_clean() {
     let marks = user_marks();
     let guard = Guard::new();
-    let herd = guard.herd.to_string_lossy().into_owned();
+    let bird = guard.bird.to_string_lossy().into_owned();
     must(
         guard
             .command()
-            .args(["run", "agent", "--", helper(), &herd, "claude"])
+            .args(["run", "agent", "--", helper(), &bird, "claude"])
             .output()
             .unwrap(),
     );
-    wait_screen(&guard, "agent", "HERD_M2_READY");
+    wait_screen(&guard, "agent", "BIRD_M2_READY");
     let first_pid = pane(&guard, "agent")["pid"].as_u64().unwrap();
 
     // Turn 1 completes.
@@ -506,7 +506,7 @@ fn seen_id_idle_matches_done_session_end_and_a_fresh_run_starts_clean() {
         guard
             .command()
             .args([
-                "prompt", "--json", "agent", "--wait", "--until", "idle", "--timeout", "10000", "--",
+                "prompt", "--json", "agent", "--wait", "--until", "idle", "--timeout", "10000ms", "--",
                 r#"{"hook_event_name":"Stop","session_id":"sess-a"}"#,
             ])
             .output()
@@ -544,7 +544,7 @@ fn seen_id_idle_matches_done_session_end_and_a_fresh_run_starts_clean() {
     assert_eq!(ended["session_ended"], true, "{ended}");
     let timed = guard
         .command()
-        .args(["wait", "--json", "agent", "--until", "exited", "--timeout", "300"])
+        .args(["wait", "--json", "agent", "--until", "exited", "--timeout", "300ms"])
         .output()
         .unwrap();
     assert!(!success(&timed));
@@ -568,11 +568,11 @@ fn seen_id_idle_matches_done_session_end_and_a_fresh_run_starts_clean() {
     must(
         guard
             .command()
-            .args(["run", "agent", "--", helper(), &herd, "claude"])
+            .args(["run", "agent", "--", helper(), &bird, "claude"])
             .output()
             .unwrap(),
     );
-    wait_screen(&guard, "agent", "HERD_M2_READY");
+    wait_screen(&guard, "agent", "BIRD_M2_READY");
     let fresh = pane(&guard, "agent");
     assert_ne!(fresh["pid"].as_u64().unwrap(), first_pid);
     assert_eq!(fresh["activity"], "unknown", "{fresh}");
@@ -599,7 +599,7 @@ fn hook_spool_ignores_a_crafted_socket_parent() {
     fs::set_permissions(&crafted, fs::Permissions::from_mode(0o755)).unwrap();
     let mut child = guard
         .command()
-        .env("HERD_SOCKET", crafted.join("herd.sock"))
+        .env("BIRD_SOCKET", crafted.join("bird.sock"))
         .args(["hook", "claude"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -626,15 +626,15 @@ fn hook_spool_ignores_a_crafted_socket_parent() {
 fn a_remembered_name_follows_rename_across_restarts() {
     let marks = user_marks();
     let guard = Guard::new();
-    let herd = guard.herd.to_string_lossy().into_owned();
+    let bird = guard.bird.to_string_lossy().into_owned();
     must(
         guard
             .command()
-            .args(["run", "--name", "agent", "--", helper(), &herd, "claude"])
+            .args(["run", "--name", "agent", "--", helper(), &bird, "claude"])
             .output()
             .unwrap(),
     );
-    wait_screen(&guard, "agent", "HERD_M2_READY");
+    wait_screen(&guard, "agent", "BIRD_M2_READY");
     send_hook_hist(&guard, "agent", r#"{"hook_event_name":"SessionStart","session_id":"sess-r","cwd":"/tmp"}"#, 1);
     let live = must(guard.command().args(["rename", "--json", "agent", "worker"]).output().unwrap());
     let live = json_stdout(&live);
@@ -644,7 +644,7 @@ fn a_remembered_name_follows_rename_across_restarts() {
     // A hook from inside the renamed pane reports the new name.
     send_hook_hist(&guard, "worker", r#"{"hook_event_name":"UserPromptSubmit","session_id":"sess-r"}"#, 2);
     assert_eq!(pane(&guard, "worker")["activity"], "working");
-    let state_path = guard.data_home.join("herd").join("state.json");
+    let state_path = guard.data_home.join("bird").join("state.json");
     let state = fs::read_to_string(&state_path).unwrap();
     assert!(state.contains("\"worker\""), "{state}");
     assert!(!state.contains("\"agent\""), "{state}");
