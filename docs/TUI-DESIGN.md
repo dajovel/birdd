@@ -383,7 +383,7 @@ Cancel focused. There is no "don't ask again".
 Up to four agents on screen at once (mockups: `docs/tui-mockup-splits-*.svg`).
 No header and no footer: every row goes to the panes. `birdd` and the
 daemon status lead the top border of the top-left pane
-(`╭─ birdd ● ─ ● name ───╮`); the status line sits at the right end of the
+(`╭─ birdd ● ─ ● name ───╮`; `╭─ birdd ● zoom ─ ...` while zoomed); the status line sits at the right end of the
 bottom border of the pane that owns the bottom-right corner
 (`──── ◆ NAME is waiting  Ctrl-] a jump ── Ctrl-] ? keys ─╯`), whatever
 the layout (1 to 4 panes, or zoomed). Each pane has a
@@ -468,8 +468,18 @@ Why `Ctrl-]`:
 - Escape never leaves an attach, so pressing Escape to get out of a
   dialog inside the agent does what the agent expects.
 
-The leader is configurable (`tui.leader`: `C-]` default, also `C-^`,
-`C-_`); the top bar always names the current one.
+The leader is configurable: `bird config tui.leader C-b` (or the Config
+tab's "attach leader" row). Any Ctrl key works except those that would
+break things, which are refused with the reason: `C-c` (interrupts the
+agent), `C-d` (ends input), `C-h` (Backspace), `C-i` (Tab), `C-j`/`C-m`
+(Enter), `C-[` (Esc), `C-s`/`C-q` (flow control), `C-z` (suspends),
+`C-\` (SIGQUIT), `C-@` (NUL), plain keys, and named keys (Enter, Esc,
+Tab, Space). `C-]` is the default; it may be written `Ctrl-b`, `ctrl+B`,
+or `^B`, and is stored as `C-b`. Every hint shows the configured key: the
+attach top bar, the split view's border status and first-run hint, the
+pane menu, the split key list, notes, and the `?` panel (this document
+writes the default, `Ctrl-]`). The leader pressed twice sends it once; the
+old default is then an ordinary key for the agent.
 
 The host terminal is never switched to an extended keyboard protocol (kitty
 or modifyOtherKeys), so the leader always arrives as the single byte `0x1d`.
@@ -788,7 +798,7 @@ text above:
   forwarded to an attached agent.
 - **New CLI keys**: `bird config sound_events.done|blocked`,
   `notification_events.done|blocked`, `tui.mouse|ascii|motion on|off`,
-  `tui.leader C-]|C-^|C-_`, `tui.attach rendered|passthrough`,
+  `tui.leader C-]|C-b|...` (a Ctrl key), `tui.attach rendered|passthrough`,
   `tui.labels words|shapes`;
   `bird config --json` adds `tui` and `event_switches`. `bird rename --self`
   and the `not_in_pane` error are new; every pane gets `BIRD_PANE`.

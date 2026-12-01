@@ -176,7 +176,7 @@ pub fn tui_object() -> Value {
 /// The `tui` object with defaults filled in, from the raw config value.
 fn tui_from(raw: &Value) -> Value {
     let flag = |k: &str| raw.get(k).and_then(Value::as_bool) == Some(true);
-    let leader = raw.get("leader").and_then(Value::as_str).filter(|l| TUI_LEADERS.contains(l)).unwrap_or("C-]");
+    let leader = raw.get("leader").and_then(Value::as_str).and_then(|l| parse_leader(l).ok()).map(|(name, _)| name).unwrap_or_else(|| "C-]".to_string());
     let attach = raw.get("attach").and_then(Value::as_str).filter(|a| *a == "passthrough").unwrap_or("rendered");
     let labels = raw.get("labels").and_then(Value::as_str).filter(|a| *a == "shapes").unwrap_or("words");
     serde_json::json!({"mouse": flag("mouse"), "ascii": flag("ascii"), "motion": flag("motion"), "leader": leader, "attach": attach, "labels": labels})
@@ -196,18 +196,77 @@ pub fn event_switches() -> Value {
 /// Leaders the app accepts for leaving an attached pane.
 pub const TUI_LEADERS: &[&str] = &["C-]", "C-^", "C-_"];
 
+/// Ctrl keys that would break things as the leader, and why: the leader is
+/// swallowed (pressed twice to send it), so these would stop reaching the
+/// agent or the terminal.
+pub const LEADER_REFUSED: &[(char, &str)] = &[
+    ('c', "Ctrl-C interrupts the agent"),
+    ('d', "Ctrl-D ends input"),
+    ('h', "Ctrl-H is Backspace"),
+    ('i', "Ctrl-I is Tab"),
+    ('j', "Ctrl-J is Enter (newline)"),
+    ('m', "Ctrl-M is Enter"),
+    ('[', "Ctrl-[ is Esc"),
+    ('q', "Ctrl-Q is terminal flow control (resume)"),
+    ('s', "Ctrl-S is terminal flow control (it freezes the screen)"),
+    ('z', "Ctrl-Z suspends"),
+    ('\\', "Ctrl-\\ quits (SIGQUIT)"),
+    ('@', "Ctrl-@ is a NUL byte"),
+];
+
+/// The leader as written (`C-b`, `Ctrl-b`, `ctrl+B`, `^B`, `C-]`) to its
+/// stored name (`C-b`, `C-]`) and its byte. Only a Ctrl key: a letter, or
+/// `]`, `^`, `_`; never one of `LEADER_REFUSED`, a plain key, or a named
+/// key such as Enter, Esc, Tab, or Space.
+pub fn parse_leader(text: &str) -> Result<(String, u8), String> {
+    let t = text.trim();
+    let lower = t.to_ascii_lowercase();
+    let key = ["ctrl-", "ctrl+", "control-", "control+", "c-", "^"].iter().find_map(|p| lower.strip_prefix(p).map(|_| &t[p.len()..]));
+    let Some(key) = key.filter(|k| k.chars().count() == 1) else {
+        return Err(format!("{t:?}: the leader must be a Ctrl key, such as C-] (the default), C-b, or C-a; plain keys, Enter, Esc, Tab, and Space would stop reaching the agent"));
+    };
+    let c = key.chars().next().unwrap().to_ascii_lowercase();
+    if let Some((_, why)) = LEADER_REFUSED.iter().find(|(k, _)| *k == c) {
+        return Err(format!("{t:?}: {why}; pick another Ctrl key, such as C-] (the default), C-b, or C-a"));
+    }
+    match c {
+        'a'..='z' => Ok((format!("C-{c}"), c as u8 - b'a' + 1)),
+        ']' => Ok(("C-]".into(), 0x1d)),
+        '^' => Ok(("C-^".into(), 0x1e)),
+        '_' => Ok(("C-_".into(), 0x1f)),
+        _ => Err(format!("{t:?}: not a Ctrl key; use C- and a letter, ], ^, or _ (C-] is the default)")),
+    }
+}
+
+/// How the leader reads on screen: `Ctrl-]`, `Ctrl-b`.
+pub fn leader_label(byte: u8) -> String {
+    match byte {
+        1..=26 => format!("Ctrl-{}", (b'a' + byte - 1) as char),
+        0x1c => "Ctrl-\\".into(),
+        0x1d => "Ctrl-]".into(),
+        0x1e => "Ctrl-^".into(),
+        0x1f => "Ctrl-_".into(),
+        b => format!("0x{b:02x}"),
+    }
+}
+
 /// Set one key of the `tui` object: mouse, ascii, motion (booleans) or
-/// leader (one of `TUI_LEADERS`).
+/// leader (a Ctrl key: see `parse_leader`; stored by its name).
 pub fn set_tui_key(key: &str, value: Value) -> Result<(), BirdError> {
+    let mut value = value;
+    if key == "leader" {
+        let (name, _) = parse_leader(value.as_str().unwrap_or("")).map_err(|e| BirdError::new(code::INVALID_REQUEST, e))?;
+        value = Value::String(name);
+    }
     let ok = match key {
         "mouse" | "ascii" | "motion" => value.is_boolean(),
-        "leader" => value.as_str().is_some_and(|l| TUI_LEADERS.contains(&l)),
+        "leader" => true,
         "attach" => matches!(value.as_str(), Some("rendered" | "passthrough")),
         "labels" => matches!(value.as_str(), Some("words" | "shapes")),
         _ => false,
     };
     if !ok {
-        return Err(BirdError::new(code::INVALID_REQUEST, "tui keys: mouse|ascii|motion on|off, leader C-]|C-^|C-_, attach rendered|passthrough, labels words|shapes"));
+        return Err(BirdError::new(code::INVALID_REQUEST, "tui keys: mouse|ascii|motion on|off, leader a Ctrl key (C-] default, C-b, C-a, ...), attach rendered|passthrough, labels words|shapes"));
     }
     let dir = config_dir()?;
     let current = config_file().and_then(|path| read_object(&path)).and_then(|v| v.get("tui").cloned());
@@ -687,5 +746,66 @@ mod tests {
         // Refused before anything is written.
         assert!(set_tui_key("labels", serde_json::json!("icons")).is_err());
         assert!(set_tui_key("labels", serde_json::json!(true)).is_err());
+    }
+
+    /// The leader: any safe Ctrl key, written several ways, stored by its
+    /// short name; keys that would break things are refused with a reason.
+    #[test]
+    fn leader_accepts_safe_ctrl_keys_and_refuses_the_rest() {
+        for (input, name, byte) in [
+            ("C-]", "C-]", 0x1du8),
+            ("C-^", "C-^", 0x1e),
+            ("C-_", "C-_", 0x1f),
+            ("C-b", "C-b", 0x02),
+            ("Ctrl-b", "C-b", 0x02),
+            ("ctrl+B", "C-b", 0x02),
+            ("^B", "C-b", 0x02),
+            ("Control-a", "C-a", 0x01),
+            (" C-x ", "C-x", 0x18),
+            ("^]", "C-]", 0x1d),
+        ] {
+            assert_eq!(parse_leader(input), Ok((name.to_string(), byte)), "{input}");
+        }
+        for (input, why) in [
+            ("b", "Ctrl key"),
+            ("]", "Ctrl key"),
+            ("Enter", "Ctrl key"),
+            ("Esc", "Ctrl key"),
+            ("Tab", "Ctrl key"),
+            ("Space", "Ctrl key"),
+            ("", "Ctrl key"),
+            ("C-", "Ctrl key"),
+            ("C-bb", "Ctrl key"),
+            ("C-c", "interrupts"),
+            ("Ctrl-C", "interrupts"),
+            ("^C", "interrupts"),
+            ("C-d", "ends input"),
+            ("C-h", "Backspace"),
+            ("C-i", "Tab"),
+            ("C-j", "Enter"),
+            ("C-m", "Enter"),
+            ("C-[", "Esc"),
+            ("C-s", "flow control"),
+            ("C-q", "flow control"),
+            ("C-z", "suspends"),
+            ("C-\\", "quits"),
+            ("C-@", "NUL"),
+            ("C-1", "not a Ctrl key"),
+            ("C-é", "not a Ctrl key"),
+        ] {
+            let err = parse_leader(input).unwrap_err();
+            assert!(err.contains(why), "{input}: {err}");
+            assert!(err.contains("C-]"), "the error names the default: {err}");
+        }
+        assert_eq!(leader_label(0x1d), "Ctrl-]");
+        assert_eq!(leader_label(0x02), "Ctrl-b");
+        assert_eq!(leader_label(0x01), "Ctrl-a");
+        assert_eq!(leader_label(0x1f), "Ctrl-_");
+        // Default C-]; a stored bad value falls back to it; a good one stays.
+        assert_eq!(tui_from(&Value::Null)["leader"], "C-]");
+        assert_eq!(tui_from(&serde_json::json!({"leader": "C-c"}))["leader"], "C-]");
+        assert_eq!(tui_from(&serde_json::json!({"leader": "Enter"}))["leader"], "C-]");
+        assert_eq!(tui_from(&serde_json::json!({"leader": "C-b"}))["leader"], "C-b");
+        assert_eq!(tui_from(&serde_json::json!({"leader": "C-^"}))["leader"], "C-^");
     }
 }
