@@ -5,10 +5,15 @@
 //! commands the layout:
 //!
 //! - leader `s` (or a right-click with `tui.mouse` on): the pane menu:
-//!   Split right, Split down, Swap agent, Change model, Close pane
+//!   Split right, Split down, Swap agent, Close pane
 //! - leader arrows: move focus; `z`: zoom / unzoom; `x`: close the pane (the
 //!   agent keeps running); `w`: swap agent; `m`: change model (asks first)
 //! - leader `d` / `q`: back to the app; leader leader: one real leader byte
+//!
+//! No header and no footer: `birdd` and the daemon dot sit in the top
+//! border of the top-left pane; the waiting hint, `Ctrl-] ?`, notes, the
+//! first-run hint, and LEADER sit in the bottom border of the pane in the
+//! bottom-right corner. Every row goes to the panes.
 //!
 //! Each pane holds its own attach (write mode, observe when someone else
 //! writes) sized to the pane, so every agent fills its pane. The layout is
@@ -40,7 +45,24 @@ pub const HINT_FILE: &str = "tui-split-hint";
 /// How long the first-run key hint stays in the footer (a key ends it).
 const HINT_FOR: Duration = Duration::from_secs(8);
 /// The first-run footer: every split key, once per install.
+/// Every leader key, shown while the leader waits for its second key.
+pub const LEADER_KEYS: &str = "LEADER: s split · ←↑↓→ focus · z zoom · x close pane · a next waiting · w swap · m model · d back · ? keys";
 pub const FIRST_HINT: &str = "Ctrl-] then s split · ←↑↓→ focus · z zoom · x close · a next waiting · d back · ? all keys";
+
+/// A new leader byte from the settings: a fresh filter for it (a pending
+/// leader of the old key is dropped). True when it changed.
+pub fn sync_leader(filter: &mut LeaderFilter, app: &App) -> bool {
+    if filter.leader == app.opts.leader {
+        return false;
+    }
+    *filter = LeaderFilter::new(app.opts.leader);
+    true
+}
+
+/// The configured leader as it reads (`Ctrl-]` by default, `tui.leader`).
+pub fn lname(app: &App) -> String {
+    attach::leader_name(app.opts.leader)
+}
 const MIN_W: u16 = 16;
 const MIN_H: u16 = 6;
 
@@ -543,11 +565,10 @@ pub enum Act {
 }
 
 /// The pane menu's rows: (glyph, label, key shown, action).
-pub const MENU: [(&str, &str, &str, Act); 5] = [
+pub const MENU: [(&str, &str, &str, Act); 4] = [
     ("→", "Split right", "→", Act::Split(false)),
     ("↓", "Split down", "↓", Act::Split(true)),
     ("⇄", "Swap agent…", "w", Act::Swap),
-    ("◇", "Change model…", "m", Act::Model),
     ("✕", "Close pane", "x", Act::Close),
 ];
 
@@ -662,8 +683,9 @@ impl Workspace {
         Self { layout, conns: HashMap::new(), overlay: None, note: None, pending: false, w, h, drag: None, fresh: Vec::new(), hint: None }
     }
 
+    /// The whole screen: no header, no footer.
     pub fn area(&self) -> Rect {
-        Rect::new(0, super::TOP, self.w, self.h.saturating_sub(super::TOP + 1))
+        Rect::new(0, 0, self.w, self.h)
     }
 
     fn say(&mut self, text: impl Into<String>, error: bool) {
@@ -708,7 +730,7 @@ impl Workspace {
             }
             Act::Focus(d) => {
                 if self.layout.zoom {
-                    self.say("zoomed: Ctrl-] z first to move between panes", false);
+                    self.say(format!("zoomed: {} z first to move between panes", lname(app)), false);
                 } else if self.layout.move_focus(self.area(), d) {
                     self.changed();
                 }
@@ -814,7 +836,6 @@ impl Workspace {
                     Key::Right => Some(Act::Split(false)),
                     Key::Left => None,
                     Key::Char('w') => Some(Act::Swap),
-                    Key::Char('m') => Some(Act::Model),
                     Key::Char('x') => Some(Act::Close),
                     Key::Char('z') => Some(Act::Zoom),
                     Key::Char('q') => return None,
@@ -833,7 +854,7 @@ impl Workspace {
                 }
             }
             Overlay::Keys { mut sel } => {
-                let rows = key_rows("Ctrl-]");
+                let rows = key_rows(&lname(app));
                 match key {
                     Key::Up | Key::Char('k') => sel = sel.saturating_sub(1),
                     Key::Down | Key::Char('j') => sel = (sel + 1).min(rows.len() - 1),
@@ -1066,7 +1087,7 @@ pub fn harness_of(p: &Value) -> String {
 }
 
 fn menu_rect(w: u16, h: u16, at: Option<(u16, u16)>, layout: &Layout, area: Rect) -> Rect {
-    let (mw, mh) = (38u16.min(w), 10u16.min(h));
+    let (mw, mh) = (38u16.min(w), (MENU.len() as u16 + 5).min(h));
     let (x, y) = match at {
         Some((x, y)) => (x + 1, y),
         None => {
@@ -1113,6 +1134,10 @@ pub fn take_mouse(bytes: &[u8]) -> (Vec<u8>, Vec<Mouse>) {
 
 // Drawing -------------------------------------------------------------------
 
+fn segs_width(segs: &[(String, Style)]) -> u16 {
+    segs.iter().map(|(t, _)| crate::width::str_width(t) as u16).sum()
+}
+
 fn put_segs(buf: &mut Buffer, x: u16, y: u16, max: u16, segs: &[(String, Style)]) {
     let mut cx = x;
     let end = x + max;
@@ -1126,23 +1151,37 @@ fn put_segs(buf: &mut Buffer, x: u16, y: u16, max: u16, segs: &[(String, Style)]
     }
 }
 
-pub fn draw_pane(buf: &mut Buffer, r: Rect, name: &str, p: Option<&Value>, conn: Option<&Conn>, focused: bool, _zoom: bool, ascii: bool) {
+pub fn draw_pane(buf: &mut Buffer, r: Rect, name: &str, p: Option<&Value>, conn: Option<&Conn>, focused: bool, zoom: bool, ascii: bool) {
+    draw_pane_lead(buf, r, name, p, conn, focused, zoom, ascii, &[], "Ctrl-]");
+}
+
+/// `draw_pane` with `lead` first in the top border, then one border cell,
+/// then the title: `╭─ birdd ● ─ ● name ───╮` for the top-left pane.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_pane_lead(buf: &mut Buffer, r: Rect, name: &str, p: Option<&Value>, conn: Option<&Conn>, focused: bool, _zoom: bool, ascii: bool, lead: &[(String, Style)], lname: &str) {
     if r.w < 4 || r.h < 4 {
         return;
     }
     let st = p.map(agents::state_of).unwrap_or(theme::State::Unknown);
     draw_frame(buf, r, border_color(st, focused), ascii);
     // The title in the top border: `╭─ ● name ───╮`.
-    let tr = Rect::new(r.x + 2, r.y, r.w.saturating_sub(4), 1);
+    let mut tr = Rect::new(r.x + 2, r.y, r.w.saturating_sub(4), 1);
+    if !lead.is_empty() {
+        put_segs(buf, tr.x, tr.y, tr.w, lead);
+        let skip = (segs_width(lead) + 1).min(tr.w);
+        tr = Rect::new(tr.x + skip, tr.y, tr.w - skip, 1);
+    }
     let observe = conn.is_some_and(|c| c.stream.is_some() && !c.write);
-    let segs = title_line(name, st, p.is_none(), focused, observe, tr.w, ascii);
-    put_segs(buf, tr.x, tr.y, tr.w, &segs);
+    if tr.w >= 6 {
+        let segs = title_line(name, st, p.is_none(), focused, observe, tr.w, ascii);
+        put_segs(buf, tr.x, tr.y, tr.w, &segs);
+    }
     let inner = content(r);
     match conn {
         Some(c) if c.stream.is_some() => super::preview::draw_vt(&c.vt, buf, inner, ascii, false),
         Some(c) => {
             let msg = if st == theme::State::Exited {
-                "exited · Ctrl-] x closes the pane · Ctrl-] m restarts it with a model".to_string()
+                format!("exited · {lname} x closes the pane · {lname} m restarts it with a model")
             } else {
                 c.error.clone().unwrap_or_else(|| "connecting…".into())
             };
@@ -1202,16 +1241,30 @@ impl Workspace {
             buf.put(1, h / 2, &ui::clip("window too small", w as usize), theme::text2(), w);
             return (buf, None);
         }
-        let n = self.layout.count();
-        let note = format!("split {n}/{MAX}{}", if self.layout.zoom { " · zoom" } else { "" });
-        app.draw_tabbar_with(&mut buf, Some(&note));
         let area = self.area();
+        let rects = self.layout.rects(area);
+        // birdd and the daemon dot lead the top-left pane's top border.
+        let (dot, dot_color) = app.daemon_dot(ascii);
+        let mut lead = vec![
+            (" birdd".to_string(), Style::new(theme::FOCUS, theme::SURFACE).bold()),
+            (" ".to_string(), Style::new(theme::TEXT, theme::SURFACE)),
+            (dot, Style::new(dot_color, theme::SURFACE)),
+            (" ".to_string(), Style::new(theme::TEXT, theme::SURFACE)),
+        ];
+        if self.layout.zoom {
+            // Zoomed: the other panes are hidden, so say so after birdd.
+            lead.push(("zoom".to_string(), Style::new(theme::FOCUS, theme::SURFACE)));
+            lead.push((" ".to_string(), Style::new(theme::TEXT, theme::SURFACE)));
+        }
+        let leader = lname(app);
         let mut cursor = None;
-        for (name, r) in self.layout.rects(area) {
+        for (name, r) in &rects {
+            let (name, r) = (name.clone(), *r);
             let focused = name == self.layout.focus;
             let p = app.agents.panes.iter().find(|p| agents::name_of(p) == name);
             let conn = self.conns.get(&name);
-            draw_pane(&mut buf, r, &name, p, conn, focused, self.layout.zoom, ascii);
+            let top_left = r.x == area.x && r.y == area.y;
+            draw_pane_lead(&mut buf, r, &name, p, conn, focused, self.layout.zoom, ascii, if top_left { &lead } else { &[] }, &leader);
             if focused && self.overlay.is_none() && !self.pending {
                 if let Some(c) = conn.filter(|c| c.stream.is_some() && c.write && c.vt.cursor_visible()) {
                     let inner = content(r);
@@ -1222,43 +1275,55 @@ impl Workspace {
                 }
             }
         }
-        // Footer: the leader keys, or the note, or LEADER while pending.
-        let y = h - 1;
-        let lname = "Ctrl-]";
-        if self.pending {
-            buf.fill(Rect::new(0, y, w, 1), theme::bar());
-            let text = " LEADER: s split · ←↑↓→ focus · z zoom · x close pane · a next waiting · w swap · m model · d back · ? keys";
-            buf.put(0, y, &ui::clip(text, w as usize), Style::new(theme::WAITING, theme::BAR).bold(), w);
-        } else if let Some((t, err, _)) = &self.note {
-            buf.fill(Rect::new(0, y, w, 1), theme::bar());
-            let st = if *err { Style::new(theme::ERROR, theme::BAR).bold() } else { theme::bar() };
-            buf.put(1, y, &ui::clip(t, w as usize - 2), st, w - 2);
-        } else if self.hint.is_some() {
-            // First run: every split key, once.
-            buf.fill(Rect::new(0, y, w, 1), theme::bar());
-            buf.put(1, y, &ui::clip(FIRST_HINT, w as usize - 2), theme::bar(), w - 2);
-        } else {
-            // Only the key list's key; the list itself has every binding.
-            ui::footer(&mut buf, y, &[(&format!("{lname} ?"), "keys")], &[]);
-            // While a pane waits: which one, and the key that jumps there.
-            let waiting = |n: &str| waiting_on(app, n);
-            if let Some(n) = next_waiting(&self.layout.leaves(), &self.layout.focus, &waiting) {
-                let g = theme::State::Waiting.glyph(ascii);
-                let text = format!("{g} {n} is waiting  ");
-                let (key, word) = (format!("{lname} a"), " jump");
-                let need = crate::width::str_width(&text) + crate::width::str_width(&key) + word.len() + 1;
-                if (w as usize) > need + 16 {
-                    let mut x = w - need as u16;
-                    x += buf.put(x, y, &text, Style::new(theme::WAITING, theme::BAR), w - x);
-                    x += buf.put(x, y, &key, theme::bar_key(), w - x);
-                    buf.put(x, y, word, theme::bar_dim(), w - x);
-                }
-            }
+        // The status (keys, waiting hint, notes, LEADER) in the bottom
+        // border of the pane that owns the bottom-right corner.
+        if let Some((name, r)) = rects.iter().find(|(_, r)| r.right() == area.right() && r.bottom() == area.bottom()) {
+            let p = app.agents.panes.iter().find(|p| agents::name_of(p) == *name);
+            let st = p.map(agents::state_of).unwrap_or(theme::State::Unknown);
+            let edge = Style::new(border_color(st, *name == self.layout.focus), theme::SURFACE);
+            self.draw_status(&mut buf, app, *r, edge, ascii);
         }
         if let Some(ov) = &self.overlay {
             cursor = self.draw_overlay(&mut buf, app, ov, ascii);
         }
         (buf, cursor)
+    }
+
+    /// The bottom border of the bottom-right pane: LEADER while the leader
+    /// is pending, else a note, else the first-run hint, else only
+    /// `Ctrl-] ? keys` (no waiting hint: the amber borders show which panes
+    /// wait). Right-aligned, ending in `─╯`. The keys stay inside this
+    /// pane's border; LEADER, a note, or the first-run hint may run left
+    /// along the bottom row so it can be read whole.
+    fn draw_status(&self, buf: &mut Buffer, app: &App, r: Rect, _edge: Style, _ascii: bool) {
+        if r.w < 6 || r.h < 2 {
+            return;
+        }
+        let st = |c: Color| Style::new(c, theme::SURFACE);
+        let y = r.bottom() - 1;
+        let end = r.right() - 2;
+        let own = r.w - 4;
+        let wide = end.saturating_sub(2);
+        let lname = lname(app);
+        let lname = lname.as_str();
+        let (segs, room): (Vec<(String, Style)>, u16) = if self.pending {
+            (vec![(format!(" {LEADER_KEYS} "), st(theme::WAITING).bold())], wide)
+        } else if let Some((t, err, _)) = &self.note {
+            (vec![(format!(" {t} "), if *err { st(theme::ERROR).bold() } else { st(theme::TEXT) })], wide)
+        } else if self.hint.is_some() {
+            (vec![(format!(" {} ", FIRST_HINT.replace("Ctrl-]", lname)), st(theme::TEXT2))], wide)
+        } else {
+            // Only the key list's key: the amber borders show which panes
+            // wait, and leader a jumps to the next one.
+            let keys = vec![(format!(" {lname} ?"), st(theme::TEXT).bold()), (" keys ".to_string(), st(theme::DIM))];
+            let fits = segs_width(&keys) <= own;
+            (if fits { keys } else { Vec::new() }, own)
+        };
+        if segs.is_empty() || room == 0 {
+            return;
+        }
+        let tw = segs_width(&segs).min(room);
+        put_segs(buf, end - tw, y, tw, &segs);
     }
 
     fn draw_overlay(&self, buf: &mut Buffer, app: &App, ov: &Overlay, ascii: bool) -> Option<(u16, u16)> {
@@ -1272,22 +1337,22 @@ impl Workspace {
                     let y = inner.y + 1 + i as u16;
                     let grey = full && i < 2;
                     let fg = if grey { theme::BORDER } else { theme::TEXT };
-                    let glyph = if ascii { ["->", "v ", "<>", "* ", "x "][i] } else { g };
+                    let glyph = if ascii { ["->", "v ", "<>", "x "][i] } else { g };
                     buf.put(inner.x + 1, y, glyph, d(if grey { theme::BORDER } else { theme::FOCUS }), 2);
                     buf.put(inner.x + 3, y, label, d(fg), inner.w.saturating_sub(10));
-                    let right = if grey { format!("{MAX} max") } else if ascii { ["right", "down", "w", "m", "x"][i].to_string() } else { key.to_string() };
+                    let right = if grey { format!("{MAX} max") } else if ascii { ["right", "down", "w", "x"][i].to_string() } else { key.to_string() };
                     let rw = crate::width::str_width(&right) as u16;
                     buf.put(inner.right().saturating_sub(rw), y, &right, d(if grey { theme::BORDER } else { theme::DIM }), rw);
                     if i == *sel {
                         sel_row(buf, inner.x - 1, y, inner.w + 2, ascii);
                     }
                 }
-                let hint = if full { format!("{MAX} panes: close one to split") } else { "right-click a pane, or Ctrl-] s".to_string() };
-                buf.put(inner.x + 1, inner.y + 7, &ui::clip(&hint, inner.w as usize - 1), d(theme::DIM), inner.w - 1);
+                let hint = if full { format!("{MAX} panes: close one to split") } else { format!("right-click a pane, or {} s", lname(app)) };
+                buf.put(inner.x + 1, inner.y + MENU.len() as u16 + 2, &ui::clip(&hint, inner.w as usize - 1), d(theme::DIM), inner.w - 1);
                 None
             }
             Overlay::Keys { sel } => {
-                let rows = key_rows("Ctrl-]");
+                let rows = key_rows(&lname(app));
                 let dw = 60u16.min(w.saturating_sub(4));
                 let r = dialog(buf, dw, rows.len() as u16 + 6, "KEYS  split panes", ascii);
                 for (i, (k, about, act)) in rows.iter().enumerate() {
@@ -1305,13 +1370,20 @@ impl Workspace {
             }
             Overlay::Picker(p) => {
                 let dw = 76u16.min(w.saturating_sub(4));
-                let list_h = p.list.len().clamp(1, 6) as u16;
+                // Fit the window: the list shrinks first (it scrolls to the
+                // selection), then the gaps and the hint go, so the fields
+                // and the buttons always show.
+                let avail = h.saturating_sub(2);
+                let most = p.list.len().clamp(1, 6) as u16;
+                let roomy = avail >= 16;
+                let list_h = if roomy { avail.saturating_sub(15).clamp(1, most) } else { avail.saturating_sub(12).clamp(1, most) };
+                let gap = u16::from(roomy);
                 let title = match p.purpose {
                     Purpose::Split(false) => "NEW PANE  split right",
                     Purpose::Split(true) => "NEW PANE  split down",
                     Purpose::Swap => "SWAP AGENT",
                 };
-                let r = dialog(buf, dw, list_h + 15, title, ascii);
+                let r = dialog(buf, dw, list_h + 12 + 3 * gap, title, ascii);
                 let mut y = r.y + 1;
                 buf.put(r.x + 1, y, "Show an agent", d(theme::FOCUS).bold(), 14);
                 buf.put(r.x + 15, y, " that is not on screen yet", d(theme::DIM), r.w.saturating_sub(15));
@@ -1335,7 +1407,7 @@ impl Workspace {
                         sel_row(buf, r.x - 1, yy, r.w + 2, ascii);
                     }
                 }
-                y += list_h + 1;
+                y += list_h + gap;
                 let l = theme::lines(ascii);
                 for x in r.x - 1..r.right() + 1 {
                     buf.set(x, y, l.h, d(theme::BORDER));
@@ -1378,18 +1450,26 @@ impl Workspace {
                     }
                     buf.put(fx + fw + 2, yy, &ui::clip(about, r.w.saturating_sub(fw + 12) as usize), d(theme::DIM), r.w.saturating_sub(fw + 12));
                 }
-                y += 5;
+                y += 4 + gap;
                 let bx = r.x + 1;
                 let ow = ui::button(buf, bx, y, "Open in pane", p.focus == 5);
                 ui::button(buf, bx + ow + 3, y, "Cancel", p.focus == 6);
-                let hint = if ascii { "up/down pick | Tab next field | Enter open | Esc close" } else { "↑↓ pick · Tab next field · Enter open · Esc close" };
-                buf.put(r.x + 1, r.bottom() - 1, hint, d(theme::DIM), r.w - 1);
+                if roomy {
+                    let hint = if ascii { "up/down pick | Tab next field | Enter open | Esc close" } else { "↑↓ pick · Tab next field · Enter open · Esc close" };
+                    buf.put(r.x + 1, r.bottom() - 1, hint, d(theme::DIM), r.w - 1);
+                }
                 cursor
             }
             Overlay::Model(m) => {
                 let dw = 66u16.min(w.saturating_sub(4));
                 let n = m.options.len();
-                let dh = n as u16 + if m.confirm { 13 + m.waiting as u16 } else { 8 };
+                // Fit the window: the choices scroll so the selected one
+                // (and the confirm buttons) always show.
+                let rows = n + 1;
+                let extra = if m.confirm { 12 + m.waiting as usize } else { 7 };
+                let shown = rows.min((h.saturating_sub(2) as usize).saturating_sub(extra).max(1));
+                let top = m.sel.saturating_sub(shown - 1).min(rows - shown);
+                let dh = (shown + extra) as u16;
                 let r = dialog(buf, dw, dh, &format!("CHANGE MODEL  {}", m.name), ascii);
                 let mut y = r.y + 1;
                 let cur = m.current.clone().unwrap_or_else(|| "(the agent's default)".into());
@@ -1397,8 +1477,8 @@ impl Workspace {
                 y += 1;
                 buf.put(r.x + 1, y, "New", d(theme::TEXT2), 4);
                 let mut cursor = None;
-                for i in 0..=n {
-                    let yy = y + i as u16;
+                for i in top..top + shown {
+                    let yy = y + (i - top) as u16;
                     let on = i == m.sel;
                     let dot = if on { if ascii { "(*)" } else { "●" } } else if ascii { "( )" } else { "○" };
                     buf.put(r.x + 7, yy, dot, d(if on { theme::FOCUS } else { theme::DIM }), 3);
@@ -1416,7 +1496,7 @@ impl Workspace {
                         sel_row(buf, r.x + 6, yy, 36, ascii);
                     }
                 }
-                y += n as u16 + 2;
+                y += shown as u16 + 1;
                 if m.confirm {
                     let model = m.chosen().unwrap_or_default();
                     put_segs(buf, r.x + 1, y, r.w - 1, &[((if ascii { "! " } else { "⚠ " }).into(), d(theme::WAITING)), (format!("This restarts {} with --model {model}.", m.name), d(theme::WAITING))]);
@@ -1479,6 +1559,10 @@ pub fn run(app: &mut App, rx: &Receiver<data::Msg>, wake: i32, layout: Layout, m
         while let Ok(msg) = rx.try_recv() {
             app.on_msg(msg);
             dirty = true;
+        }
+        // tui.leader changed while open: the keys follow the hints.
+        if sync_leader(&mut filter, app) {
+            ws.pending = false;
         }
         let (nw, nh) = term::size();
         if term::WINCH.swap(false, Ordering::SeqCst) || (nw, nh) != (ws.w, ws.h) {
@@ -1547,7 +1631,7 @@ pub fn run(app: &mut App, rx: &Receiver<data::Msg>, wake: i32, layout: Layout, m
             last = Instant::now();
         }
         let mut timeout = if dirty { (33u128.saturating_sub(since.as_millis())) as i32 + 1 } else { 500 };
-        if dec.pending() {
+        if dec.pending() || filter.partial() {
             timeout = timeout.min(25);
         }
         let names: Vec<String> = ws.conns.keys().cloned().collect();
@@ -1564,6 +1648,12 @@ pub fn run(app: &mut App, rx: &Receiver<data::Msg>, wake: i32, layout: Layout, m
                 continue;
             }
             break End::Quit;
+        }
+        // Leader then a lone Escape: nothing followed it, so it does nothing.
+        if rc == 0 && !filter.flush().is_empty() {
+            ws.pending = false;
+            ws.say(format!("{} ? shows the split keys", lname(app)), false);
+            dirty = true;
         }
         if rc == 0 && dec.pending() {
             if let Some(k) = dec.flush() {
@@ -1637,7 +1727,7 @@ pub fn run(app: &mut App, rx: &Receiver<data::Msg>, wake: i32, layout: Layout, m
                     }
                     Leader::Help => out = ws.act(app, Act::Keys),
                     Leader::Pending => ws.pending = true,
-                    Leader::Unknown => ws.say("Ctrl-] ? shows the split keys", false),
+                    Leader::Unknown => ws.say(format!("{} ? shows the split keys", lname(app)), false),
                     Leader::Cmd(c) => {
                         let a = match c {
                             Cmd::Menu => Act::Menu,
@@ -1960,6 +2050,328 @@ mod tests {
     #[test]
     fn content_is_inside_the_border_and_the_title_bar() {
         assert_eq!(content(Rect::new(0, 1, 50, 21)), Rect::new(1, 2, 48, 19));
+    }
+
+    /// Layouts as the user builds them, with the pane that owns the
+    /// bottom-right corner: 1, 2 side by side, 2 stacked, 3 (both ways), 4.
+    fn corner_layouts() -> Vec<(&'static str, Layout, &'static str)> {
+        let mut out = vec![("1", Layout::single("a"), "a")];
+        for (kind, l) in layouts() {
+            let br = match kind {
+                "2 side" | "2 stacked" => "b",
+                "3" => "c",
+                _ => "d",
+            };
+            out.push((kind, l, br));
+        }
+        // a over b, then a split right: (a | c) over b; b owns the corner.
+        let mut three = Layout::single("a");
+        three.split(true, "b").unwrap();
+        three.focus = "a".into();
+        three.split(false, "c").unwrap();
+        out.push(("3 wide bottom", three, "b"));
+        out
+    }
+
+    fn ws_app(l: Layout, w: u16, h: u16, waiting: &[&str]) -> (Workspace, App) {
+        let mut app = App::new(w, h);
+        app.agents.up = true;
+        app.agents.loaded = true;
+        let panes = l
+            .leaves()
+            .iter()
+            .map(|n| json!({"name": n, "id": n, "lifecycle": "running", "activity": if waiting.contains(&n.as_str()) { "blocked" } else { "idle" }, "cwd": "/tmp"}))
+            .collect();
+        app.agents.set(Some(panes), vec![]);
+        (Workspace::new(l, w, h), app)
+    }
+
+    /// No header and no footer: the panes cover every row; birdd and the
+    /// daemon dot lead the top-left pane's top border, and `Ctrl-] ?` ends
+    /// the bottom border of the pane in the bottom-right corner, for 1, 2,
+    /// 3, and 4 panes.
+    #[test]
+    fn birdd_and_the_keys_sit_in_the_corner_pane_borders() {
+        for (w, h) in [(120u16, 40u16), (166, 46), (244, 86)] {
+            for (kind, l, br) in corner_layouts() {
+                let at = format!("{kind} at {w}x{h}");
+                let (ws, app) = ws_app(l, w, h, &[]);
+                let (buf, _) = ws.draw(&app, false);
+                let rects = ws.layout.rects(ws.area());
+                assert_eq!(ws.area(), Rect::new(0, 0, w, h), "{at}");
+                assert_eq!(rects.iter().map(|(_, r)| r.y).min(), Some(0), "{at}: no header rows");
+                assert_eq!(rects.iter().map(|(_, r)| r.bottom()).max(), Some(h), "{at}: no footer row");
+                let top = buf.row_text(0);
+                assert!(top.starts_with("╭─ birdd ● ─ ○ a "), "{at}: {top:?}");
+                assert_eq!(buf.get(3, 0).unwrap().style.fg, theme::FOCUS, "{at}: teal birdd");
+                assert!(buf.get(3, 0).unwrap().style.bold, "{at}");
+                assert_eq!((buf.get(9, 0).unwrap().ch.to_string(), buf.get(9, 0).unwrap().style.fg), app.daemon_dot(false), "{at}: the daemon dot");
+                assert_eq!(top.matches("birdd").count(), 1, "{at}");
+                for y in 0..h {
+                    assert!(!buf.row_text(y).contains("split "), "{at}: no split N/N on row {y}");
+                }
+                let (_, r) = rects.iter().find(|(n, _)| n == br).unwrap();
+                assert_eq!((r.right(), r.bottom()), (w, h), "{at}: {br} owns the corner");
+                let bottom = buf.row_text(h - 1);
+                assert!(bottom.ends_with(" Ctrl-] ? keys ─╯"), "{at}: {bottom:?}");
+                let kx = bottom.chars().count() - " Ctrl-] ? keys ─╯".chars().count();
+                assert!(kx as u16 > r.x, "{at}: inside {br}'s border");
+                assert_eq!(bottom.matches("Ctrl-] ?").count(), 1, "{at}");
+                // Every other pane keeps a plain bottom border.
+                for (n, o) in &rects {
+                    if n != br {
+                        let line: String = (o.x + 1..o.right() - 1).map(|x| buf.get(x, o.bottom() - 1).unwrap().ch).collect();
+                        assert!(line.chars().all(|c| c == '─'), "{at}: {n}: {line:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The panes get the four rows the header and footer had: an agent in
+    /// one pane, or in a 2x2 grid, is four rows (two per pane) taller.
+    #[test]
+    fn panes_gain_the_four_header_and_footer_rows() {
+        let grid = layouts().pop().unwrap().1;
+        let inner = |l: &Layout, area: Rect| -> Vec<(u16, u16)> { l.rects(area).iter().map(|(_, r)| content(*r)).map(|c| (c.w, c.h)).collect() };
+        for (w, h, one, four) in [(166u16, 46u16, (164, 44), (81, 21)), (244, 86, (242, 84), (120, 41))] {
+            let ws = Workspace::new(Layout::single("a"), w, h);
+            let old = Rect::new(0, 3, w, h - 4);
+            assert_eq!(inner(&ws.layout, ws.area()), vec![one]);
+            assert_eq!(inner(&ws.layout, old), vec![(one.0, one.1 - 4)]);
+            let ws = Workspace::new(grid.clone(), w, h);
+            assert_eq!(inner(&ws.layout, ws.area()), vec![four; 4], "{w}x{h}");
+            let rows: u16 = ws.layout.rects(ws.area()).iter().filter(|(_, r)| r.x == 0).map(|(_, r)| content(*r).h).sum();
+            let was: u16 = ws.layout.rects(old).iter().filter(|(_, r)| r.x == 0).map(|(_, r)| content(*r).h).sum();
+            assert_eq!(rows, was + 4, "{w}x{h}");
+        }
+    }
+
+    /// The waiting hint, a note, the first-run hint, and LEADER all show in
+    /// the bottom-right pane's bottom border; never in a row of their own.
+    #[test]
+    fn keys_notes_and_leader_are_in_the_border_and_no_waiting_hint() {
+        let grid = layouts().pop().unwrap().1;
+        // No waiting hint in the border, with 0, 1, or 2 panes waiting
+        // (and the focused one waiting); waiting panes keep amber borders.
+        for waiting in [&[][..], &["b"], &["b", "c"], &["a", "d"]] {
+            let (ws, app) = ws_app(grid.clone(), 166, 46, waiting);
+            let (buf, _) = ws.draw(&app, false);
+            let screen: Vec<String> = (0..46).map(|y| buf.row_text(y)).collect();
+            let bottom = &screen[45];
+            assert!(bottom.starts_with("╰") && bottom.ends_with("─ Ctrl-] ? keys ─╯"), "{waiting:?}: {bottom:?}");
+            assert_eq!(bottom.matches("Ctrl-]").count(), 1, "{bottom:?}");
+            assert!(!screen.iter().any(|l| l.contains("is waiting") || l.contains("jump") || l.contains('◆') && !l.contains("╭")), "{waiting:?}: {screen:#?}");
+            for (n, r) in ws.layout.rects(ws.area()) {
+                let fg = buf.get(r.x, r.y + 1).unwrap().style.fg;
+                assert_eq!(fg == theme::WAITING, waiting.contains(&n.as_str()), "{waiting:?}: {n}'s border");
+            }
+        }
+        let (mut ws, app) = ws_app(grid, 166, 46, &["b"]);
+        let last = |ws: &Workspace| ws.draw(&app, false).0.row_text(45);
+        // A note takes the place of the keys, then goes.
+        ws.say("no pane is waiting", false);
+        let row = last(&ws);
+        assert!(row.ends_with(" no pane is waiting ─╯") && !row.contains("keys"), "{row:?}");
+        ws.say("4 panes at most: close one to split", true);
+        let (buf, _) = ws.draw(&app, false);
+        let row = buf.row_text(45);
+        let x = row.find("4 panes").map(|b| row[..b].chars().count()).unwrap() as u16;
+        assert_eq!(buf.get(x, 45).unwrap().style.fg, theme::ERROR, "{row:?}");
+        ws.note = None;
+        // The first-run hint, whole, even though it is wider than the pane.
+        ws.hint = Some(Instant::now());
+        let row = last(&ws);
+        assert!(row.ends_with(&format!(" {FIRST_HINT} ─╯")), "{row:?}");
+        assert!(row.starts_with("╰"), "{row:?}");
+        ws.hint = None;
+        // LEADER while pending, in amber.
+        ws.pending = true;
+        let row = last(&ws);
+        assert!(row.contains("LEADER: s split") && row.ends_with("? keys ─╯"), "{row:?}");
+        ws.pending = false;
+        // Narrow, with a pane waiting: still only the keys.
+        let (ws, app) = ws_app(layouts().pop().unwrap().1, 80, 24, &["b"]);
+        let row = ws.draw(&app, false).0.row_text(23);
+        assert!(row.ends_with("─ Ctrl-] ? keys ─╯") && !row.contains("waiting"), "{row:?}");
+        // One pane: birdd and the keys on the same pane.
+        let (ws, app) = ws_app(Layout::single("a"), 120, 40, &[]);
+        let (buf, _) = ws.draw(&app, false);
+        assert!(buf.row_text(0).starts_with("╭─ birdd ● ─ ○ a ") && buf.row_text(39).ends_with(" Ctrl-] ? keys ─╯"));
+        // ASCII: the same words, plain lines.
+        let (ws, app) = ws_app(layouts().pop().unwrap().1, 166, 46, &["b"]);
+        let (buf, _) = ws.draw(&app, true);
+        assert!(buf.row_text(0).starts_with("+- birdd * - o a "), "{}", buf.row_text(0));
+        assert!(buf.row_text(45).ends_with("- Ctrl-] ? keys -+") && !buf.row_text(45).contains('!'), "{}", buf.row_text(45));
+    }
+
+    /// The pane menu: Split right, Split down, Swap agent, Close pane; no
+    /// Change model, and m in the menu does nothing (Ctrl-] m still works).
+    #[test]
+    fn pane_menu_has_no_change_model_and_no_m() {
+        assert_eq!(MENU.iter().map(|m| m.1).collect::<Vec<_>>(), vec!["Split right", "Split down", "Swap agent…", "Close pane"]);
+        assert!(!MENU.iter().any(|m| m.2 == "m" || matches!(m.3, Act::Model)));
+        let (mut ws, mut app) = ws_app(Layout::single("a"), 120, 40, &[]);
+        ws.overlay = Some(Overlay::Menu { sel: 0, at: None });
+        let (buf, _) = ws.draw(&app, false);
+        let screen: Vec<String> = (0..40).map(|y| buf.row_text(y)).collect();
+        assert!(!screen.iter().any(|l| l.contains("Change model")), "{screen:#?}");
+        let top = screen.iter().position(|l| l.contains("PANE")).unwrap();
+        for (i, label) in ["Split right", "Split down", "Swap agent", "Close pane"].iter().enumerate() {
+            assert!(screen[top + 2 + i].contains(label), "{screen:#?}");
+        }
+        assert!(screen[top + 7].contains("right-click a pane"), "the hint is inside the box: {screen:#?}");
+        assert!(screen[top + 8].contains('╰'), "{screen:#?}");
+        ws.overlay_key(&mut app, Key::Char('m'));
+        assert!(matches!(ws.overlay, Some(Overlay::Menu { .. })), "m does nothing in the menu");
+        // The leader's m (Ctrl-] m) is still listed.
+        assert!(key_rows("Ctrl-]").iter().any(|(k, _, a)| k == "Ctrl-] m" && matches!(a, Some(Act::Model))));
+    }
+
+    /// Every split hint shows the configured leader: the border's keys and
+    /// waiting hint, notes, the first-run hint, the menu's hint, the key
+    /// list, and an exited pane's note; Ctrl-] shows nowhere.
+    #[test]
+    fn every_split_hint_shows_the_configured_leader() {
+        let grid = layouts().pop().unwrap().1;
+        let (mut ws, mut app) = ws_app(grid, 166, 46, &["b"]);
+        let screen = |ws: &Workspace, app: &App| -> String { let (buf, _) = ws.draw(app, false); (0..46).map(|y| buf.row_text(y)).collect::<Vec<_>>().join("\n") };
+        // Default: Ctrl-].
+        assert!(screen(&ws, &app).lines().last().unwrap().ends_with("─ Ctrl-] ? keys ─╯"));
+        app.opts.leader = 0x02;
+        let s = screen(&ws, &app);
+        assert!(s.lines().last().unwrap().ends_with("─ Ctrl-b ? keys ─╯") && !s.contains("jump"), "{s}");
+        ws.hint = Some(Instant::now());
+        let s = screen(&ws, &app);
+        assert!(s.contains("Ctrl-b then s split") && !s.contains("Ctrl-]"), "{s}");
+        ws.hint = None;
+        // The menu's hint (three panes: splitting is still allowed).
+        let full = std::mem::replace(&mut ws.layout, layouts()[2].1.clone());
+        ws.overlay = Some(Overlay::Menu { sel: 0, at: None });
+        let s = screen(&ws, &app);
+        ws.layout = full;
+        assert!(s.contains("right-click a pane, or Ctrl-b s") && !s.contains("Ctrl-]"), "{s}");
+        ws.overlay = Some(Overlay::Keys { sel: 0 });
+        let s = screen(&ws, &app);
+        for k in ["Ctrl-b s", "Ctrl-b z", "Ctrl-b x", "Ctrl-b a", "Ctrl-b m", "Ctrl-b d", "Ctrl-b Ctrl-b"] {
+            assert!(s.contains(k), "{k}: {s}");
+        }
+        assert!(!s.contains("Ctrl-]"), "{s}");
+        ws.overlay = None;
+        // Notes made from keys.
+        ws.layout.zoom = true;
+        ws.act(&app, Act::Focus(Arrow::Left));
+        assert!(screen(&ws, &app).contains("zoomed: Ctrl-b z first"), "{}", screen(&ws, &app));
+        ws.layout.zoom = false;
+        ws.note = None;
+        // An exited pane says how to close or restart it with this leader.
+        let mut buf = Buffer::new(80, 10, theme::base());
+        let p = json!({"name": "a", "lifecycle": "exited", "activity": "idle"});
+        let c = Conn { stream: None, vt: Vt::new(10, 4), write: true, error: None, asked: (10, 4), retry: Instant::now() };
+        draw_pane_lead(&mut buf, Rect::new(0, 0, 80, 10), "a", Some(&p), Some(&c), false, false, false, &[], "Ctrl-b");
+        assert!(buf.row_text(1).contains("Ctrl-b x closes the pane · Ctrl-b m restarts"), "{}", buf.row_text(1));
+    }
+
+    /// Zoomed, a small `zoom` marker follows birdd and the dot in the
+    /// top-left border (the header that said so is gone); not otherwise.
+    #[test]
+    fn zoom_marker_follows_birdd() {
+        let grid = layouts().pop().unwrap().1;
+        let (mut ws, app) = ws_app(grid, 166, 46, &[]);
+        let top = |ws: &Workspace| ws.draw(&app, false).0.row_text(0);
+        assert!(!top(&ws).contains("zoom"), "{}", top(&ws));
+        ws.layout.focus = "d".into();
+        ws.act(&app, Act::Zoom);
+        assert!(ws.layout.zoom);
+        let row = top(&ws);
+        assert!(row.starts_with("╭─ birdd ● zoom ─ ○ d "), "{row:?}");
+        let (buf, _) = ws.draw(&app, false);
+        assert_eq!(buf.get(11, 0).unwrap().style.fg, theme::FOCUS, "teal marker");
+        assert!(buf.row_text(45).ends_with(" Ctrl-] ? keys ─╯"), "one pane: the keys in its border");
+        ws.act(&app, Act::Zoom);
+        assert!(!top(&ws).contains("zoom"));
+    }
+
+    /// At the smallest window (60x16) with many agents, the split dialogs
+    /// fit: whatever has the focus (the selected agent, each field, each
+    /// button) is on screen and inside the box. Larger windows keep the
+    /// roomy layout with its hint.
+    #[test]
+    fn split_dialogs_fit_a_small_window_with_many_agents() {
+        let names: Vec<String> = (1..=12).map(|i| format!("agent-{i:02}")).collect();
+        let mut l = Layout::single(&names[0]);
+        l.split(false, &names[1]).unwrap();
+        for (w, h) in [(60u16, 16u16), (60, 18), (80, 24), (120, 40)] {
+            let mut ws = Workspace::new(l.clone(), w, h);
+            let mut app = App::new(w, h);
+            app.agents.loaded = true;
+            app.agents.up = true;
+            app.agents.set(Some(names.iter().map(|n| json!({"name": n, "id": n, "lifecycle": "running", "activity": "idle", "cwd": "/tmp"})).collect()), vec![]);
+            let base = ws.picker(&app, Purpose::Split(false));
+            assert_eq!(base.list.len(), 10, "{w}x{h}");
+            for focus in 0..=6 {
+                for sel in [0, 5, 9] {
+                    let mut p = ws.picker(&app, Purpose::Split(false));
+                    p.focus = focus;
+                    p.sel = sel;
+                    ws.overlay = Some(Overlay::Picker(Box::new(p)));
+                    let (buf, _) = ws.draw(&app, false);
+                    let rows: Vec<String> = (0..h).map(|y| buf.row_text(y)).collect();
+                    let at = format!("{w}x{h} focus {focus} sel {sel}");
+                    let find = |t: &str| rows.iter().position(|r| r.contains(t)).unwrap_or_else(|| panic!("{at}: {t} off screen: {rows:#?}"));
+                    let top = find("NEW PANE");
+                    let bottom = (top + 1..h as usize).find(|&y| rows[y].contains('╰')).unwrap_or_else(|| panic!("{at}: no bottom: {rows:#?}"));
+                    for t in ["Show an agent", "Or start a new one", "Tool", "Model", "Folder", "Name", "Open in pane", "Cancel", &names[2 + sel]] {
+                        let y = find(t);
+                        assert!(y > top && y < bottom, "{at}: {t} outside the box: {rows:#?}");
+                    }
+                    assert_eq!(rows.iter().any(|r| r.contains("Tab next field")), h >= 18, "{at}: the hint only when it fits");
+                }
+            }
+            // Change model: many choices, the selected one and the buttons show.
+            let options: Vec<String> = (1..=9).map(|i| format!("model-{i}")).collect();
+            for (sel, confirm, waiting) in [(0, false, false), (5, false, false), (9, false, false), (8, true, true), (9, true, false)] {
+                let mut other = Field::default();
+                other.text = "custom-x".into();
+                let m = ModelPick { name: names[0].clone(), current: Some("model-1".into()), options: options.clone(), sel, other, waiting, confirm };
+                ws.overlay = Some(Overlay::Model(Box::new(m)));
+                let (buf, _) = ws.draw(&app, false);
+                let rows: Vec<String> = (0..h).map(|y| buf.row_text(y)).collect();
+                let at = format!("{w}x{h} model sel {sel} confirm {confirm}");
+                let find = |t: &str| rows.iter().position(|r| r.contains(t)).unwrap_or_else(|| panic!("{at}: {t} off screen: {rows:#?}"));
+                let top = find("CHANGE MODEL");
+                let bottom = (top + 1..h as usize).find(|&y| rows[y].contains('╰')).unwrap();
+                let chosen = if sel == 9 { "other:".to_string() } else { options[sel].clone() };
+                let mut want = vec!["Now".to_string(), chosen];
+                if confirm {
+                    want.extend(["Restart with model".to_string(), "Cancel".to_string(), "This restarts".to_string()]);
+                } else {
+                    want.push("Enter: next".to_string());
+                }
+                for t in &want {
+                    let y = find(t);
+                    assert!(y > top && y < bottom, "{at}: {t} outside the box: {rows:#?}");
+                }
+            }
+            ws.overlay = None;
+        }
+    }
+
+    /// tui.leader changed while the split view is open: the filter takes
+    /// the new key (the hints already show it); the old key is then plain.
+    #[test]
+    fn a_leader_change_reaches_the_filter() {
+        let (_, mut app) = ws_app(Layout::single("a"), 120, 40, &[]);
+        let mut f = LeaderFilter::new(app.opts.leader);
+        assert!(!sync_leader(&mut f, &app), "no change, no new filter");
+        assert_eq!(f.feed(b"\x1d"), vec![Leader::Pending]);
+        app.opts.leader = 0x02;
+        assert!(sync_leader(&mut f, &app));
+        assert_eq!(f.leader, 0x02);
+        assert_eq!(f.feed(b"z"), vec![Leader::Send(b"z".to_vec())], "the old key's pending leader is dropped");
+        assert_eq!(f.feed(b"\x02z"), vec![Leader::Cmd(Cmd::Zoom)]);
+        assert_eq!(f.feed(b"\x1dz"), vec![Leader::Send(b"\x1dz".to_vec())], "Ctrl-] is a plain key now");
+        assert!(!sync_leader(&mut f, &app));
     }
 
     #[test]

@@ -203,7 +203,7 @@ pub fn rows(s: &Value, harnesses: &[Value]) -> Vec<Row> {
         &["On: waiting, idle, done… beside each agent.", "Off: only the coloured shapes (◆ ● ○ ✓ ✕)."],
     ));
     let leader = t["leader"].as_str().unwrap_or("C-]").to_string();
-    out.push(value("  attach leader", leader.clone(), "tui.leader", leader, "C-] or C-^ or C-_", &["The key that starts leader commands while attached: leader d detaches."]));
+    out.push(value("  attach leader", leader.clone(), "tui.leader", leader, "a Ctrl key: C-] (default), C-b, C-a, ...", &["The key that starts leader commands while attached and in the split view: leader d detaches, leader ? lists the rest. Not Ctrl-C, Ctrl-D, Enter, Esc, Tab, or a plain key."]));
     out
 }
 
