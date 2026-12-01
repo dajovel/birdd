@@ -1429,3 +1429,43 @@ fn custom_leader_drives_the_split_view_and_shows_in_every_hint() {
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
 }
+
+/// tui.leader changed while the split view is open: the hints and the keys
+/// both switch to the new leader; the old one goes to the agent.
+#[test]
+fn a_leader_change_while_split_is_open_takes_effect() {
+    let env = Env::new(true);
+    let sh = ["/bin/sh", "-c", "printf 'MARK-%s\\n' \"$BIRD_MARK\"; stty raw -echo; exec cat -v"];
+    run_marked(&env, "a1", &sh);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("a1", 10), "{}", t.screen());
+    t.send(b"v");
+    assert!(t.wait_panes(1, 5), "{}", t.screen());
+    t.send(b"\x1d?");
+    assert!(t.wait_for("KEYS  split panes", 3), "{}", t.screen());
+    t.send(b"?");
+    ok(&env.bird(&["config", "tui.leader", "C-b"]));
+    let end = Instant::now() + Duration::from_secs(8);
+    while !t.vt.screen_lines()[39].ends_with(" Ctrl-b ? keys ─╯") && Instant::now() < end {
+        t.pump(200);
+    }
+    assert!(t.vt.screen_lines()[39].ends_with(" Ctrl-b ? keys ─╯"), "the hint follows: {}", t.screen());
+    // The new leader drives the view: Ctrl-b z zooms (marked after birdd).
+    t.send(b"\x02z");
+    let end = Instant::now() + Duration::from_secs(3);
+    while !t.vt.screen_lines()[0].contains("birdd ● zoom") && Instant::now() < end {
+        t.pump(100);
+    }
+    assert!(t.vt.screen_lines()[0].contains("birdd ● zoom"), "Ctrl-b works: {}", t.screen());
+    // The old leader is an ordinary key for the agent now.
+    t.send(b"\x1dQ");
+    let end = Instant::now() + Duration::from_secs(5);
+    while !read_of(&env, "a1").contains("^]Q") && Instant::now() < end {
+        t.pump(100);
+    }
+    assert!(read_of(&env, "a1").contains("^]Q"), "{}", read_of(&env, "a1"));
+    t.send(b"\x02d");
+    assert!(t.wait_for("─ AGENTS ", 5), "{}", t.screen());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}
