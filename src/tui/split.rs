@@ -1,5 +1,6 @@
 //! Split panes: up to four agents on screen at once, each in its own pane
-//! with a title bar (a state-coloured dot and the agent name). Typing goes
+//! with a rounded border and its title in the top border (a state-coloured
+//! dot and the agent name). Typing goes
 //! to the focused pane (teal border); the leader (Ctrl-] by default)
 //! commands the layout:
 //!
@@ -344,29 +345,28 @@ pub fn content(r: Rect) -> Rect {
     Rect::new(r.x + 1, r.y + 1, r.w.saturating_sub(2), r.h.saturating_sub(2))
 }
 
-/// A pane's frame. The title bar is the top row, flush with the cell's top
-/// edge, filled between the two side borders; the side borders run the
-/// pane's full height, the bottom is a line with square corners. Only
-/// whole cells and box drawing: no half blocks, which some terminals
-/// (macOS Terminal.app) draw from the font with a notch. Two panes next to
-/// each other are then one column apart (border to border), and two stacked
-/// ones half a row apart (bottom line to the next title bar): the same even
-/// gutter both ways, with no blank cells between panes.
-pub fn draw_frame(buf: &mut Buffer, r: Rect, title_bg: Color, focused: bool, ascii: bool) {
+/// A pane's frame: a rounded border on all four corners (teal when
+/// focused), like a Neovim float with `border = "rounded"`; the title sits
+/// in the top border (`╭─ ● name ───╮`), drawn by `draw_pane`. Only box
+/// drawing, no half blocks. Panes next to each other have their borders in
+/// adjacent columns (or rows): no blank cells between them.
+pub fn draw_frame(buf: &mut Buffer, r: Rect, focused: bool, ascii: bool) {
     if r.w < 2 || r.h < 2 {
         return;
     }
     let border = Style::new(if focused { theme::FOCUS } else { theme::BORDER }, theme::SURFACE);
     let (x0, y0, x1, y1) = (r.x, r.y, r.right() - 1, r.bottom() - 1);
-    buf.fill(Rect::new(x0 + 1, y0, r.w - 2, 1), Style::new(theme::TEXT, title_bg));
-    let (v, h, bl, br) = if ascii { ('|', '-', '+', '+') } else { ('│', '─', '└', '┘') };
-    for y in y0..y1 {
+    let (v, h, tl, tr, bl, br) = if ascii { ('|', '-', '+', '+', '+', '+') } else { ('│', '─', '╭', '╮', '╰', '╯') };
+    for y in y0 + 1..y1 {
         buf.set(x0, y, v, border);
         buf.set(x1, y, v, border);
     }
     for x in x0 + 1..x1 {
+        buf.set(x, y0, h, border);
         buf.set(x, y1, h, border);
     }
+    buf.set(x0, y0, tl, border);
+    buf.set(x1, y0, tr, border);
     buf.set(x0, y1, bl, border);
     buf.set(x1, y1, br, border);
 }
@@ -1058,14 +1058,16 @@ pub fn draw_pane(buf: &mut Buffer, r: Rect, name: &str, p: Option<&Value>, conn:
     if r.w < 4 || r.h < 4 {
         return;
     }
-    let bg = if focused { theme::TITLE_FOCUS } else { theme::DIALOG };
-    draw_frame(buf, r, bg, focused, ascii);
-    let tr = Rect::new(r.x + 1, r.y, r.w - 2, 1);
+    let bg = theme::SURFACE;
+    draw_frame(buf, r, focused, ascii);
+    // The title in the top border: `╭─ ● name ───╮`.
+    let tr = Rect::new(r.x + 2, r.y, r.w.saturating_sub(4), 1);
     let st = p.map(agents::state_of).unwrap_or(theme::State::Unknown);
     let mut segs = title_segs(name, st, p.is_none(), focused, bg, ascii);
     if conn.is_some_and(|c| c.stream.is_some() && !c.write) {
         segs.push(("  observe".into(), Style::new(theme::WAITING, bg)));
     }
+    segs.push((" ".into(), Style::new(theme::TEXT, bg)));
     put_segs(buf, tr.x, tr.y, tr.w, &segs);
     let inner = content(r);
     match conn {
@@ -1084,7 +1086,7 @@ pub fn draw_pane(buf: &mut Buffer, r: Rect, name: &str, p: Option<&Value>, conn:
     }
 }
 
-/// A dialog centred on the screen (as `ui::dialog`), with square corners.
+/// A dialog centred on the screen (as `ui::dialog`).
 fn dialog(buf: &mut Buffer, w: u16, h: u16, title: &str, ascii: bool) -> Rect {
     let w = w.min(buf.w.saturating_sub(2));
     let h = h.min(buf.h.saturating_sub(2));
@@ -1104,12 +1106,11 @@ fn dialog_at(buf: &mut Buffer, r: Rect, title: &str, ascii: bool) -> Rect {
         buf.set(r.x, y, l.v, border);
         buf.set(r.right() - 1, y, l.v, border);
     }
-    // Square corners, like the panes.
-    let (tl, tr, bl, br) = if ascii { (l.tl, l.tr, l.bl, l.br) } else { ('┌', '┐', '└', '┘') };
-    buf.set(r.x, r.y, tl, border);
-    buf.set(r.right() - 1, r.y, tr, border);
-    buf.set(r.x, r.bottom() - 1, bl, border);
-    buf.set(r.right() - 1, r.bottom() - 1, br, border);
+    // Rounded corners, like the panes and the rest of the app.
+    buf.set(r.x, r.y, l.tl, border);
+    buf.set(r.right() - 1, r.y, l.tr, border);
+    buf.set(r.x, r.bottom() - 1, l.bl, border);
+    buf.set(r.right() - 1, r.bottom() - 1, l.br, border);
     buf.put(r.x + 2, r.y, &format!(" {title} "), theme::focus_block(), r.w.saturating_sub(4));
     Rect::new(r.x + 2, r.y + 1, r.w.saturating_sub(4), r.h.saturating_sub(2))
 }
@@ -1625,16 +1626,16 @@ mod tests {
                 for (_, a) in &rects {
                     // Every pane: title bar on its top row with half-block ends,
                     // side borders below it, a rounded bottom.
-                    assert_eq!((ch(a.x, a.y), ch(a.right() - 1, a.y)), ('│', '│'), "{at}");
+                    assert_eq!((ch(a.x, a.y), ch(a.right() - 1, a.y)), ('╭', '╮'), "{at}");
                     assert_eq!((ch(a.x, a.y + 1), ch(a.right() - 1, a.y + 1)), ('│', '│'), "{at}");
-                    assert_eq!((ch(a.x, a.bottom() - 1), ch(a.right() - 1, a.bottom() - 1)), ('└', '┘'), "{at}");
-                    // The title bar: whole cells between the borders, no half blocks.
+                    assert_eq!((ch(a.x, a.bottom() - 1), ch(a.right() - 1, a.bottom() - 1)), ('╰', '╯'), "{at}");
+                    // The title is in the top border (`╭─ ● name ───╮`): no
+                    // filled bar, no half blocks.
+                    assert_eq!(ch(a.x + 1, a.y), '─', "{at}");
+                    assert!(buf.row_text(a.y)[..].contains(&format!("─ ● {} ─", ["a", "b", "c", "d"].iter().find(|n| rects.iter().any(|(m, r)| m == *n && r == a)).unwrap())), "{at}");
                     for x in a.x..a.right() {
                         assert!(!('\u{2580}'..='\u{259f}').contains(&ch(x, a.y)), "{at}: half block at {x}");
-                    }
-                    for x in a.x + 1..a.right() - 1 {
-                        let bg = buf.get(x, a.y).unwrap().style.bg;
-                        assert!(bg == theme::DIALOG || bg == theme::TITLE_FOCUS, "{at}: title bar at {x}");
+                        assert_eq!(buf.get(x, a.y).unwrap().style.bg, theme::SURFACE, "{at}: no filled title bar at {x}");
                     }
                     for (_, b) in &rects {
                         let rows = a.y.max(b.y)..a.bottom().min(b.bottom());
@@ -1643,18 +1644,17 @@ mod tests {
                             // Adjacent columns: a's right border, b's left border.
                             for y in rows {
                                 let pair = (ch(a.right() - 1, y), ch(b.x, y));
-                                assert!(matches!(pair.0, '│' | '┘') && matches!(pair.1, '│' | '└'), "{at}: row {y} {pair:?}");
+                                assert!(matches!(pair.0, '│' | '╮' | '╯') && matches!(pair.1, '│' | '╭' | '╰'), "{at}: row {y} {pair:?}");
                             }
                         }
                         let cols = a.x.max(b.x)..a.right().min(b.right());
                         if a.bottom() == b.y && !cols.is_empty() {
                             stack_pairs += 1;
-                            // Adjacent rows: a's bottom line, b's title bar.
+                            // Adjacent rows: a's bottom line, b's top border.
                             for x in cols.clone().skip(1).take(cols.len().saturating_sub(2)) {
                                 assert_eq!(ch(x, a.bottom() - 1), '─', "{at}: col {x}");
-                                let bg = buf.get(x, b.y).unwrap().style.bg;
-                                assert!(bg == theme::DIALOG || bg == theme::TITLE_FOCUS, "{at}: col {x} title bar");
                             }
+                            assert_eq!((ch(b.x, b.y), ch(b.right() - 1, b.y)), ('╭', '╮'), "{at}");
                         }
                     }
                 }
@@ -1670,11 +1670,11 @@ mod tests {
     }
 
     #[test]
-    fn split_dialogs_have_square_corners() {
+    fn split_dialogs_have_rounded_corners() {
         let mut buf = Buffer::new(40, 10, theme::base());
         dialog_at(&mut buf, Rect::new(2, 1, 30, 8), "KEYS  split panes", false);
         let ch = |x: u16, y: u16| buf.get(x, y).unwrap().ch;
-        assert_eq!((ch(2, 1), ch(31, 1), ch(2, 8), ch(31, 8)), ('┌', '┐', '└', '┘'));
+        assert_eq!((ch(2, 1), ch(31, 1), ch(2, 8), ch(31, 8)), ('╭', '╮', '╰', '╯'));
     }
 
     #[test]
@@ -1701,12 +1701,18 @@ mod tests {
         let mut buf = Buffer::new(60, 10, theme::base());
         let p = serde_json::json!({"name": "codex-rating", "agent": "codex", "harness": "codex", "model": "gpt-5.5", "lifecycle": "running", "activity": "blocked"});
         draw_pane(&mut buf, Rect::new(0, 0, 60, 10), "codex-rating", Some(&p), None, true, false, false);
-        assert_eq!(buf.row_text(0), format!("│ ● codex-rating{}│", " ".repeat(43)));
-        assert_eq!(buf.get(2, 0).unwrap().style.fg, theme::WAITING);
+        assert_eq!(buf.row_text(0), format!("╭─ ● codex-rating {}╮", "─".repeat(41)));
+        assert_eq!(buf.get(3, 0).unwrap().style.fg, theme::WAITING);
+        assert!(buf.get(5, 0).unwrap().style.bold, "the focused name is bold");
+        assert_eq!(buf.get(0, 0).unwrap().style.fg, theme::FOCUS, "teal border when focused");
+        assert_eq!(buf.row_text(9), format!("╰{}╯", "─".repeat(58)));
+        let mut buf = Buffer::new(60, 10, theme::base());
+        draw_pane(&mut buf, Rect::new(0, 0, 60, 10), "codex-rating", Some(&p), None, false, false, false);
+        assert!(!buf.get(5, 0).unwrap().style.bold && buf.get(0, 0).unwrap().style.fg == theme::BORDER);
         // ASCII: a filled bar, `*` for the dot.
         let mut buf = Buffer::new(30, 6, theme::base());
         draw_pane(&mut buf, Rect::new(0, 0, 30, 6), "a", None, None, false, false, true);
-        assert!(buf.row_text(0).starts_with("| * a"), "{:?}", buf.row_text(0));
+        assert!(buf.row_text(0).starts_with("+- * a -"), "{:?}", buf.row_text(0));
         assert!(buf.row_text(5).starts_with("+---"), "{:?}", buf.row_text(5));
     }
 
