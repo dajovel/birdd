@@ -47,6 +47,23 @@ pub struct Agents {
     pub hit: std::cell::Cell<(Rect, usize)>,
     /// Dim the working dot this frame (tui.motion).
     pub pulse: bool,
+    /// State labels as shapes only (`tui.labels shapes`); words by default.
+    pub shapes: bool,
+}
+
+/// Most options the detail section lists, one per row.
+const MAX_OPTIONS: usize = 6;
+
+/// A question's text as (the question line, a command line): the question
+/// is the last line ending in `?` (else the last line); the command is the
+/// line right before it (else the one right after).
+pub fn question_parts(text: &str) -> (String, Option<String>) {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let Some(at) = lines.iter().rposition(|l| l.ends_with('?')).or(lines.len().checked_sub(1)) else {
+        return (String::new(), None);
+    };
+    let other = if at > 0 { lines.get(at - 1) } else { lines.get(at + 1) };
+    (lines[at].to_string(), other.map(|s| s.to_string()))
 }
 
 fn age(since: Instant) -> String {
@@ -240,9 +257,48 @@ impl Agents {
                 self.resort();
             }
             Key::Char('n') => return Action::NewAgent,
+            Key::Char('w') => match self.next_waiting() {
+                Some(id) => self.sel_id = Some(id),
+                None => return Action::Toast("no agent is waiting".into(), false),
+            },
             _ => return self.pane_key(key),
         }
         Action::Redraw
+    }
+
+    /// The next waiting agent after the selection, in list order, wrapping;
+    /// the selected one itself last. None when none waits.
+    pub fn next_waiting(&self) -> Option<String> {
+        let vis = self.visible();
+        if vis.is_empty() {
+            return None;
+        }
+        let at = self.sel_index().unwrap_or(0);
+        (1..=vis.len()).map(|i| vis[(at + i) % vis.len()]).find(|p| state_of(p) == State::Waiting).and_then(|p| p["id"].as_str()).map(String::from)
+    }
+
+    /// The waiting agents other than the selected one, in list order.
+    fn others_waiting(&self) -> Vec<String> {
+        let sel = self.sel_id.as_deref();
+        self.visible().into_iter().filter(|p| state_of(p) == State::Waiting && p["id"].as_str() != sel).map(|p| name_of(p).to_string()).collect()
+    }
+
+    /// Rows the detail section wants under its divider: enough for the
+    /// question, every option (up to `MAX_OPTIONS`), and the others line.
+    fn detail_rows(&self) -> u16 {
+        let Some(p) = self.selected() else { return 6 };
+        let others = u16::from(!self.others_waiting().is_empty());
+        let q = self.pending.get(name_of(p)).and_then(|q| q.get("question")).filter(|q| !q.is_null());
+        let body = match (state_of(p), q) {
+            (State::Waiting, Some(q)) => {
+                let n = q["options"].as_array().map(|o| o.len()).unwrap_or(0);
+                let shown = n.min(MAX_OPTIONS) as u16 + u16::from(n > MAX_OPTIONS);
+                let cmd = u16::from(question_parts(q["text"].as_str().unwrap_or("")).1.is_some());
+                1 + 1 + cmd + shown + others + 1 + 1
+            }
+            _ => 2 + others + 1 + 1,
+        };
+        body.max(6)
     }
 
     fn pane_key(&mut self, key: &Key) -> Action {
@@ -381,7 +437,9 @@ impl Agents {
             None => "AGENTS".into(),
         };
         ui::draw_box(buf, r, &title, focused, ascii);
-        let detail_h: u16 = if r.h >= 18 { 7 } else { 0 };
+        // The detail section grows to fit (a question's options), keeping at
+        // least 5 list rows.
+        let detail_h: u16 = if r.h >= 18 { (self.detail_rows() + 1).min(r.h.saturating_sub(2 + 5)) } else { 0 };
         let list_h = r.h.saturating_sub(2 + detail_h) as usize;
         let inner_w = r.w.saturating_sub(2);
         let vis = self.visible();
@@ -398,7 +456,7 @@ impl Agents {
         let sel = self.sel_index().unwrap_or(0);
         let top = if sel >= list_h { sel + 1 - list_h } else { 0 };
         self.hit.set((Rect::new(r.x + 1, r.y + 1, inner_w, list_h as u16), top));
-        let name_w = inner_w.saturating_sub(3 + 1 + 8 + 4) as usize;
+        let name_w = if self.shapes { inner_w.saturating_sub(3 + 1 + 4) } else { inner_w.saturating_sub(3 + 1 + 8 + 4) } as usize;
         for (row, p) in vis.iter().enumerate().skip(top).take(list_h) {
             let y = r.y + 1 + (row - top) as u16;
             let st = state_of(p);
@@ -416,7 +474,8 @@ impl Agents {
                 }
             }
             let ws = Style { bold: st == State::Waiting, ..Style::new(st.color(), theme::SURFACE) };
-            let used = buf.put(sx, y, &word, ws, 9);
+            // Shapes only: the coloured shape before the name says it all.
+            let used = if self.shapes { 0 } else { buf.put(sx, y, &word, ws, 9) };
             let tail = if st == State::Done {
                 Some(("•".to_string(), Style::new(theme::DONE, theme::SURFACE)))
             } else if p["background"] == true {
@@ -443,51 +502,78 @@ impl Agents {
         };
         let st = state_of(p);
         let label_style = Style::new(st.color(), theme::SURFACE).bold();
-        ui::divider(buf, r, r.y, &st.word().to_uppercase(), label_style, focused, ascii);
+        let label = if self.shapes { st.glyph(ascii).to_string() } else { st.word().to_uppercase() };
+        ui::divider(buf, r, r.y, &label, label_style, focused, ascii);
         let w = r.w.saturating_sub(4);
         let x = r.x + 2;
+        let last = r.bottom().saturating_sub(2);
         let cmd = p["cmd"].as_str().unwrap_or("");
         let cmd = std::path::Path::new(cmd).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let cwd = dialog::tilde(p["cwd"].as_str().unwrap_or(""));
         let mut used = buf.put(x, r.y + 1, &cmd, theme::text2(), w);
         used += buf.put(x + used, r.y + 1, " · ", theme::dim(), w.saturating_sub(used));
         buf.put(x + used, r.y + 1, &ui::clip(&cwd, w.saturating_sub(used) as usize), theme::dim(), w.saturating_sub(used));
+        let mut y = r.y + 2;
+        let line = |buf: &mut Buffer, y: &mut u16, text: &str, style: Style| {
+            if *y < last {
+                buf.put(x, *y, &ui::clip(text, w as usize), style, w);
+                *y += 1;
+            }
+        };
         let q = self.pending.get(name_of(p)).and_then(|q| q.get("question")).filter(|q| !q.is_null());
-        match (st, q) {
+        let others = self.others_waiting();
+        let mut hint = match (st, q) {
             (State::Waiting, Some(q)) => {
-                let text = q["text"].as_str().unwrap_or("");
-                let mut y = r.y + 2;
-                for line in text.lines().filter(|l| !l.trim().is_empty()).take(2) {
-                    buf.put(x, y, &ui::clip(line, w as usize), theme::base().bold(), w);
-                    y += 1;
+                // The real question (the line ending in ?), the command dimmed
+                // under it, then every option on its own row.
+                let (question, command) = question_parts(q["text"].as_str().unwrap_or(""));
+                line(buf, &mut y, &question, theme::base().bold());
+                if let Some(c) = command {
+                    line(buf, &mut y, &c, theme::dim());
                 }
-                let mut ox = x;
-                for o in q["options"].as_array().cloned().unwrap_or_default() {
-                    let n = o.get(0).map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default();
-                    let label = o.get(1).and_then(|v| v.as_str()).unwrap_or("");
-                    let piece = format!("{n} {label}  ");
-                    if ox + crate::width::str_width(&piece) as u16 > x + w {
+                let opts = q["options"].as_array().cloned().unwrap_or_default();
+                for o in opts.iter().take(MAX_OPTIONS) {
+                    if y >= last {
                         break;
                     }
-                    ox += buf.put(ox, y, &n, Style::new(theme::WAITING, theme::SURFACE).bold(), 3);
-                    ox += buf.put(ox, y, &format!(" {label}  "), theme::base(), w);
+                    let n = o.get(0).map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default();
+                    let label = o.get(1).and_then(|v| v.as_str()).unwrap_or("");
+                    let nw = buf.put(x, y, &n, Style::new(theme::WAITING, theme::SURFACE).bold(), 3);
+                    let room = w.saturating_sub(nw + 1);
+                    buf.put(x + nw + 1, y, &ui::clip(label, room as usize), theme::base(), room);
+                    y += 1;
                 }
-                buf.put(x, r.y + 5, "a answer · Enter attach", theme::dim(), w);
+                if opts.len() > MAX_OPTIONS {
+                    line(buf, &mut y, &format!("… +{} more (Enter attach)", opts.len() - MAX_OPTIONS), theme::dim());
+                }
+                "a answer · Enter attach".to_string()
             }
             (State::Waiting, None) => {
-                buf.put(x, r.y + 2, "waiting for input", theme::base().bold(), w);
-                buf.put(x, r.y + 5, "Enter attach", theme::dim(), w);
+                line(buf, &mut y, "waiting for input", theme::base().bold());
+                "Enter attach".to_string()
             }
-            (State::Exited, _) => {
-                buf.put(x, r.y + 2, "r resume · R restart · x remove", theme::dim(), w);
-            }
+            (State::Exited, _) => "r resume · R restart · x remove".to_string(),
             (State::Done, _) => {
-                buf.put(x, r.y + 2, "finished a turn; not seen yet", theme::base(), w);
-                buf.put(x, r.y + 5, "m mark seen · p prompt · Enter attach", theme::dim(), w);
+                line(buf, &mut y, "finished a turn; not seen yet", theme::base());
+                "m mark seen · p prompt · Enter attach".to_string()
             }
-            _ => {
-                buf.put(x, r.y + 5, "p prompt · Enter attach", theme::dim(), w);
+            _ => "p prompt · Enter attach".to_string(),
+        };
+        // Other agents waiting: how many and which; w jumps to the next.
+        if !others.is_empty() {
+            let g = State::Waiting.glyph(ascii);
+            let what = if st == State::Waiting { "more" } else { "waiting" };
+            line(buf, &mut y, &format!("{g} {} {what}: {}", others.len(), others.join(", ")), Style::new(theme::WAITING, theme::SURFACE));
+            // `w` second, so it stays when the line is cut to fit.
+            let mut parts: Vec<&str> = hint.split(" · ").collect();
+            parts.insert(1.min(parts.len()), "w next waiting");
+            while parts.len() > 2 && crate::width::str_width(&parts.join(" · ")) > w as usize {
+                parts.pop();
             }
+            hint = parts.join(" · ");
+        }
+        if last > r.y + 1 {
+            buf.put(x, last.max(y), &ui::clip(&hint, w as usize), theme::dim(), w);
         }
     }
 }
@@ -562,8 +648,121 @@ mod tests {
         assert!(text[2].contains("◆ codex-fix") && text[2].contains("waiting"), "{}", text[2]);
         assert!(text[3].contains("○ idle-one"));
         assert!(text.iter().any(|l| l.contains("Do you want to proceed?")));
-        assert!(text.iter().any(|l| l.contains("1 Yes") && l.contains("2 No")));
+        // Options one per row; the selection is a full-row background, no half block.
+        assert!(text.iter().any(|l| l.contains("1 Yes")) && text.iter().any(|l| l.contains("2 No")));
+        assert!(!text.iter().any(|l| l.contains("1 Yes") && l.contains("2 No")), "one option per row");
         assert_eq!(buf.get(1, 2).unwrap().style.bg, theme::SELECT);
-        assert_eq!(buf.get(1, 2).unwrap().ch, '▌');
+        assert_eq!(buf.get(1, 2).unwrap().ch, ' ');
+        assert!(!text.iter().any(|l| l.contains('▌')));
+    }
+
+    #[test]
+    fn question_parts_pick_the_question_and_the_command() {
+        assert_eq!(question_parts("Bash command\n  cargo test --test panes\nDo you want to proceed?"), ("Do you want to proceed?".into(), Some("cargo test --test panes".into())));
+        assert_eq!(question_parts("Allow this command?\n$ git push origin main"), ("Allow this command?".into(), Some("$ git push origin main".into())));
+        assert_eq!(question_parts("Pick a colour"), ("Pick a colour".into(), None));
+        assert_eq!(question_parts("first line\nsecond line"), ("second line".into(), Some("first line".into())));
+        assert_eq!(question_parts(""), (String::new(), None));
+    }
+
+    fn waiting(name: &str, id: &str) -> Value {
+        pane(name, id, "running", "blocked")
+    }
+
+    fn question(name: &str, options: usize) -> Value {
+        let long = "Yes, and don't ask again for cargo test commands in this project";
+        let opts: Vec<Value> = (1..=options).map(|i| json!([i, if i == 2 { long.to_string() } else { format!("Option {i}") }])).collect();
+        json!({"name": name, "question": {"text": "Bash command\n  cargo test --test panes\nDo you want to proceed?", "options": opts}})
+    }
+
+    /// The detail section: the real question, the command dimmed, every
+    /// option on its own row cut with …, growing to fit, and the others.
+    #[test]
+    fn detail_shows_the_question_every_option_and_the_other_waiting_agents() {
+        for (n, others) in [(3usize, 0usize), (6, 2), (9, 1)] {
+            let mut panes = vec![waiting("claude-docs", "1")];
+            let mut pending = vec![question("claude-docs", n)];
+            for i in 0..others {
+                let name = format!("claude-{i}");
+                panes.push(waiting(&name, &format!("o{i}")));
+                pending.push(question(&name, 2));
+            }
+            panes.push(pane("idle-one", "9", "running", "idle"));
+            let mut a = Agents::default();
+            a.set(Some(panes), pending);
+            a.sel_id = Some("1".into());
+            let mut buf = Buffer::new(100, 40, theme::base());
+            let (l, _) = Agents::layout(Rect::new(0, 3, 100, 36));
+            a.draw_list(&mut buf, l, false);
+            let text: Vec<String> = (0..40).map(|y| buf.row_text(y)).collect();
+            let at = |needle: &str| text.iter().position(|r| r.contains(needle));
+            let q = at("Do you want to proceed?").expect("the question line");
+            assert!(buf.get(l.x + 2, q as u16).unwrap().style.bold);
+            assert_eq!(at("cargo test --test panes"), Some(q + 1), "the command right under it");
+            assert_eq!(buf.get(l.x + 2, q as u16 + 1).unwrap().style.fg, theme::DIM, "dimmed");
+            assert!(!text.iter().any(|r| r.contains("Bash command") && !r.contains("claude")), "not the header line");
+            // Rows q+2.. hold the options, one each, in order.
+            for i in 1..=n.min(MAX_OPTIONS) {
+                let row: String = text[q + 1 + i].chars().skip(l.x as usize + 2).take(l.w as usize - 4).collect();
+                assert!(row.starts_with(&format!("{i} ")), "option {i} on its own row: {row:?}\n{text:#?}");
+            }
+            let long_row = text.iter().find(|r| r.contains("2 Yes, and don't")).unwrap();
+            assert!(long_row.contains('…') && long_row.contains('│'), "cut with …, inside the box: {long_row}");
+            if n > MAX_OPTIONS {
+                assert!(at(&format!("+{} more", n - MAX_OPTIONS)).is_some(), "{text:?}");
+                assert!(at("7 Option 7").is_none());
+            }
+            if others > 0 {
+                let line = &text[at(&format!("◆ {others} more: claude-0")).expect("the others line")];
+                assert!(line.contains("claude-0"), "{line}");
+                assert!(at("w next waiting").is_some());
+            } else {
+                assert!(at("more:").is_none() && at("w next waiting").is_none());
+            }
+            assert!(at("a answer").is_some());
+        }
+    }
+
+    #[test]
+    fn w_jumps_to_the_next_waiting_agent_and_says_when_none() {
+        let mut a = Agents::default();
+        a.set(Some(vec![waiting("q1", "1"), waiting("q2", "2"), pane("i1", "3", "running", "idle")]), vec![]);
+        a.sel_id = Some("3".into());
+        a.key(&Key::Char('w'), 10);
+        assert_eq!(a.sel_id.as_deref(), Some("1"));
+        a.key(&Key::Char('w'), 10);
+        assert_eq!(a.sel_id.as_deref(), Some("2"));
+        a.key(&Key::Char('w'), 10);
+        assert_eq!(a.sel_id.as_deref(), Some("1"), "wraps");
+        let mut b = Agents::default();
+        b.set(Some(vec![pane("i1", "3", "running", "idle")]), vec![]);
+        assert!(matches!(b.key(&Key::Char('w'), 10), Action::Toast(t, false) if t.contains("no agent is waiting")));
+        assert_eq!(b.sel_id.as_deref(), Some("3"));
+        // An idle agent selected while others wait: the detail says so.
+        let mut buf = Buffer::new(100, 30, theme::base());
+        let (l, _) = Agents::layout(Rect::new(0, 3, 100, 26));
+        a.sel_id = Some("3".into());
+        a.draw_list(&mut buf, l, false);
+        let text: Vec<String> = (0..30).map(|y| buf.row_text(y)).collect();
+        assert!(text.iter().any(|r| r.contains("◆ 2 waiting: q1, q2")), "{text:?}");
+    }
+
+    /// `tui.labels shapes`: only the coloured shape before each name.
+    #[test]
+    fn shapes_mode_drops_the_state_words() {
+        let panes = vec![waiting("q1", "1"), pane("w1", "2", "running", "working"), pane("i1", "3", "running", "idle"), pane("d1", "4", "running", "done"), pane("x1", "5", "exited", "idle")];
+        for shapes in [false, true] {
+            let mut a = Agents::default();
+            a.shapes = shapes;
+            a.set(Some(panes.clone()), vec![]);
+            let mut buf = Buffer::new(100, 30, theme::base());
+            let (l, _) = Agents::layout(Rect::new(0, 3, 100, 26));
+            a.draw_list(&mut buf, l, false);
+            let rows: Vec<String> = (4..9).map(|y| buf.row_text(y).chars().take(l.w as usize).collect()).collect();
+            for (glyph, word) in [('◆', "waiting"), ('●', "working"), ('○', "idle"), ('✓', "done"), ('✕', "exited")] {
+                let row = rows.iter().find(|r| r.contains(glyph)).unwrap_or_else(|| panic!("{glyph}: {rows:?}"));
+                assert_eq!(row.contains(word), !shapes, "shapes={shapes}: {row}");
+            }
+        }
     }
 }
