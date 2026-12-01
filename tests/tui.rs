@@ -163,6 +163,23 @@ impl Term {
         (cell.ch, cell.fg)
     }
 
+    /// birdd has the focus: a tight teal block in the top border.
+    pub fn birdd_focused(&self) -> bool {
+        let teal = bird::vt::Color::Rgb(0x73, 0xda, 0xca);
+        self.vt.screen_lines()[0].starts_with("╭─ birdd ") && (3..8).all(|c| self.vt.cell(0, c).bg == teal)
+    }
+
+    pub fn wait_birdd_focused(&mut self, secs: u64) -> bool {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            if self.birdd_focused() {
+                return true;
+            }
+            self.pump(100);
+        }
+        false
+    }
+
     /// Wait until the split view shows `n` panes (and no dialog title in
     /// the count): birdd leads the top border of the top-left one.
     pub fn wait_panes(&mut self, n: usize, secs: u64) -> bool {
@@ -236,13 +253,14 @@ fn bare_birdd_in_a_terminal_opens_the_app_and_restores_on_quit() {
     assert!(t.wait_for("SETTINGS", 5), "{}", t.screen());
     assert!(t.wait_for("Bird is off", 3), "{}", t.screen());
     assert!(t.vt.alt_screen(), "the app uses the alternate screen");
+    // Under the banner, birdd leads the SETTINGS box's top border.
     let top = t.vt.screen_lines()[1].clone();
-    assert!(top.contains("birdd"), "{top}");
+    assert!(top.starts_with("╭─ birdd ") && top.contains("SETTINGS"), "birdd leads the top border: {}", t.screen());
     // Esc goes back to the agents; Tab focuses birdd, Enter opens its menu.
     t.send(b"\x1b");
     assert!(t.wait_for("─ AGENTS", 3), "{}", t.screen());
     t.send(b"\t");
-    assert!(t.wait_for("│birdd│", 3), "{}", t.screen());
+    assert!(t.wait_birdd_focused(3), "{}", t.screen());
     t.send(b"\r");
     assert!(t.wait_for("│ Commands", 3), "{}", t.screen());
     t.send(b"\r");
@@ -382,8 +400,8 @@ fn agents_tab_lists_answers_stops_renames_and_removes() {
     ok(&env.bird(&["run", "w1", "--", "/bin/sh", "-c", ASKS]));
     assert!(t.wait_for("◆ w1", 10), "{}", t.screen());
     assert!(t.wait_for("Do you want to proceed?", 5), "{}", t.screen());
-    let head = t.vt.screen_lines()[..3].join("\n");
-    assert!(head.contains("birdd") && !head.contains('◆'), "no waiting count in the header: {head}");
+    let head: String = t.vt.screen_lines()[0].chars().take_while(|c| *c != '╮').collect();
+    assert!(head.starts_with("╭─ birdd ") && !head.contains('◆'), "no waiting count by birdd: {head}");
 
     // Answer through the dialog.
     t.send(b"a");
@@ -718,11 +736,11 @@ fn mouse_is_off_by_default_and_clicks_tabs_when_on() {
     assert!(t.wait_daemon(GREEN, 8), "{}", t.screen());
     assert!(t.vt.mode(1000) && t.vt.mode(1006), "mouse reporting on");
     // A click on birdd opens its menu; a click on Commands opens it.
-    let top = t.vt.screen_lines()[1].clone();
+    let top = t.vt.screen_lines()[0].clone();
     let x = top.find("birdd").map(|b| top[..b].chars().count()).unwrap() + 1;
-    t.send(format!("\x1b[<0;{x};2M\x1b[<0;{x};2m").as_bytes());
+    t.send(format!("\x1b[<0;{x};1M\x1b[<0;{x};1m").as_bytes());
     assert!(t.wait_for("│ Commands", 3), "{}", t.screen());
-    t.send(b"\x1b[<0;5;5M\x1b[<0;5;5m");
+    t.send(b"\x1b[<0;5;3M\x1b[<0;5;3m");
     assert!(t.wait_for("─ COMMANDS", 3), "{}", t.screen());
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
@@ -749,18 +767,18 @@ fn preview_sizes_the_agent_to_fill_it() {
         }
         size(env)
     };
-    // 120x40: the preview is 77 wide (inner 75) and 36 high (inner 34),
-    // under the 3-row tab bar.
-    assert_eq!(until(&mut t, &env, (75, 34)), (75, 34));
+    // 120x40: the preview is 77 wide (inner 75) and the full 40 high
+    // (inner 38): no header row, no footer row.
+    assert_eq!(until(&mut t, &env, (75, 38)), (75, 38));
     t.resize(100, 30);
-    assert_eq!(until(&mut t, &env, (62, 24)), (62, 24));
+    assert_eq!(until(&mut t, &env, (62, 28)), (62, 28));
     // An attach takes the full window; back in the app, the preview fits again.
     t.send(b"\r");
     assert!(t.wait_for("ATTACHED", 5), "{}", t.screen());
     assert_eq!(until(&mut t, &env, (100, 29)), (100, 29));
     t.send(b"\x1dd");
     assert!(t.wait_for("─ AGENTS", 5), "{}", t.screen());
-    assert_eq!(until(&mut t, &env, (62, 24)), (62, 24));
+    assert_eq!(until(&mut t, &env, (62, 28)), (62, 28));
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
 }
@@ -783,18 +801,18 @@ fn resize_while_attached_redraws_the_app_at_the_new_size() {
     assert!(t.wait_for("─ AGENTS", 5), "{}", t.screen());
     t.pump(400);
     let lines = t.vt.screen_lines();
-    assert!(lines[1].trim_end().ends_with('●'), "the tab bar reaches the right edge: {:?}", lines[1]);
-    assert!(lines[44].contains("quit"), "footer on the new last row: {lines:?}");
-    // 150x45: the preview is 150-44 = 106 wide (inner 104), 41 high (inner 39): the tab bar is 3 rows.
+    assert!(lines[0].starts_with("╭─ birdd ● ─ AGENTS") && lines[0].trim_end().ends_with('╮'), "the top border reaches the right edge: {:?}", lines[0]);
+    assert!(lines[44].ends_with("q quit ─╯"), "hints on the new last row: {lines:?}");
+    // 150x45: the preview is 150-44 = 106 wide (inner 104), 45 high (inner 43).
     let end = Instant::now() + Duration::from_secs(5);
     let size = |env: &Env| {
         let get: serde_json::Value = serde_json::from_slice(&env.bird(&["get", "w1", "--json"]).stdout).unwrap();
         (get["cols"].as_u64().unwrap_or(0), get["rows"].as_u64().unwrap_or(0))
     };
-    while size(&env) != (104, 39) && Instant::now() < end {
+    while size(&env) != (104, 43) && Instant::now() < end {
         t.pump(100);
     }
-    assert_eq!(size(&env), (104, 39));
+    assert_eq!(size(&env), (104, 43));
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
 }
@@ -1280,23 +1298,23 @@ fn agents_tab_matches_the_split_style() {
     let amber = bird::vt::Color::Rgb(0xe0, 0xaf, 0x68);
     let surface = bird::vt::Color::Rgb(0x17, 0x17, 0x17);
     let lines = t.vt.screen_lines();
-    // The header is only birdd: no tabs and no waiting count.
-    let head = lines[..3].join("\n");
-    assert_eq!(lines[1].split_whitespace().collect::<Vec<_>>(), ["birdd", "●"], "{head}");
+    // No header: birdd and the dot lead the AGENTS border; no tabs and no
+    // waiting count; nothing filled.
+    let head: String = lines[0].chars().take_while(|c| *c != '╮').collect();
+    assert!(head.starts_with("╭─ birdd ● ─ AGENTS ─"), "{head}");
     assert!(!head.contains('◆'), "{head}");
-    assert_eq!(t.vt.cell(1, 2).fg, teal);
+    assert_eq!(t.vt.cell(0, 3).fg, teal);
     for c in 0..120 {
-        for r in 0..3 {
-            assert_eq!(t.vt.cell(r, c).bg, surface, "no fill in the tab bar at {r},{c}");
-        }
+        assert_eq!(t.vt.cell(0, c).bg, surface, "no fill in the top border at {c}");
     }
     // Box titles: plain text in the border.
-    assert!(lines[3].starts_with("╭─ AGENTS ─"), "{}", lines[3]);
-    assert_eq!(t.vt.cell(3, 4).bg, surface, "no filled title");
+    assert_eq!(t.vt.cell(0, 15).bg, surface, "no filled title");
     // The preview: shape + name; amber (q1 waits, first in the list).
     assert!(t.wait_for("─ ◆ q1 ─", 5), "{}", t.screen());
-    let pcol = lines[3].char_indices().filter(|(_, c)| *c == '╭').nth(1).map(|(b, _)| lines[3][..b].chars().count()).unwrap();
-    assert_eq!(t.vt.cell(3, pcol).fg, amber, "amber preview border: {}", t.screen());
+    let pcol = lines[0].char_indices().filter(|(_, c)| *c == '╭').nth(1).map(|(b, _)| lines[0][..b].chars().count()).unwrap();
+    assert_eq!(t.vt.cell(0, pcol).fg, amber, "amber preview border: {}", t.screen());
+    // The hints end the preview's bottom border; no footer row.
+    assert!(lines[39].starts_with('╰') && lines[39].ends_with("Tab birdd menu  ? keys  q quit ─╯"), "{}", lines[39]);
     // The detail: the question, the command dimmed under it, one option per row, the others.
     assert!(t.wait_for("q2", 3));
     let screen = t.screen();
