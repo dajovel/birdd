@@ -1763,21 +1763,29 @@ fn cmd_reattach(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
 /// `bird resume` and `bird restart`.
 fn cmd_relaunch(args: &[&str], json_out: bool, resume: bool) -> Result<Outcome, BirdError> {
     let usage_text = if resume {
-        "usage: bird resume <id|name> [--stop]"
+        "usage: bird resume <id|name> [--stop] [--model M]"
     } else {
-        "usage: bird restart <id|name> [--stop]"
+        "usage: bird restart <id|name> [--stop] [--model M]"
     };
     let stop = args.contains(&"--stop");
-    let rest: Vec<&str> = args.iter().copied().filter(|a| *a != "--stop").collect();
+    let mut model = None;
+    let mut rest: Vec<&str> = Vec::new();
+    let mut it = args.iter().copied().filter(|a| *a != "--stop");
+    while let Some(a) = it.next() {
+        if a == "--model" {
+            model = Some(it.next().ok_or_else(|| usage(usage_text))?);
+        } else {
+            rest.push(a);
+        }
+    }
     let key = one_name(&rest, usage_text)?;
     let runtime_dir = prepared_runtime()?;
     let method = if resume { "pane.resume" } else { "pane.restart" };
-    let result = call(
-        &runtime_dir,
-        method,
-        json!({"name": key, "stop": stop}),
-        Duration::from_secs(30),
-    )?;
+    let mut params = json!({"name": key, "stop": stop});
+    if let Some(m) = model {
+        params["model"] = json!(m);
+    }
+    let result = call(&runtime_dir, method, params, Duration::from_secs(30))?;
     if json_out {
         return Ok(ok(result.to_string()));
     }

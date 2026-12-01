@@ -740,3 +740,244 @@ fn resize_while_attached_redraws_the_app_at_the_new_size() {
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
 }
+
+// Split panes -----------------------------------------------------------------
+
+/// A fake agent: prints a mark, then echoes what it gets (`cat -v`).
+fn fake_agent(env: &Env, prog: &str) -> String {
+    let dir = env.base.join("fakebin");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(prog);
+    fs::write(&path, "#!/bin/sh\nprintf 'MARK-%s\\n' \"$BIRD_MARK\"\nstty raw -echo\nexec cat -v\n").unwrap();
+    let _ = Command::new("/bin/chmod").args(["755"]).arg(&path).status();
+    path.display().to_string()
+}
+
+fn run_marked(env: &Env, name: &str, argv: &[&str]) {
+    let mark = format!("BIRD_MARK={name}");
+    let work = env.base.join("work").display().to_string();
+    let mut full = vec!["run", "--name", name, "--cwd", work.as_str(), "--", "/usr/bin/env", mark.as_str()];
+    full.extend_from_slice(argv);
+    ok(&env.bird(&full));
+}
+
+fn pane_size(env: &Env, name: &str) -> (u64, u64) {
+    let get: serde_json::Value = serde_json::from_slice(&env.bird(&["get", name, "--json"]).stdout).unwrap_or_default();
+    (get["cols"].as_u64().unwrap_or(0), get["rows"].as_u64().unwrap_or(0))
+}
+
+fn wait_size(t: &mut Term, env: &Env, name: &str, want: (u64, u64)) -> (u64, u64) {
+    let end = Instant::now() + Duration::from_secs(6);
+    while pane_size(env, name) != want && Instant::now() < end {
+        t.pump(100);
+    }
+    pane_size(env, name)
+}
+
+fn read_of(env: &Env, name: &str) -> String {
+    String::from_utf8_lossy(&env.bird(&["read", name]).stdout).to_string()
+}
+
+fn layout_file(env: &Env) -> serde_json::Value {
+    serde_json::from_str(&fs::read_to_string(env.base.join("cfg/bird/tui-layout.json")).unwrap_or_default()).unwrap_or_default()
+}
+
+/// The split view, end to end: open, split right and down to a 2x2 grid
+/// with the picker, greyed splits at 4, focus by arrows, typing to the
+/// focused agent, zoom, close (the agent keeps running), each agent sized
+/// to its pane through a window resize, and back to the app.
+#[test]
+fn split_view_layouts_menu_picker_zoom_close_and_sizes() {
+    let env = Env::new(true);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    let sh = ["/bin/sh", "-c", "printf 'MARK-%s\\n' \"$BIRD_MARK\"; stty raw -echo; exec cat -v"];
+    for n in ["a1", "a2", "a3", "a4", "a5"] {
+        run_marked(&env, n, &sh);
+    }
+    assert!(t.wait_for("a5", 10), "{}", t.screen());
+    // The list shows a1 first; v opens the split view on it.
+    t.send(b"v");
+    assert!(t.wait_for("split 1/4", 5), "{}", t.screen());
+    let lines = t.vt.screen_lines();
+    assert!(lines[2].contains("a1"), "the title bar names the agent: {}", lines[2]);
+    assert!(lines[39].contains("Ctrl-] s split") && lines[39].contains("Ctrl-] d back"), "{}", lines[39]);
+    // One pane at 120x40: the agent fills it (118 x 35).
+    assert_eq!(wait_size(&mut t, &env, "a1", (118, 35)), (118, 35));
+    assert!(t.wait_for("MARK-a1", 5), "{}", t.screen());
+
+    // Ctrl-] s: the menu; Enter on Split right: the picker; Enter: a2.
+    t.send(b"\x1ds");
+    assert!(t.wait_for("PANE", 3) && t.wait_for("Split right", 1), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("NEW PANE  split right", 3), "{}", t.screen());
+    assert!(t.screen().contains("Or start a new one") && t.screen().contains("Folder"), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("split 2/4", 5), "{}", t.screen());
+    assert_eq!(wait_size(&mut t, &env, "a1", (58, 35)), (58, 35));
+    assert_eq!(wait_size(&mut t, &env, "a2", (58, 35)), (58, 35));
+    // Typing goes to the focused (new) pane.
+    t.send(b"to-a2");
+    let end = Instant::now() + Duration::from_secs(5);
+    while !read_of(&env, "a2").contains("to-a2") && Instant::now() < end {
+        t.pump(100);
+    }
+    assert!(read_of(&env, "a2").contains("to-a2"));
+    assert!(!read_of(&env, "a1").contains("to-a2"));
+
+    // Split down (a3 under a2), then focus a1 and split down (a4): 2x2.
+    t.send(b"\x1ds");
+    assert!(t.wait_for("Split down", 3), "{}", t.screen());
+    t.send(b"\x1b[B");
+    t.pump(150);
+    t.send(b"\r");
+    assert!(t.wait_for("NEW PANE  split down", 3), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("split 3/4", 5), "{}", t.screen());
+    t.send(b"\x1d\x1b[D");
+    t.pump(200);
+    t.send(b"\x1ds");
+    assert!(t.wait_for("Split down", 3), "{}", t.screen());
+    t.send(b"\x1b[B");
+    t.pump(150);
+    t.send(b"\r\r");
+    assert!(t.wait_for("split 4/4", 5), "{}", t.screen());
+    for n in ["a1", "a2", "a3", "a4"] {
+        assert_eq!(wait_size(&mut t, &env, n, (58, 16)), (58, 16), "{n} in a 2x2 grid");
+    }
+    // At four, the splits are greyed with "4 max".
+    t.send(b"\x1ds");
+    assert!(t.wait_for("4 max", 3), "{}", t.screen());
+    assert!(t.screen().contains("4 panes: close one to split"), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("SWAP AGENT", 3), "Enter starts on Swap, the first usable row: {}", t.screen());
+    assert!(t.screen().contains("a5"), "{}", t.screen());
+    t.send(b"\x1b");
+    t.pump(300);
+    assert!(!t.screen().contains("SWAP AGENT"), "{}", t.screen());
+
+    // Zoom: the focused agent (a4) takes the whole area, then back.
+    t.send(b"\x1dz");
+    assert!(t.wait_for("split 4/4 · zoom", 3), "{}", t.screen());
+    assert_eq!(wait_size(&mut t, &env, "a4", (118, 35)), (118, 35));
+    t.send(b"\x1dz");
+    assert_eq!(wait_size(&mut t, &env, "a4", (58, 16)), (58, 16));
+    // Focus up (a1), type there.
+    t.send(b"\x1d\x1b[A");
+    t.pump(200);
+    t.send(b"to-a1");
+    let end = Instant::now() + Duration::from_secs(5);
+    while !read_of(&env, "a1").contains("to-a1") && Instant::now() < end {
+        t.pump(100);
+    }
+    assert!(read_of(&env, "a1").contains("to-a1"), "{}", t.screen());
+
+    // Close a1's pane: three left, a1 keeps running.
+    t.send(b"\x1dx");
+    assert!(t.wait_for("split 3/4", 3), "{}", t.screen());
+    assert!(t.screen().contains("a1 keeps running"), "{}", t.screen());
+    let get = String::from_utf8_lossy(&env.bird(&["get", "a1", "--json"]).stdout).to_string();
+    assert!(get.contains("\"lifecycle\":\"running\""), "{get}");
+    // The window grows: every agent follows its pane.
+    t.resize(150, 45);
+    // 3 panes at 150x45: a4 left (75 wide, full height 43), a2 / a3 right.
+    assert_eq!(wait_size(&mut t, &env, "a4", (73, 40)), (73, 40));
+    assert_eq!(wait_size(&mut t, &env, "a2", (73, 19)), (73, 19));
+    // All that splitting and resizing: no agent ever read as working.
+    let events = String::from_utf8_lossy(&env.bird(&["events", "--since", "0", "--json"]).stdout).to_string();
+    assert!(!events.contains("\"to\":\"working\""), "resizes are not work: {events}");
+    // The layout is saved as it changes.
+    let saved = layout_file(&env);
+    assert_eq!(saved["open"], true, "{saved}");
+    // Ctrl-] d: back to the app, layout kept (closed).
+    t.send(b"\x1dd");
+    assert!(t.wait_for("─ AGENTS ", 5), "{}", t.screen());
+    assert_eq!(layout_file(&env)["open"], false);
+    // v on an agent in the saved layout (a2, under a1) brings it back.
+    t.send(b"\x1b[B");
+    t.pump(200);
+    t.send(b"v");
+    assert!(t.wait_for("split 3/4", 5), "{}", t.screen());
+    t.send(b"\x1dd");
+    assert!(t.wait_for("─ AGENTS ", 5), "{}", t.screen());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}
+
+/// The new-pane form starts an agent (tool, model, folder, auto name); a
+/// right-click opens the pane menu (tui.mouse on); Change model asks, then
+/// restarts the agent with the new model; and the split view that was open
+/// at quit comes back on the next start.
+#[test]
+fn split_view_new_agent_right_click_model_and_restore() {
+    let env = Env::new(true);
+    ok(&env.bird(&["config", "tui.mouse", "on"]));
+    let claude = fake_agent(&env, "claude");
+    ok(&env.bird(&["harness", "add", "fake", "--command", &claude, "--label", "Fake"]));
+    ok(&env.bird(&["harness", "disable", "grok"]));
+    ok(&env.bird(&["harness", "disable", "claude"]));
+    ok(&env.bird(&["harness", "disable", "codex"]));
+    run_marked(&env, "c1", &[&claude, "--model", "opus"]);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("c1", 8), "{}", t.screen());
+    t.send(b"v");
+    assert!(t.wait_for("split 1/4", 5), "{}", t.screen());
+    // The title bar: harness and model.
+    assert!(t.wait_for("claude · opus", 5), "{}", t.screen());
+
+    // Right-click in the pane: the menu at the pointer.
+    t.send(b"\x1b[<2;30;10M\x1b[<2;30;10m");
+    assert!(t.wait_for("Split right", 3), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("NEW PANE", 3), "{}", t.screen());
+    // No other agent: the form has the focus. Model, then Open.
+    assert!(t.screen().contains("fake-work"), "the auto name is <tool>-<folder>: {}", t.screen());
+    t.send(b"\t");
+    t.send(b"sonnet");
+    t.send(b"\t\t\t");
+    t.send(b"\r");
+    assert!(t.wait_for("split 2/4", 8), "{}", t.screen());
+    let get: serde_json::Value = serde_json::from_slice(&env.bird(&["get", "fake-work", "--json"]).stdout).unwrap();
+    assert_eq!(get["model_requested"], "sonnet", "{get}");
+    assert_eq!(get["harness"], "fake", "{get}");
+
+    // Change model on c1: asks, then restarts it with --model haiku.
+    t.send(b"\x1d\x1b[D");
+    t.pump(200);
+    t.send(b"\x1dm");
+    assert!(t.wait_for("CHANGE MODEL  c1", 3), "{}", t.screen());
+    let pid0 = serde_json::from_slice::<serde_json::Value>(&env.bird(&["get", "c1", "--json"]).stdout).unwrap()["pid"].clone();
+    // opus (current) / sonnet / haiku: pick haiku.
+    for _ in 0..6 {
+        if t.screen().contains("●  haiku") {
+            break;
+        }
+        t.send(b"\x1b[B");
+        t.pump(200);
+    }
+    assert!(t.screen().contains("●  haiku"), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("Restart with model", 3), "{}", t.screen());
+    assert!(t.screen().contains("This restarts c1 with --model haiku"), "{}", t.screen());
+    let still: serde_json::Value = serde_json::from_slice(&env.bird(&["get", "c1", "--json"]).stdout).unwrap();
+    assert_eq!(still["pid"], pid0, "nothing changes before the confirm");
+    t.send(b"\r");
+    assert!(t.wait_for("restarted with --model haiku", 8), "{}", t.screen());
+    let get: serde_json::Value = serde_json::from_slice(&env.bird(&["get", "c1", "--json"]).stdout).unwrap();
+    assert_eq!(get["model_requested"], "haiku", "{get}");
+    assert_ne!(get["pid"], pid0);
+    assert!(t.wait_for("MARK-c1", 8), "the pane reconnects to the new process: {}", t.screen());
+
+    // Quit while the split view is open (SIGTERM): the next start brings
+    // it back with both panes.
+    unsafe { libc::kill(t.pty.pid, libc::SIGTERM) };
+    t.wait_exit(5);
+    assert_eq!(layout_file(&env)["open"], true);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("split 2/4", 8), "{}", t.screen());
+    assert!(t.screen().contains("c1") && t.screen().contains("fake-work"), "{}", t.screen());
+    t.send(b"\x1dd");
+    assert!(t.wait_for("─ AGENTS ", 5), "{}", t.screen());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}

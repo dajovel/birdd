@@ -428,9 +428,9 @@ pub(super) static COMMANDS: &[CommandDef] = &[
     CommandDef {
         name: "resume",
         aliases: &[],
-        usage: &["resume <id|name> [--stop]"],
+        usage: &["resume <id|name> [--stop] [--model M]"],
         purpose: "Start the agent again on its own conversation, or clean when there is none. Refuses a live pane unless --stop.",
-        args: &[("<id|name>", "pane id or name"), ("--stop", "stop a live pane first")],
+        args: &[("<id|name>", "pane id or name"), ("--stop", "stop a live pane first"), ("--model M", "launch with this model from now on (replaces the --model in its argv)")],
         output: "the launch: {\"name\",\"pid\",\"resumed\"?,...}",
         example: "bird resume api --json",
         ask_first: true,
@@ -439,9 +439,9 @@ pub(super) static COMMANDS: &[CommandDef] = &[
     CommandDef {
         name: "restart",
         aliases: &[],
-        usage: &["restart <id|name> [--stop]"],
+        usage: &["restart <id|name> [--stop] [--model M]"],
         purpose: "Run the original argv in the original cwd. Refuses a live pane unless --stop.",
-        args: &[("<id|name>", "pane id or name"), ("--stop", "stop a live pane first")],
+        args: &[("<id|name>", "pane id or name"), ("--stop", "stop a live pane first"), ("--model M", "launch with this model from now on (replaces the --model in its argv)")],
         output: "the launch: {\"name\",\"pid\",...}",
         example: "bird restart api --json",
         ask_first: true,

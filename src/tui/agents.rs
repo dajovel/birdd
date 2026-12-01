@@ -258,6 +258,7 @@ impl Agents {
         let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).collect() };
         match key {
             Key::Enter if live => Action::Attach { name, observe: false },
+            Key::Char('v') => Action::Split(name),
             Key::Char('o') if live => Action::Attach { name, observe: true },
             Key::Enter | Key::Char('o') => Action::Toast(format!("{name} has exited: r resumes it, R restarts it"), false),
             Key::Char('p') => {

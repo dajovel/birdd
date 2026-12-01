@@ -300,7 +300,10 @@ directly, so it works while birdd is stopped and while the inbox is off.
 ## Discover
 
 People have an app for all of this: bare `birdd` in an interactive terminal,
-or `bird tui`. It needs a terminal, so agents do not run it; use the
+or `bird tui`. It can show up to four agents at once in split panes (`v`
+on the Agents tab, or `Ctrl-] s` while attached); each pane holds a
+writable attach, so `bird attach NAME` to an agent on screen there gets
+`attach_busy` (or `--observe`). It needs a terminal, so agents do not run it; use the
 commands here. Bare `birdd` without a terminal (one-shot shells, launchd)
 is still the daemon; to start the daemon on purpose use `bird daemon start`.
 
@@ -419,6 +422,7 @@ bird reattach NAME               # live: attach; exited: print the frozen screen
 bird resume NAME                 # reopen the agent's own conversation, or restart clean
                                  # (session id from hooks, or read from the agent's own records)
 bird restart NAME                # run the original argv in the original cwd
+bird resume NAME --stop --model M   # (and restart) a new model, kept for later launches
 bird remove NAME
 bird daemon restart              # restart birdd; live panes come back, resumed where possible
 ```

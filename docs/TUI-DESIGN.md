@@ -328,6 +328,7 @@ next field (inside a dialog, Tab moves between fields, not tabs).
 | `R` | restart (asks, same rule) | `bird restart NAME` |
 | `x` | remove (asks; says how many inbox entries go with it) | `bird remove NAME` |
 | `S` | toggle priority / name order | |
+| `v` | split view on this agent (its saved layout when it holds it) | `pane.attach` write, one per pane |
 
 Destructive keys are lowercase-but-confirmed: every stop, resume, restart,
 and remove opens a dialog that names the agent and shows the command, with
@@ -342,7 +343,51 @@ Cancel focused. There is no "don't ask again".
 | `Ctrl-]` then `Ctrl-]` | send one real `Ctrl-]` |
 | `Ctrl-]` then `n` / `p` | detach and attach to the next / previous agent in list order |
 | `Ctrl-]` then `?` | show this table in the top bar for 4 s |
+| `Ctrl-]` then `s` | open the split view on this agent, with its pane menu |
 | `Ctrl-]` then anything else | nothing is sent; the top bar says "Ctrl-] d detaches" |
+
+### Split view
+
+Up to four agents on screen at once (mockups: `docs/tui-mockup-splits-*.svg`).
+The tab bar says `split N/4` (`· zoom` while zoomed). Each pane has a
+rounded border (teal when focused) and a title bar: state glyph, agent
+name, harness, model, state word (`observe` when another client holds the
+writable attach). Typing goes to the focused pane.
+
+| Key | Action |
+|---|---|
+| any key | sent to the focused agent unchanged |
+| `Ctrl-]` then `s`, or a right-click (`tui.mouse` on) | the pane menu: Split right, Split down, Swap agent, Change model, Close pane; at 4 panes both splits are greyed with `4 max` |
+| `Ctrl-]` then an arrow | focus the pane in that direction |
+| `Ctrl-]` then `z` | zoom the focused pane to the whole area / back |
+| `Ctrl-]` then `x` | close the pane; the agent keeps running (the last pane goes back to the app) |
+| `Ctrl-]` then `w` | swap another agent into this pane (the picker) |
+| `Ctrl-]` then `m` | change model: pick or type one, then confirm; runs `bird resume NAME --stop --model M` |
+| `Ctrl-]` then `n` / `p` | focus the next / previous pane |
+| `Ctrl-]` then `d` (or `q`) | back to the app; the layout is kept |
+| `Ctrl-]` then `Ctrl-]` | send one real `Ctrl-]` |
+| `Ctrl-]` then `?` | the split keys |
+| click / drag a divider | focus a pane / resize the two sides (`tui.mouse` on) |
+
+The new-pane picker (Split right / down, Swap) lists the agents not on
+screen, then a form for a new one: Tool (the enabled harnesses), Model
+(passed as `--model`), Folder (the focused agent's, to start), Name (empty:
+`<tool>-<folder>`, then `-2`, `-3`, as `bird new`). Change model shows the
+current model, the known ones for that harness, and a free-text one; the
+second step warns that the agent restarts (and loses an open question)
+and resumes its conversation only when a session id is known.
+
+Each pane holds its own attach, write mode (observe when someone else is
+attached for writing), sized to the pane's area under its title bar: every
+agent fills its pane, and follows splits, closes, zoom, and window resizes.
+birdd holds an agent's state through the redraw a resize causes, so a split
+never reads as `working` or `done`.
+
+The layout (the split tree, ratios, focus, zoom) is saved to
+`tui-layout.json` next to `config.json` (0600) on every change. `Ctrl-] d`
+keeps it closed; quitting the app while the split view is open (or a
+SIGTERM) keeps it open, and the next start opens it again. Agents removed
+meanwhile drop out of it.
 
 The top bar shows `LEADER` while a leader is pending. There is no timeout:
 the next key always completes it. A paste never triggers the leader (pasted

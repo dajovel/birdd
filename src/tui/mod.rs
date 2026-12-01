@@ -15,6 +15,7 @@ pub mod keys;
 pub mod preview;
 pub mod render;
 pub mod settings;
+pub mod split;
 pub mod term;
 pub mod theme;
 pub mod ui;
@@ -86,6 +87,8 @@ pub enum Action {
     Copy(String),
     /// Show this agent on the Agents tab.
     Goto(String),
+    /// Open the split view on this agent.
+    Split(String),
 }
 
 pub fn cmds_wrap(text: &str, w: usize) -> Vec<String> {
@@ -134,6 +137,9 @@ pub struct App {
     pub running: Vec<(String, String)>,
     /// An attach the event loop should start.
     pub attach: Option<(String, bool)>,
+    /// The split view the event loop should open: (agent, open its menu);
+    /// an empty name restores the saved layout.
+    pub split_want: Option<(String, bool)>,
     pub rt: Option<std::path::PathBuf>,
     pub preview: Option<preview::Preview>,
     /// The pane the preview should show, and since when it was wanted.
@@ -167,6 +173,7 @@ impl App {
             refresh: None,
             running: Vec::new(),
             attach: None,
+            split_want: None,
             rt: None,
             preview: None,
             preview_want: None,
@@ -420,6 +427,7 @@ impl App {
             Action::Dialog(d) => self.dialog = Some(d),
             Action::Run { tag, argv } => self.run(&tag, argv),
             Action::Attach { name, observe } => self.attach = Some((name, observe)),
+            Action::Split(name) => self.split_want = Some((name, false)),
             Action::Goto(name) => {
                 if let Some(id) = self.agents.panes.iter().find(|p| agents::name_of(p) == name).and_then(|p| p["id"].as_str()) {
                     self.agents.sel_id = Some(id.to_string());
@@ -604,7 +612,13 @@ impl App {
     }
 
     fn draw_tabbar(&self, buf: &mut Buffer) {
-        buf.fill(Rect::new(0, 0, self.w, 1), theme::bar());
+        self.draw_tabbar_with(buf, None);
+    }
+
+    /// The tab bar, with an optional note (the split view's `split N/4`).
+    fn draw_tabbar_with(&self, buf: &mut Buffer, note: Option<&str>) {
+        let w = buf.w;
+        buf.fill(Rect::new(0, 0, w, 1), theme::bar());
         let mut x = 1;
         let mut hits = self.tab_hits.borrow_mut();
         hits.clear();
@@ -640,6 +654,12 @@ impl App {
             x += 1;
         }
         drop(hits);
+        if let Some(note) = note {
+            let nx = (x + 3).max(w * 3 / 5);
+            if w > nx + crate::width::str_width(note) as u16 + 22 {
+                buf.put(nx, 0, note, theme::bar_dim(), w - nx);
+            }
+        }
         let (word, color) = if !self.agents.loaded {
             ("connecting", theme::DIM)
         } else if !self.agents.up {
@@ -817,6 +837,7 @@ fn event_loop(app: &mut App, wake: i32, rx: &Receiver<data::Msg>) -> i32 {
     let mut last_frame = Instant::now() - Duration::from_secs(1);
     let mut frame_wait: Option<i32>;
     let mut buf = vec![0u8; 16 * 1024];
+    let mut restored = false;
     loop {
         if term::QUIT.load(std::sync::atomic::Ordering::SeqCst) || app.quit {
             return 0;
@@ -833,6 +854,24 @@ fn event_loop(app: &mut App, wake: i32, rx: &Receiver<data::Msg>) -> i32 {
         while let Ok(msg) = rx.try_recv() {
             app.on_msg(msg);
             dirty = true;
+        }
+        // The split view that was open at the last quit comes back.
+        if !restored && app.agents.loaded {
+            restored = true;
+            if let Some((layout, true)) = split::load() {
+                if app.agents.up && layout.leaves().iter().any(|n| app.agents.panes.iter().any(|p| agents::name_of(p) == n)) {
+                    app.split_want = Some((String::new(), false));
+                }
+            }
+        }
+        if let Some((name, menu)) = app.split_want.take() {
+            run_split(app, rx, wake, name, menu);
+            term::WINCH.store(false, std::sync::atomic::Ordering::SeqCst);
+            app.refit(term::size());
+            renderer.invalidate();
+            cursor_was = None;
+            dirty = true;
+            continue;
         }
         if let Some((name, observe)) = app.attach.take() {
             run_attach(app, name, observe, wake);
@@ -968,6 +1007,11 @@ fn run_attach(app: &mut App, mut name: String, observe: bool, wake: i32) {
                 app.quit = true;
                 break;
             }
+            Ok(attach::End::Split) => {
+                term::reenter();
+                app.split_want = Some((name.clone(), true));
+                break;
+            }
             Err(e) => {
                 let busy = e.starts_with("attach_busy");
                 let msg = if busy {
@@ -982,6 +1026,33 @@ fn run_attach(app: &mut App, mut name: String, observe: bool, wake: i32) {
     }
     // The window may have changed meanwhile: reopen the preview at its size.
     app.refit(term::size());
+    app.poke();
+    app.sync_preview();
+}
+
+/// The split view: on `name` (its saved layout when that holds it, else
+/// one pane), or the saved layout when `name` is empty.
+fn run_split(app: &mut App, rx: &Receiver<data::Msg>, wake: i32, name: String, menu: bool) {
+    app.preview = None;
+    let saved = split::load().map(|(l, _)| l);
+    let layout = if name.is_empty() {
+        match saved {
+            Some(l) => l,
+            None => return,
+        }
+    } else {
+        match saved {
+            Some(mut l) if l.leaves().contains(&name) => {
+                l.focus = name;
+                l
+            }
+            _ => split::Layout::single(&name),
+        }
+    };
+    if let split::End::Quit = split::run(app, rx, wake, layout, menu) {
+        app.quit = true;
+    }
+    term::reenter();
     app.poke();
     app.sync_preview();
 }
