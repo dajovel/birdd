@@ -78,9 +78,9 @@ impl Commands {
             return vec![("Enter", "keep"), ("Esc", "clear")];
         }
         if self.running.is_some() {
-            return vec![("Ctrl-C", "stop the running command"), ("Tab", "next tab")];
+            return vec![("Ctrl-C", "stop the running command"), ("Tab", "birdd menu")];
         }
-        vec![("/", "search"), ("Enter", "run…"), ("y", "copy example"), ("o", "last output"), ("Tab", "next tab"), ("?", "keys")]
+        vec![("/", "search"), ("Enter", "run…"), ("y", "copy example"), ("o", "last output"), ("Tab", "birdd menu"), ("?", "keys")]
     }
 
     pub fn help() -> Vec<(&'static str, &'static str)> {

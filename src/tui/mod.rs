@@ -151,6 +151,12 @@ pub struct App {
     /// Where each tab label was drawn (x from, x to), for mouse clicks.
     pub tab_hits: std::cell::RefCell<Vec<(u16, u16, Tab)>>,
     pub color: ColorMode,
+    /// Focus is on the `birdd` header (Tab moves it there and back).
+    pub header: bool,
+    /// The `birdd` menu is open, with this row selected.
+    pub menu: Option<usize>,
+    /// Where each menu row was drawn, for mouse clicks.
+    pub menu_hits: std::cell::RefCell<Vec<(Rect, Tab)>>,
 }
 
 impl App {
@@ -183,6 +189,9 @@ impl App {
             preview_want: None,
             tab_hits: Default::default(),
             color: ColorMode::True,
+            header: false,
+            menu: None,
+            menu_hits: Default::default(),
         }
     }
 
@@ -198,10 +207,20 @@ impl App {
             MouseKind::Press(0) => 0,
             _ => return false,
         };
+        if self.menu.is_some() && scroll == 0 {
+            let hit = self.menu_hits.borrow().iter().find(|(r, _)| r.contains(m.x, m.y)).map(|h| h.1);
+            match hit {
+                Some(tab) => self.open_view(tab),
+                None => self.menu = None,
+            }
+            return true;
+        }
         if m.y < TOP && scroll == 0 {
-            let hit = self.tab_hits.borrow().iter().find(|(a, b, _)| m.x >= *a && m.x < *b).map(|h| h.2);
-            if let Some(tab) = hit {
-                self.tab = tab;
+            // A click on `birdd` opens its menu.
+            let hit = self.tab_hits.borrow().iter().any(|(a, b, _)| m.x >= *a && m.x < *b);
+            if hit {
+                self.header = true;
+                self.menu = Some(0);
                 return true;
             }
             return false;
@@ -489,13 +508,6 @@ impl App {
         out
     }
 
-    fn cycle(&mut self, delta: isize) {
-        let tabs = self.tabs();
-        let at = tabs.iter().position(|t| *t == self.tab).unwrap_or(0) as isize;
-        let n = tabs.len() as isize;
-        self.tab = tabs[((at + delta) % n + n) as usize % n as usize];
-    }
-
     pub fn toast(&mut self, text: impl Into<String>, error: bool) {
         self.toast = Some(Toast { text: text.into(), error, until: Instant::now() + Duration::from_secs(4) });
     }
@@ -532,21 +544,92 @@ impl App {
         if let Key::Mouse(m) = key {
             return self.mouse(m);
         }
+        if self.menu.is_some() {
+            return self.menu_key(key);
+        }
+        if self.header {
+            return self.header_key(key);
+        }
         if self.tab_typing() {
             return self.tab_key(key);
         }
         match key {
-            Key::Tab => self.cycle(1),
-            Key::BackTab => self.cycle(-1),
-            Key::Char(c @ '1'..='4') => {
-                let tabs = self.tabs();
-                if let Some(t) = tabs.get((c as u8 - b'1') as usize) {
-                    self.tab = *t;
-                }
+            // Tab moves focus to the `birdd` header (and back from there).
+            Key::Tab | Key::BackTab => {
+                self.header = true;
+                self.agents.focus_preview = false;
+            }
+            // Commands, Config, and Inbox: Esc goes back to the agents.
+            Key::Esc if self.tab != Tab::Agents => {
+                self.tab = Tab::Agents;
+                self.sync_preview();
             }
             Key::Char('?') => self.panel = Some(keys::Panel::new(self.tab)),
             Key::Char('q') | Key::Ctrl('c') => self.quit = true,
             key => return self.tab_key(key),
+        }
+        true
+    }
+
+    /// The views the `birdd` menu opens, in order: Commands, Config, and
+    /// Inbox while the inbox is on.
+    pub fn menu_items(&self) -> Vec<Tab> {
+        let mut out = vec![Tab::Commands, Tab::Config];
+        if self.inbox_on {
+            out.push(Tab::Inbox);
+        }
+        out
+    }
+
+    /// Show a view and give it the focus (the menu closes).
+    fn open_view(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.menu = None;
+        self.header = false;
+        if tab == Tab::Agents {
+            self.sync_preview();
+        }
+    }
+
+    /// Keys while `birdd` has the focus and its menu is closed.
+    fn header_key(&mut self, key: Key) -> bool {
+        match key {
+            Key::Tab | Key::BackTab | Key::Esc => self.header = false,
+            Key::Enter | Key::Down | Key::Char(' ') | Key::Char('j') => self.menu = Some(0),
+            Key::Char('?') => self.panel = Some(keys::Panel::new(self.tab)),
+            Key::Char('q') | Key::Ctrl('c') => self.quit = true,
+            _ => return false,
+        }
+        true
+    }
+
+    /// Keys while the `birdd` menu is open: ↑↓ choose, Enter opens, Esc
+    /// closes, and c, g, i jump to Commands, Config, Inbox.
+    fn menu_key(&mut self, key: Key) -> bool {
+        let items = self.menu_items();
+        let sel = self.menu.unwrap_or(0).min(items.len() - 1);
+        match key {
+            Key::Up | Key::Char('k') => self.menu = Some(sel.saturating_sub(1)),
+            Key::Down | Key::Char('j') => self.menu = Some((sel + 1).min(items.len() - 1)),
+            Key::Enter => self.open_view(items[sel]),
+            Key::Esc => self.menu = None,
+            Key::Tab | Key::BackTab => {
+                self.menu = None;
+                self.header = false;
+            }
+            Key::Char(c @ ('c' | 'g' | 'i')) => {
+                let want = match c {
+                    'c' => Tab::Commands,
+                    'g' => Tab::Config,
+                    _ => Tab::Inbox,
+                };
+                if !items.contains(&want) {
+                    return false;
+                }
+                self.open_view(want);
+            }
+            Key::Ctrl('c') | Key::Char('q') => self.quit = true,
+            _ => return false,
         }
         true
     }
@@ -598,6 +681,10 @@ impl App {
         self.draw_tabbar(&mut buf);
         let body = Rect::new(0, TOP, self.w, self.h - TOP - 1);
         let mut cursor = self.draw_body(&mut buf, body);
+        if let Some(sel) = self.menu {
+            self.draw_menu(&mut buf, sel);
+            cursor = None;
+        }
         if let Some(p) = &self.panel {
             p.draw(&mut buf, self.left_rect(body), self.opts.ascii);
             cursor = None;
@@ -621,65 +708,36 @@ impl App {
         self.draw_tabbar_with(buf, None);
     }
 
-    /// The tab bar, with an optional note (the split view's `split N/4`).
-    /// No fill anywhere: the active tab's word sits in a rounded box in
-    /// the focus colour (0 spaces inside), the others are plain text.
+    /// The header, with an optional note (the split view's `split N/4`).
+    /// Only the word `birdd`: plain teal bold, or in a tight rounded box in
+    /// the focus colour while it has the focus (Enter opens its menu).
     fn draw_tabbar_with(&self, buf: &mut Buffer, note: Option<&str>) {
         let w = buf.w;
         buf.fill(Rect::new(0, 0, w, TOP), theme::base());
         let y = 1;
-        let mut x = 1;
+        let mut x = 2;
         let mut hits = self.tab_hits.borrow_mut();
         hits.clear();
-        x += buf.put(x, y, "birdd", Style::new(theme::FOCUS, theme::SURFACE).bold(), 5);
-        x += 1;
-        x += buf.put(x, y, if self.opts.ascii { "|" } else { "│" }, theme::dim(), 1);
-        x += 3;
-        let l = theme::lines(self.opts.ascii);
-        let edge = Style::new(theme::FOCUS, theme::SURFACE);
-        for tab in self.tabs() {
-            let mut label = tab.label().to_string();
-            let mut badge = String::new();
-            if tab == Tab::Inbox && self.inbox.unread() > 0 {
-                label = format!("{label} {}", self.inbox.unread());
+        if self.header && note.is_none() {
+            let l = theme::lines(self.opts.ascii);
+            let edge = Style::new(theme::FOCUS, theme::SURFACE);
+            let (x0, x1) = (x - 1, x + 5);
+            for bx in x0 + 1..x1 {
+                buf.set(bx, 0, l.h, edge);
+                buf.set(bx, 2, l.h, edge);
             }
-            if tab == Tab::Agents && self.agents.up {
-                label = format!("{label} {}", self.agents.panes.len());
-                let waiting = self.agents.waiting_count();
-                if waiting > 0 {
-                    badge = format!(" {}{waiting}", theme::State::Waiting.glyph(self.opts.ascii));
-                }
-            }
-            let tw = (crate::width::str_width(&label) + crate::width::str_width(&badge)) as u16;
-            if x + tw + 2 > w {
-                break;
-            }
-            let start = x - 1;
-            if tab == self.tab {
-                // The box: borders in the cells right before and after the word.
-                let (x0, x1) = (x - 1, x + tw);
-                for bx in x0 + 1..x1 {
-                    buf.set(bx, 0, l.h, edge);
-                    buf.set(bx, 2, l.h, edge);
-                }
-                buf.set(x0, 0, l.tl, edge);
-                buf.set(x1, 0, l.tr, edge);
-                buf.set(x0, 1, l.v, edge);
-                buf.set(x1, 1, l.v, edge);
-                buf.set(x0, 2, l.bl, edge);
-                buf.set(x1, 2, l.br, edge);
-                buf.put(x, y, &label, theme::base().bold(), tw);
-            } else {
-                buf.put(x, y, &label, theme::text2(), tw);
-            }
-            if !badge.is_empty() {
-                let lw = crate::width::str_width(&label) as u16;
-                buf.put(x + lw, y, &badge, Style::new(theme::WAITING, theme::SURFACE).bold(), tw - lw);
-            }
-            x += tw;
-            hits.push((start, x + 1, tab));
-            x += 3;
+            buf.set(x0, 0, l.tl, edge);
+            buf.set(x1, 0, l.tr, edge);
+            buf.set(x0, 1, l.v, edge);
+            buf.set(x1, 1, l.v, edge);
+            buf.set(x0, 2, l.bl, edge);
+            buf.set(x1, 2, l.br, edge);
+            buf.put(x, y, "birdd", theme::base().bold(), 5);
+        } else {
+            buf.put(x, y, "birdd", Style::new(theme::FOCUS, theme::SURFACE).bold(), 5);
         }
+        hits.push((x - 1, x + 6, Tab::Agents));
+        x += 6;
         drop(hits);
         if let Some(note) = note {
             let nx = (x + 3).max(w * 3 / 5);
@@ -697,11 +755,45 @@ impl App {
         }
     }
 
+    /// The `birdd` menu: a rounded box dropped under the header, over the
+    /// view, one row per view with its jump key; Inbox has its unread count.
+    fn draw_menu(&self, buf: &mut Buffer, sel: usize) {
+        let items = self.menu_items();
+        let ascii = self.opts.ascii;
+        let r = Rect::new(1, TOP, 20.min(self.w.saturating_sub(2)), items.len() as u16 + 2);
+        buf.fill(r, theme::base());
+        ui::draw_border(buf, r, theme::FOCUS, ascii);
+        let mut hits = self.menu_hits.borrow_mut();
+        hits.clear();
+        let iw = r.w - 2;
+        for (i, tab) in items.iter().enumerate() {
+            let y = r.y + 1 + i as u16;
+            let chosen = i == sel.min(items.len() - 1);
+            let style = if chosen { theme::base().bold() } else { theme::text2() };
+            buf.put(r.x + 2, y, tab.label(), style, iw - 1);
+            if *tab == Tab::Inbox && self.inbox.unread() > 0 {
+                let badge = format!("{}{}", theme::State::Waiting.glyph(ascii), self.inbox.unread());
+                buf.put(r.x + 8, y, &badge, Style::new(theme::WAITING, theme::SURFACE).bold(), iw.saturating_sub(9));
+            }
+            let key = match tab {
+                Tab::Commands => "c",
+                Tab::Config => "g",
+                _ => "i",
+            };
+            buf.put(r.right() - 3, y, key, theme::dim(), 1);
+            if chosen {
+                ui::select_row(buf, r.x + 1, y, iw, true, ascii);
+            }
+            hits.push((Rect::new(r.x + 1, y, iw, 1), *tab));
+        }
+    }
+
     fn draw_body(&mut self, buf: &mut Buffer, body: Rect) -> Option<(u16, u16)> {
         let ascii = self.opts.ascii;
         match self.tab {
             Tab::Agents => {
                 let (l, r) = agents::Agents::layout(body);
+                self.agents.blur = self.header || self.menu.is_some();
                 self.agents.draw_list(buf, l, ascii);
                 self.draw_preview(buf, r);
                 None
@@ -784,10 +876,19 @@ impl App {
         if self.panel.is_some() {
             return vec![("Enter", "run"), ("?", "close")];
         }
+        if self.menu.is_some() {
+            let jump = if self.inbox_on { "c g i" } else { "c g" };
+            return vec![("↑↓", "choose"), ("Enter", "open"), ("Esc", "close"), (jump, "jump")];
+        }
+        if self.header {
+            let back = if self.tab == Tab::Agents { "agents" } else { "back" };
+            return vec![("Enter", "menu"), ("Tab", back), ("?", "keys")];
+        }
         match self.tab {
             Tab::Agents if self.agents.typing() => self.agents.footer(),
             Tab::Commands if self.commands.typing() || self.commands.running.is_some() => self.commands.footer(),
-            _ => vec![("?", "keys")],
+            Tab::Agents => vec![("Tab", "birdd menu"), ("?", "keys")],
+            _ => vec![("Esc", "agents"), ("Tab", "birdd menu"), ("?", "keys")],
         }
     }
 
@@ -870,6 +971,8 @@ fn event_loop(app: &mut App, wake: i32, rx: &Receiver<data::Msg>) -> i32 {
     let mut cursor_was = None;
     let mut dirty = true;
     let mut key_dirty = true;
+    // When the decoder started holding a lone Escape (see the flush below).
+    let mut esc_since: Option<Instant> = None;
     let mut last_frame = Instant::now() - Duration::from_secs(1);
     let mut frame_wait: Option<i32>;
     let mut buf = vec![0u8; 16 * 1024];
@@ -962,12 +1065,16 @@ fn event_loop(app: &mut App, wake: i32, rx: &Receiver<data::Msg>) -> i32 {
             }
             return 1;
         }
-        if rc == 0 {
-            if dec.pending() {
-                if let Some(key) = dec.flush() {
-                    dirty |= handle_key(app, key, &mut renderer, &mut cursor_was);
-                }
+        // A lone Escape is a key once nothing followed it for 25 ms, even
+        // when other wake-ups (the data thread) keep poll from timing out.
+        if dec.pending() && (rc == 0 || esc_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(25))) {
+            esc_since = None;
+            if let Some(key) = dec.flush() {
+                dirty |= handle_key(app, key, &mut renderer, &mut cursor_was);
+                key_dirty = true;
             }
+        }
+        if rc == 0 {
             dirty |= app.tick();
             continue;
         }
@@ -998,6 +1105,7 @@ fn event_loop(app: &mut App, wake: i32, rx: &Receiver<data::Msg>) -> i32 {
                             key_dirty = true;
                         }
                     }
+                    esc_since = dec.pending().then(Instant::now);
                 }
                 Err(err) if err.raw_os_error() == Some(libc::EINTR) || err.raw_os_error() == Some(libc::EAGAIN) => {}
                 Err(_) => return 1,
@@ -1159,53 +1267,222 @@ mod tests {
         );
     }
 
+    fn waiting_app(w: u16, h: u16) -> App {
+        let mut app = App::new(w, h);
+        app.agents.up = true;
+        app.agents.loaded = true;
+        app.agents.set(
+            Some(vec![
+                serde_json::json!({"name": "q1", "id": "1", "lifecycle": "running", "activity": "blocked", "cwd": "/tmp"}),
+                serde_json::json!({"name": "a2", "id": "2", "lifecycle": "running", "activity": "idle", "cwd": "/tmp"}),
+            ]),
+            vec![],
+        );
+        app
+    }
+
+    fn click(x: u16, y: u16) -> Key {
+        Key::Mouse(input::Mouse { kind: input::MouseKind::Press(0), x, y })
+    }
+
     #[test]
-    fn tab_cycles_and_jumps() {
+    fn tab_moves_focus_between_birdd_and_the_agents_list() {
         let mut app = App::new(100, 30);
-        assert_eq!(app.tab, Tab::Agents);
+        let teal = |app: &mut App, x: u16, y: u16| app.draw().0.get(x, y).unwrap().style.fg == theme::FOCUS;
+        assert!(!app.header && teal(&mut app, 0, TOP), "the list has the focus");
         app.key(Key::Tab);
-        assert_eq!(app.tab, Tab::Commands, "inbox hidden while off");
+        assert!(app.header);
+        assert_eq!(app.tab, Tab::Agents, "Tab no longer switches views");
+        assert!(!teal(&mut app, 0, TOP), "the list border goes grey");
+        let (buf, _) = app.draw();
+        assert_eq!((buf.get(1, 0).unwrap().ch, buf.get(1, 1).unwrap().ch, buf.get(7, 2).unwrap().ch), ('╭', '│', '╯'));
+        assert!(buf.row_text(1).contains("│birdd│"), "{}", buf.row_text(1));
+        assert!(buf.row_text(29).contains("Enter menu"), "{}", buf.row_text(29));
+        app.key(Key::Tab);
+        assert!(!app.header && teal(&mut app, 0, TOP));
+        assert!(app.draw().0.row_text(29).contains("Tab birdd menu"));
+        // From the preview too; Shift-Tab works the same; → still focuses the preview.
+        app.key(Key::Right);
+        assert!(app.agents.focus_preview);
         app.key(Key::BackTab);
+        assert!(app.header && !app.agents.focus_preview);
         app.key(Key::BackTab);
-        assert_eq!(app.tab, Tab::Config);
+        assert!(!app.header);
+        // The 1-4 tab keys are gone.
         app.inbox_on = true;
-        app.key(Key::Char('2'));
-        assert_eq!(app.tab, Tab::Inbox);
+        for c in ['1', '2', '3', '4'] {
+            app.key(Key::Char(c));
+            assert_eq!(app.tab, Tab::Agents, "{c}");
+        }
         app.key(Key::Char('q'));
         assert!(app.quit);
     }
 
     #[test]
-    fn focused_tab_is_a_tight_teal_box_and_layout_fits_every_size() {
-        for (w, h) in [(60, 16), (80, 24), (120, 40), (240, 70)] {
-            let mut app = App::new(w, h);
+    fn birdd_menu_opens_chooses_and_closes() {
+        let mut app = App::new(100, 30);
+        app.key(Key::Tab);
+        app.key(Key::Enter);
+        assert_eq!(app.menu, Some(0));
+        let (buf, _) = app.draw();
+        let rows: Vec<String> = (TOP..TOP + 5).map(|y| buf.row_text(y)).collect();
+        let at = |r: &String| r.chars().nth(1);
+        assert!(at(&rows[0]) == Some('╭') && rows[1].contains("│ Commands") && rows[2].contains("│ Config"), "{rows:?}");
+        assert_eq!(at(&rows[3]), Some('╰'), "inbox hidden while off: {rows:?}");
+        assert!(!rows.iter().any(|r| r.contains("Inbox")), "{rows:?}");
+        assert_eq!(buf.get(3, TOP + 1).unwrap().style.bg, theme::SELECT, "Commands selected");
+        assert_eq!(buf.get(1, TOP).unwrap().style.fg, theme::FOCUS, "teal border");
+        assert!(buf.row_text(29).contains("Esc close") && buf.row_text(29).contains("c g jump"), "{}", buf.row_text(29));
+        // Esc closes the menu; birdd keeps the focus.
+        app.key(Key::Esc);
+        assert!(app.menu.is_none() && app.header && app.tab == Tab::Agents);
+        // ↓ Enter opens Config; Esc goes back to the agents.
+        app.key(Key::Enter);
+        app.key(Key::Down);
+        app.key(Key::Down);
+        assert_eq!(app.menu, Some(1), "stops at the last row");
+        app.key(Key::Enter);
+        assert!(app.menu.is_none() && !app.header);
+        assert_eq!(app.tab, Tab::Config);
+        assert!(app.draw().0.row_text(29).contains("Esc agents"));
+        app.key(Key::Esc);
+        assert_eq!(app.tab, Tab::Agents);
+        // From another view the menu opens there too.
+        app.key(Key::Tab);
+        app.key(Key::Enter);
+        app.key(Key::Enter);
+        assert_eq!(app.tab, Tab::Commands);
+        app.key(Key::Esc);
+        assert_eq!(app.tab, Tab::Agents);
+    }
+
+    #[test]
+    fn c_g_i_jump_only_while_the_menu_is_open() {
+        let mut app = App::new(100, 30);
+        for c in ['c', 'g', 'i'] {
+            app.key(Key::Char(c));
+            assert_eq!(app.tab, Tab::Agents, "{c} on the list is not a jump");
+        }
+        app.key(Key::Tab);
+        app.key(Key::Char('c'));
+        assert_eq!(app.tab, Tab::Agents, "birdd focused, menu closed: no jump");
+        for (c, want) in [('c', Tab::Commands), ('g', Tab::Config)] {
+            app.tab = Tab::Agents;
+            app.header = true;
+            app.key(Key::Enter);
+            app.key(Key::Char(c));
+            assert_eq!(app.tab, want);
+            assert!(app.menu.is_none() && !app.header);
+        }
+        // i: only while the inbox is on.
+        app.tab = Tab::Agents;
+        app.header = true;
+        app.key(Key::Enter);
+        assert!(!app.key(Key::Char('i')));
+        assert_eq!((app.tab, app.menu), (Tab::Agents, Some(0)));
+        app.key(Key::Esc);
+        app.inbox_on = true;
+        app.inbox.entries = vec![serde_json::json!({"seq": 1}), serde_json::json!({"seq": 2}), serde_json::json!({"seq": 3})];
+        app.toast = None; // c on the list above said "no agent selected"
+        app.key(Key::Enter);
+        let (buf, _) = app.draw();
+        let row = buf.row_text(TOP + 3);
+        assert!(row.contains("Inbox ◆3") && row.contains(" i"), "{row}");
+        let x = row.find('◆').map(|b| row[..b].chars().count()).unwrap() as u16;
+        assert_eq!(buf.get(x, TOP + 3).unwrap().style.fg, theme::WAITING, "amber unread badge");
+        assert!(buf.row_text(29).contains("c g i jump"), "{}", buf.row_text(29));
+        app.key(Key::Char('i'));
+        assert_eq!(app.tab, Tab::Inbox);
+        app.key(Key::Esc);
+        assert_eq!(app.tab, Tab::Agents);
+    }
+
+    #[test]
+    fn first_esc_cancels_a_search_or_form_the_next_goes_back() {
+        let mut app = App::new(100, 30);
+        app.key(Key::Tab);
+        app.key(Key::Enter);
+        app.key(Key::Char('c'));
+        app.key(Key::Char('/'));
+        app.key(Key::Char('s'));
+        assert!(app.commands.typing());
+        app.key(Key::Esc);
+        assert!(!app.commands.typing());
+        assert_eq!(app.tab, Tab::Commands, "the first Esc cancels the search");
+        app.key(Key::Esc);
+        assert_eq!(app.tab, Tab::Agents);
+        // A form (dialog) closes first too.
+        app.tab = Tab::Config;
+        app.dialog = Some(Dialog::Confirm(dialog::Confirm::new("T", vec!["x".into()], vec!["status".into()], "ok", "t")));
+        app.key(Key::Esc);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.tab, Tab::Config);
+        app.key(Key::Esc);
+        assert_eq!(app.tab, Tab::Agents);
+        // On the agents, Esc closes a filter and stays.
+        app.key(Key::Char('/'));
+        assert!(app.agents.typing());
+        app.key(Key::Esc);
+        assert_eq!(app.tab, Tab::Agents);
+        assert!(!app.agents.typing());
+    }
+
+    #[test]
+    fn header_shows_only_birdd_without_a_waiting_count() {
+        for focused in [false, true] {
+            let mut app = waiting_app(120, 40);
+            assert_eq!(app.agents.waiting_count(), 1);
+            app.header = focused;
             let (buf, _) = app.draw();
-            assert_eq!(buf.w, w);
-            let row = buf.row_text(1);
-            // The active tab: its word right between the box's sides (0 spaces).
-            assert!(row.contains("birdd") && row.contains("│Agents│"), "{row}");
-            let x = row.find("│Agents").map(|b| row[..b].chars().count()).unwrap() as u16;
-            let ch = |x: u16, y: u16| buf.get(x, y).unwrap().ch;
-            assert_eq!((ch(x, 0), ch(x, 1), ch(x, 2)), ('╭', '│', '╰'), "{row}");
-            assert_eq!((ch(x + 7, 0), ch(x + 7, 1), ch(x + 7, 2)), ('╮', '│', '╯'), "{row}");
-            for (bx, by) in [(x, 0), (x + 3, 0), (x, 1), (x + 7, 2)] {
-                assert_eq!(buf.get(bx, by).unwrap().style.fg, theme::FOCUS, "teal box");
+            let head: String = (0..TOP).map(|y| buf.row_text(y)).collect::<Vec<_>>().join("\n");
+            assert!(!head.contains('◆') && !head.contains('!'), "no waiting count: {head}");
+            for word in ["Agents", "Inbox", "Commands", "Config", "1", "2"] {
+                assert!(!head.contains(word), "{word}: {head}");
             }
-            assert!(buf.get(x + 1, 1).unwrap().style.bold, "the active word is bold");
-            // No fill or highlight anywhere in the tab bar.
+            let words: String = buf.row_text(1).chars().filter(|c| !c.is_whitespace() && *c != '│').collect();
+            assert_eq!(words, "birdd●");
+            let b = buf.get(2, 1).unwrap().style;
+            assert!(b.bold);
+            assert_eq!(b.fg == theme::FOCUS, !focused, "teal word unfocused, boxed when focused");
+            assert_eq!(buf.get(1, 1).unwrap().ch, if focused { '│' } else { ' ' });
             for y in 0..TOP {
-                for c in 0..w {
+                for c in 0..120 {
                     assert_eq!(buf.get(c, y).unwrap().style.bg, theme::SURFACE, "no fill at {c},{y}");
                 }
             }
-            // Other tabs are plain; the body starts under the box.
-            assert!(row.contains("Commands") && !row.contains("│Commands"), "{row}");
             assert!(buf.row_text(TOP).starts_with("╭─ AGENTS"), "{}", buf.row_text(TOP));
+            // The waiting box at the bottom of the list still says it.
+            assert!((TOP + 3..39).any(|y| buf.row_text(y).contains("waiting")));
+        }
+        for (w, h) in [(60, 16), (80, 24), (240, 70)] {
+            let mut app = App::new(w, h);
+            app.header = true;
+            let (buf, _) = app.draw();
+            assert_eq!(buf.w, w);
+            assert!(buf.row_text(1).contains("│birdd│"));
             assert!(buf.row_text(h - 1).contains("quit"));
         }
         let mut app = App::new(50, 10);
         let (buf, _) = app.draw();
         assert!(buf.row_text(5).contains("window too small"));
+    }
+
+    #[test]
+    fn a_click_on_birdd_opens_the_menu_and_a_row_opens_its_view() {
+        let mut app = App::new(100, 30);
+        app.draw();
+        app.key(click(3, 1));
+        assert_eq!(app.menu, Some(0));
+        app.draw();
+        app.key(click(5, TOP + 2));
+        assert_eq!(app.tab, Tab::Config);
+        assert!(app.menu.is_none());
+        app.key(Key::Tab);
+        app.key(Key::Enter);
+        app.draw();
+        app.key(click(60, 20));
+        assert!(app.menu.is_none(), "a click elsewhere closes it");
+        assert_eq!(app.tab, Tab::Config);
     }
 
     #[test]
@@ -1221,14 +1498,19 @@ mod tests {
         assert!(buf.row_text(TOP).contains("PREVIEW"), "the right pane stays: {}", buf.row_text(TOP));
         app.key(Key::Char('?'));
         assert!(app.panel.is_none());
-        // Enter runs the selected action: Tab moves to the next tab.
+        // Enter runs the selected action: Tab focuses birdd.
         app.key(Key::Char('?'));
-        for c in "next tab".chars() {
+        for c in "focus birdd".chars() {
             app.key(Key::Char(c));
         }
         app.key(Key::Enter);
         assert!(app.panel.is_none());
-        assert_eq!(app.tab, Tab::Commands);
+        assert!(app.header);
+        assert_eq!(app.tab, Tab::Agents);
+        assert!(keys::entries(Tab::Agents).iter().any(|e| e.keys == "c g i"));
+        assert!(!keys::entries(Tab::Agents).iter().any(|e| e.keys == "Esc"));
+        assert!(keys::entries(Tab::Config).iter().any(|e| e.keys == "Esc" && e.about.contains("agents")));
+        assert!(!keys::entries(Tab::Agents).iter().any(|e| e.about.contains("next tab")));
     }
 
     #[test]
@@ -1256,10 +1538,11 @@ mod tests {
         let row = app.agents.hit.get().0.y + 1;
         app.key(Key::Mouse(input::Mouse { kind: input::MouseKind::Press(0), x: 5, y: row }));
         assert_eq!(app.agents.sel_id.as_deref(), Some("2"));
-        let (buf, _) = app.draw();
-        let top = buf.row_text(1);
-        let x = top.find("Commands").map(|b| top[..b].chars().count()).unwrap() as u16;
-        app.key(Key::Mouse(input::Mouse { kind: input::MouseKind::Press(0), x, y: 1 }));
+        // birdd opens the menu; its first row is Commands.
+        app.draw();
+        app.key(click(2, 1));
+        app.draw();
+        app.key(click(4, TOP + 1));
         assert_eq!(app.tab, Tab::Commands);
         app.draw();
         app.key(Key::Mouse(input::Mouse { kind: input::MouseKind::ScrollDown, x: 5, y: 5 }));
@@ -1271,15 +1554,20 @@ mod tests {
         let mut app = App::new(100, 30);
         app.color = ColorMode::None;
         let (buf, _) = app.draw();
-        // Without colour the active tab still reads: a box around a bold word.
-        let row = buf.row_text(1);
-        let x = row.find("│Agents").map(|b| row[..b].chars().count()).unwrap() as u16;
-        assert_eq!(buf.get(x, 0).unwrap().ch, '╭');
-        assert!(buf.get(x + 1, 1).unwrap().style.bold);
+        assert!(buf.get(2, 1).unwrap().style.bold, "birdd stays bold");
+        // Without colour a focused birdd still reads: a box around a bold word.
+        app.header = true;
+        let (buf, _) = app.draw();
+        assert!(buf.row_text(1).contains("│birdd│"), "{}", buf.row_text(1));
+        assert_eq!(buf.get(1, 0).unwrap().ch, '╭');
+        assert!(buf.get(2, 1).unwrap().style.bold);
         let mut app = App::new(100, 30);
         app.opts.ascii = true;
+        app.header = true;
+        app.menu = Some(0);
         let (buf, _) = app.draw();
-        assert!(buf.row_text(1).contains("|Agents|") && buf.row_text(0).contains("+------+"), "{}\n{}", buf.row_text(0), buf.row_text(1));
+        assert!(buf.row_text(1).contains("|birdd|") && buf.row_text(0).contains("+-----+"), "{}\n{}", buf.row_text(0), buf.row_text(1));
+        assert!(buf.row_text(TOP + 1).contains(">Commands") || buf.row_text(TOP + 1).contains("> Commands") || buf.row_text(TOP + 1).contains("| Commands"), "{}", buf.row_text(TOP + 1));
         // No box drawing, blocks, geometric shapes, or dingbats.
         let odd: String = buf.cells.iter().map(|c| c.ch).filter(|c| matches!(*c as u32, 0x2500..=0x25FF | 0x2700..=0x27BF)).collect();
         assert!(odd.is_empty(), "ASCII mode draws no glyphs: {odd}");

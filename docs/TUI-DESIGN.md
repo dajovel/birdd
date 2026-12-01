@@ -79,17 +79,28 @@ Anything else is the daemon, exactly as now.**
 
 ## 2. Layout and tabs
 
-One tab bar on top (3 rows: the active tab is boxed), one status line at the
-bottom, the tab's content between.
-Tabs, left to right: **Agents**, **Inbox** (only while the inbox is on),
-**Commands**, **Config**.
+One header on top (3 rows), one status line at the bottom, the view between.
+The main view is **Agents**. The header shows only the word `birdd` (and the
+daemon's shape at the right end): no tabs, no waiting count (the waiting box
+at the bottom of the agent list says who waits).
+
+- `Tab` / `Shift-Tab` move the focus between `birdd` and the agent list
+  (from the preview too; `→` still focuses the preview).
+- While it has the focus, `birdd` is bold inside a small rounded teal box
+  drawn tightly around it (0 spaces: `╭─────╮`, `│birdd│`, `╰─────╯`);
+  otherwise it is plain teal bold. Nothing in the header is filled.
+- `Enter` on `birdd` drops a rounded teal menu under it, over the view:
+  **Commands** (`c`), **Config** (`g`), **Inbox** (`i`, only while the inbox
+  is on, with its amber `◆N` unread badge). `↑` `↓` choose, `Enter` opens,
+  `Esc` closes (birdd keeps the focus); `c` `g` `i` jump only while the menu
+  is open. A click on `birdd` opens the menu; a click on a row opens it.
+- `Esc` on Commands, Config, or Inbox goes back to Agents. The first `Esc`
+  still closes a search field or a form.
 
 Focus has three cues at once, so it reads without color too:
 
-- **Focused tab**: its word in bold inside a small rounded teal box drawn
-  tightly around it (0 spaces, a row above and below: `╭──────╮`,
-  `│Agents│`, `╰──────╯`). Other tabs are plain text. Nothing in the bar is
-  filled; the `◆N` waiting badge stays amber.
+- **Focused header**: the teal box around `birdd` (above); the agent list's
+  border turns grey meanwhile.
 - **Focused pane** (inside a tab): its border is teal and its title (plain
   text in the border, as the split view's panes) is bold; unfocused borders
   are `#525252` grey with a grey title. No filled title blocks, in dialogs
@@ -102,9 +113,9 @@ Focus has three cues at once, so it reads without color too:
 ### Agents tab
 
 ```
-          ╭───────────╮
- birdd │  │Agents 6 ◆1│   Inbox 3   Commands   Config                              ●
-          ╰───────────╯
+
+  birdd                                                                            ●
+
 ╭─ AGENTS ──────────────────────────╮╭─ ◆ codex-fix-login ──────────────────────────────────╮
 │ ◆ codex-fix-login    waiting  2m  ││ ● Reading src/cli/commands.rs                        │
 │ ● claude-tui-design  working 14m  ││   ⎿  Read 1210 lines                                 │
@@ -197,7 +208,7 @@ you type in it.
 │                             ││                                                       │
 │                             ││                                    [ Run… ]  Enter    │
 ╰─────────────────────────────╯╰───────────────────────────────────────────────────────╯
- / search  Enter run…  y copy example  Tab next tab                              q quit
+ / search  Enter run…  y copy example  Esc agents                              q quit
 ```
 
 - The list is the command table itself, read in-process from the same
@@ -238,7 +249,7 @@ Shown only while `bird inbox status` says on (turn it on from Config).
 │   409  13:12  claude-tui-design done     Committed docs/TUI-DESIGN.md                 │
 │   408  12:55  codex-old         exited   exit 0                                       │
 ╰───────────────────────────────────────────────────────────────────────────────────────╯
- Enter go to agent  a answer  k ack to here  K ack all  c clear…  Tab next tab   q quit
+ Enter go to agent  a answer  k ack to here  K ack all  c clear…  Esc agents   q quit
 ```
 
 Unread rows are bold; read rows plain. Enter jumps to the agent on the
@@ -272,7 +283,7 @@ dialog).
 │   Mouse                           [ off□]   ││                                      │
 │   ASCII glyphs                    [ off□]   ││                                      │
 ╰─────────────────────────────────────────────╯╰──────────────────────────────────────╯
- Space toggle  Enter edit  Tab next tab                                         q quit
+ Space toggle  Enter edit  Esc agents                                         q quit
 ```
 
 - Every row is either a toggle or a value. A toggle is drawn as a fixed-width
@@ -313,8 +324,9 @@ the agent owns it, with exactly one exception, the leader.
 
 | Key | Action |
 |---|---|
-| `Tab` / `Shift-Tab` | next / previous tab |
-| `1` `2` `3` `4` | jump to tab by position |
+| `Tab` / `Shift-Tab` | focus `birdd` in the header, and back |
+| `Enter` on `birdd` | its menu: Commands, Config, Inbox (`c` `g` `i` while it is open) |
+| `Esc` on Commands, Config, Inbox | back to Agents (after closing a search or form) |
 | `←` `→` or `h` `l` | focus the pane left / right inside the tab |
 | `↑` `↓` or `k` `j` | move selection |
 | `PgUp` `PgDn`, `g` `G` | page, first, last |

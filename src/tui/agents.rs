@@ -49,6 +49,8 @@ pub struct Agents {
     pub pulse: bool,
     /// State labels as shapes only (`tui.labels shapes`); words by default.
     pub shapes: bool,
+    /// Another part of the app has the focus (the `birdd` header or menu).
+    pub blur: bool,
 }
 
 /// Most options the detail section lists, one per row.
@@ -431,7 +433,7 @@ impl Agents {
     }
 
     pub fn draw_list(&self, buf: &mut Buffer, r: Rect, ascii: bool) {
-        let focused = !self.focus_preview;
+        let focused = !self.focus_preview && !self.blur;
         let title = match &self.search {
             Some(f) => format!("AGENTS /{}", f.text),
             None => "AGENTS".into(),
