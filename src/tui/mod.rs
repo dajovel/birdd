@@ -660,22 +660,13 @@ impl App {
                 buf.put(nx, 0, note, theme::bar_dim(), w - nx);
             }
         }
-        let (word, color) = if !self.agents.loaded {
-            ("connecting", theme::DIM)
-        } else if !self.agents.up {
-            ("stopped", theme::EXITED)
-        } else if self.outdated {
-            ("update ready", theme::WAITING)
-        } else {
-            ("running", theme::DONE)
-        };
+        // The daemon's status: one dot at the right end, no words. Green
+        // running, red stopped, amber when a newer birdd is on disk, dim
+        // while connecting.
+        let color = daemon_color(self.agents.loaded, self.agents.up, self.outdated);
         let dot = if self.opts.ascii { "*" } else { "●" };
-        let sw = (7 + 1 + 1 + word.len() + 1) as u16;
-        if self.w > x + sw + 1 {
-            let mut sx = self.w - sw;
-            sx += buf.put(sx, 0, "daemon ", theme::bar_dim(), 7);
-            sx += buf.put(sx, 0, dot, Style::new(color, theme::BAR), 1);
-            buf.put(sx, 0, &format!(" {word} "), theme::bar(), sw);
+        if self.w > x + 3 {
+            buf.put(self.w - 2, 0, dot, Style::new(color, theme::BAR), 1);
         }
     }
 
@@ -1075,9 +1066,30 @@ fn handle_key(app: &mut App, key: Key, renderer: &mut Renderer, cursor_was: &mut
     }
 }
 
+/// The tab bar's daemon dot colour.
+pub fn daemon_color(loaded: bool, up: bool, outdated: bool) -> render::Color {
+    if !loaded {
+        theme::DIM
+    } else if !up {
+        theme::ERROR
+    } else if outdated {
+        theme::WAITING
+    } else {
+        theme::DONE
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_status_is_a_dot_green_running_red_stopped() {
+        assert_eq!(daemon_color(true, true, false), theme::DONE);
+        assert_eq!(daemon_color(true, false, false), theme::ERROR);
+        assert_eq!(daemon_color(true, true, true), theme::WAITING);
+        assert_eq!(daemon_color(false, false, false), theme::DIM);
+    }
 
     #[test]
     fn tab_cycles_and_jumps() {

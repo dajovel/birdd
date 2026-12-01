@@ -10,6 +10,10 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// The theme's running (green) and stopped (red) colours.
+const GREEN: bird::vt::Color = bird::vt::Color::Rgb(0x9e, 0xce, 0x6a);
+const RED: bird::vt::Color = bird::vt::Color::Rgb(0xff, 0x53, 0x70);
+
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub struct Env {
@@ -149,6 +153,24 @@ impl Term {
             self.pump(50);
         }
         self.screen().contains(text)
+    }
+
+    /// The daemon dot at the tab bar's right end (one cell from the edge).
+    pub fn daemon_dot(&self) -> (char, bird::vt::Color) {
+        let cell = self.vt.cell(0, self.vt.cols() as usize - 2);
+        (cell.ch, cell.fg)
+    }
+
+    /// Wait until the daemon dot has this colour.
+    pub fn wait_daemon(&mut self, color: bird::vt::Color, secs: u64) -> bool {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            if self.daemon_dot() == ('●', color) {
+                return true;
+            }
+            self.pump(100);
+        }
+        false
     }
 
     pub fn send(&mut self, bytes: &[u8]) {
@@ -329,7 +351,7 @@ const ASKS: &str = "printf 'Do you want to proceed?\\n\\xe2\\x9d\\xaf 1. Yes\\n 
 fn agents_tab_lists_answers_stops_renames_and_removes() {
     let env = Env::new(true);
     let mut t = Term::spawn(&env, &[BIRDD]);
-    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    assert!(t.wait_daemon(GREEN, 8), "{}", t.screen());
     assert!(t.wait_for("no agents yet", 5), "{}", t.screen());
     ok(&env.bird(&["run", "w1", "--", "/bin/sh", "-c", ASKS]));
     assert!(t.wait_for("◆ w1", 10), "{}", t.screen());
@@ -389,7 +411,7 @@ fn agents_tab_lists_answers_stops_renames_and_removes() {
 fn preview_attach_detach_observe_and_leader() {
     let env = Env::new(true);
     let mut t = Term::spawn(&env, &[BIRDD]);
-    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    assert!(t.wait_daemon(GREEN, 8), "{}", t.screen());
     ok(&env.bird(&["run", "w1", "--", "/bin/sh", "-c", "printf 'PREVIEW-MARK\\n'; stty raw -echo; cat -v"]));
     assert!(t.wait_for("PREVIEW-MARK", 10), "the preview shows the pane: {}", t.screen());
 
@@ -441,7 +463,7 @@ fn preview_attach_detach_observe_and_leader() {
 fn commands_tab_searches_runs_and_asks_first() {
     let env = Env::new(true);
     let mut t = Term::spawn(&env, &[BIRDD]);
-    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    assert!(t.wait_daemon(GREEN, 8), "{}", t.screen());
     t.send(b"\t");
     assert!(t.wait_for("▸ Commands", 3));
     let count = env.bird(&["help", "--json"]);
@@ -494,7 +516,7 @@ fn config(env: &Env) -> serde_json::Value {
 fn config_tab_flips_every_kind_of_setting() {
     let env = Env::new(true);
     let mut t = Term::spawn(&env, &[BIRDD]);
-    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    assert!(t.wait_daemon(GREEN, 8), "{}", t.screen());
     t.send(b"3");
     assert!(t.wait_for("▸ Config", 3), "{}", t.screen());
     assert!(t.screen().contains("[■ on ]") && t.screen().contains("[ off□]"), "{}", t.screen());
@@ -547,7 +569,7 @@ fn inbox_tab_shows_acks_answers_and_clears() {
     let env = Env::new(true);
     ok(&env.bird(&["inbox", "on"]));
     let mut t = Term::spawn(&env, &[BIRDD]);
-    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    assert!(t.wait_daemon(GREEN, 8), "{}", t.screen());
     ok(&env.bird(&["run", "w1", "--", "/bin/sh", "-c", ASKS]));
     assert!(t.wait_for("◆ w1", 10), "{}", t.screen());
     t.send(b"2");
@@ -613,7 +635,7 @@ fn an_agent_renames_its_own_pane_and_only_its_own() {
 fn rendered_attach_draws_under_a_top_bar_and_follows_the_panes_modes() {
     let env = Env::new(true);
     let mut t = Term::spawn(&env, &[BIRDD]);
-    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    assert!(t.wait_daemon(GREEN, 8), "{}", t.screen());
     ok(&env.bird(&["run", "w1", "--", "/bin/sh", "-c", "printf 'MARK-中文\\n\\033[?1h'; stty raw -echo; cat -v"]));
     assert!(t.wait_for("MARK-中文", 10), "{}", t.screen());
     t.send(b"\r");
@@ -654,14 +676,14 @@ fn rendered_attach_draws_under_a_top_bar_and_follows_the_panes_modes() {
 fn mouse_is_off_by_default_and_clicks_tabs_when_on() {
     let env = Env::new(true);
     let mut t = Term::spawn(&env, &[BIRDD]);
-    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    assert!(t.wait_daemon(GREEN, 8), "{}", t.screen());
     assert!(!t.vt.mode(1000) && !t.vt.mode(1006), "mouse reporting is off by default");
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
 
     ok(&env.bird(&["config", "tui.mouse", "on"]));
     let mut t = Term::spawn(&env, &[BIRDD]);
-    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    assert!(t.wait_daemon(GREEN, 8), "{}", t.screen());
     assert!(t.vt.mode(1000) && t.vt.mode(1006), "mouse reporting on");
     let top = t.vt.screen_lines()[0].clone();
     let x = top.find("Commands").map(|b| top[..b].chars().count()).unwrap() + 1;
@@ -678,7 +700,7 @@ fn mouse_is_off_by_default_and_clicks_tabs_when_on() {
 fn preview_sizes_the_agent_to_fill_it() {
     let env = Env::new(true);
     let mut t = Term::spawn(&env, &[BIRDD]);
-    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    assert!(t.wait_daemon(GREEN, 8), "{}", t.screen());
     ok(&env.bird(&["run", "w1", "--", "/bin/sh", "-c", "printf 'FIT-MARK\\n'; stty raw -echo; cat -v"]));
     assert!(t.wait_for("FIT-MARK", 10), "{}", t.screen());
     let size = |env: &Env| {
@@ -714,7 +736,7 @@ fn preview_sizes_the_agent_to_fill_it() {
 fn resize_while_attached_redraws_the_app_at_the_new_size() {
     let env = Env::new(true);
     let mut t = Term::spawn(&env, &[BIRDD]);
-    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    assert!(t.wait_daemon(GREEN, 8), "{}", t.screen());
     ok(&env.bird(&["run", "w1", "--", "/bin/sh", "-c", "printf 'RS-MARK\\n'; stty raw -echo; cat -v"]));
     assert!(t.wait_for("RS-MARK", 10), "{}", t.screen());
     t.send(b"\r");
@@ -725,7 +747,7 @@ fn resize_while_attached_redraws_the_app_at_the_new_size() {
     assert!(t.wait_for("▸ Agents", 5), "{}", t.screen());
     t.pump(400);
     let lines = t.vt.screen_lines();
-    assert!(lines[0].trim_end().ends_with("running"), "the tab bar reaches the right edge: {:?}", lines[0]);
+    assert!(lines[0].trim_end().ends_with('●'), "the tab bar reaches the right edge: {:?}", lines[0]);
     assert!(lines[44].contains("quit"), "footer on the new last row: {lines:?}");
     // 150x45: the preview is 150-44 = 106 wide (inner 104), 43 high (inner 41).
     let end = Instant::now() + Duration::from_secs(5);
@@ -782,6 +804,26 @@ fn layout_file(env: &Env) -> serde_json::Value {
     serde_json::from_str(&fs::read_to_string(env.base.join("cfg/bird/tui-layout.json")).unwrap_or_default()).unwrap_or_default()
 }
 
+/// The 2x2 grid on screen: a one-cell gutter both ways. Side by side,
+/// the borders sit in adjacent columns; stacked, the upper bottom line is
+/// right above the lower title bar. No blank row or column anywhere.
+fn grid_gutter(t: &Term, w: usize, h: usize) {
+    let ch = |r: usize, c: usize| t.vt.cell(r, c).ch;
+    let mid = (1..h - 1).find(|&r| ch(r, 0) == '╰').expect("a bottom line");
+    assert!(mid < h - 3, "the top row of panes ends before the last: {}", t.screen());
+    let split = (1..w).find(|&c| ch(1, c) == '▌').expect("a title bar end") + 1;
+    for (r, want) in [(1, "▐▌▐▌"), (mid, "╰╯╰╯"), (mid + 1, "▐▌▐▌"), (h - 2, "╰╯╰╯")] {
+        let got: String = [ch(r, 0), ch(r, split - 1), ch(r, split), ch(r, w - 1)].iter().collect();
+        assert_eq!(got, want, "row {r}: {}", t.screen());
+    }
+    for r in (2..mid).chain(mid + 2..h - 2) {
+        let got: String = [ch(r, 0), ch(r, split - 1), ch(r, split), ch(r, w - 1)].iter().collect();
+        assert_eq!(got, "││││", "row {r}: {}", t.screen());
+    }
+    assert_eq!(t.vt.cell(0, w - 2).ch, '●', "the daemon dot");
+    assert!(!t.vt.screen_lines()[0].contains("running"), "no words, only the dot");
+}
+
 /// The split view, end to end: open, split right and down to a 2x2 grid
 /// with the picker, greyed splits at 4, focus by arrows, typing to the
 /// focused agent, zoom, close (the agent keeps running), each agent sized
@@ -790,7 +832,7 @@ fn layout_file(env: &Env) -> serde_json::Value {
 fn split_view_layouts_menu_picker_zoom_close_and_sizes() {
     let env = Env::new(true);
     let mut t = Term::spawn(&env, &[BIRDD]);
-    assert!(t.wait_for("● running", 8), "{}", t.screen());
+    assert!(t.wait_daemon(GREEN, 8), "{}", t.screen());
     let sh = ["/bin/sh", "-c", "printf 'MARK-%s\\n' \"$BIRD_MARK\"; stty raw -echo; exec cat -v"];
     for n in ["a1", "a2", "a3", "a4", "a5"] {
         run_marked(&env, n, &sh);
@@ -800,10 +842,11 @@ fn split_view_layouts_menu_picker_zoom_close_and_sizes() {
     t.send(b"v");
     assert!(t.wait_for("split 1/4", 5), "{}", t.screen());
     let lines = t.vt.screen_lines();
-    assert!(lines[2].contains("a1"), "the title bar names the agent: {}", lines[2]);
+    assert!(lines[1].starts_with("▐ ● a1"), "the title bar is the top row, dot and name: {}", lines[1]);
+    assert!(!lines[1].contains('·') && lines[1].trim_end().ends_with('▌'), "{}", lines[1]);
     assert!(lines[39].contains("Ctrl-] s split") && lines[39].contains("Ctrl-] d back"), "{}", lines[39]);
-    // One pane at 120x40: the agent fills it (118 x 35).
-    assert_eq!(wait_size(&mut t, &env, "a1", (118, 35)), (118, 35));
+    // One pane at 120x40: the agent fills it (118 x 36).
+    assert_eq!(wait_size(&mut t, &env, "a1", (118, 36)), (118, 36));
     assert!(t.wait_for("MARK-a1", 5), "{}", t.screen());
 
     // Ctrl-] s: the menu; Enter on Split right: the picker; Enter: a2.
@@ -814,8 +857,8 @@ fn split_view_layouts_menu_picker_zoom_close_and_sizes() {
     assert!(t.screen().contains("Or start a new one") && t.screen().contains("Folder"), "{}", t.screen());
     t.send(b"\r");
     assert!(t.wait_for("split 2/4", 5), "{}", t.screen());
-    assert_eq!(wait_size(&mut t, &env, "a1", (58, 35)), (58, 35));
-    assert_eq!(wait_size(&mut t, &env, "a2", (58, 35)), (58, 35));
+    assert_eq!(wait_size(&mut t, &env, "a1", (58, 36)), (58, 36));
+    assert_eq!(wait_size(&mut t, &env, "a2", (58, 36)), (58, 36));
     // Typing goes to the focused (new) pane.
     t.send(b"to-a2");
     let end = Instant::now() + Duration::from_secs(5);
@@ -843,8 +886,9 @@ fn split_view_layouts_menu_picker_zoom_close_and_sizes() {
     t.send(b"\r\r");
     assert!(t.wait_for("split 4/4", 5), "{}", t.screen());
     for n in ["a1", "a2", "a3", "a4"] {
-        assert_eq!(wait_size(&mut t, &env, n, (58, 16)), (58, 16), "{n} in a 2x2 grid");
+        assert_eq!(wait_size(&mut t, &env, n, (58, 17)), (58, 17), "{n} in a 2x2 grid");
     }
+    grid_gutter(&t, 120, 40);
     // At four, the splits are greyed with "4 max".
     t.send(b"\x1ds");
     assert!(t.wait_for("4 max", 3), "{}", t.screen());
@@ -859,9 +903,9 @@ fn split_view_layouts_menu_picker_zoom_close_and_sizes() {
     // Zoom: the focused agent (a4) takes the whole area, then back.
     t.send(b"\x1dz");
     assert!(t.wait_for("split 4/4 · zoom", 3), "{}", t.screen());
-    assert_eq!(wait_size(&mut t, &env, "a4", (118, 35)), (118, 35));
+    assert_eq!(wait_size(&mut t, &env, "a4", (118, 36)), (118, 36));
     t.send(b"\x1dz");
-    assert_eq!(wait_size(&mut t, &env, "a4", (58, 16)), (58, 16));
+    assert_eq!(wait_size(&mut t, &env, "a4", (58, 17)), (58, 17));
     // Focus up (a1), type there.
     t.send(b"\x1d\x1b[A");
     t.pump(200);
@@ -881,8 +925,8 @@ fn split_view_layouts_menu_picker_zoom_close_and_sizes() {
     // The window grows: every agent follows its pane.
     t.resize(150, 45);
     // 3 panes at 150x45: a4 left (75 wide, full height 43), a2 / a3 right.
-    assert_eq!(wait_size(&mut t, &env, "a4", (73, 40)), (73, 40));
-    assert_eq!(wait_size(&mut t, &env, "a2", (73, 19)), (73, 19));
+    assert_eq!(wait_size(&mut t, &env, "a4", (73, 41)), (73, 41));
+    assert_eq!(wait_size(&mut t, &env, "a2", (73, 20)), (73, 20));
     // All that splitting and resizing: no agent ever read as working.
     let events = String::from_utf8_lossy(&env.bird(&["events", "--since", "0", "--json"]).stdout).to_string();
     assert!(!events.contains("\"to\":\"working\""), "resizes are not work: {events}");
@@ -922,8 +966,10 @@ fn split_view_new_agent_right_click_model_and_restore() {
     assert!(t.wait_for("c1", 8), "{}", t.screen());
     t.send(b"v");
     assert!(t.wait_for("split 1/4", 5), "{}", t.screen());
-    // The title bar: harness and model.
-    assert!(t.wait_for("claude · opus", 5), "{}", t.screen());
+    // The title bar: the state dot and the name only (no harness, model, or state word).
+    assert!(t.wait_for("▐ ● c1", 5), "{}", t.screen());
+    let title = t.vt.screen_lines()[1].clone();
+    assert!(!title.contains("opus") && !title.contains("claude") && !title.contains('·'), "{title:?}");
 
     // Right-click in the pane: the menu at the pointer.
     t.send(b"\x1b[<2;30;10M\x1b[<2;30;10m");
@@ -980,4 +1026,59 @@ fn split_view_new_agent_right_click_model_and_restore() {
     assert!(t.wait_for("─ AGENTS ", 5), "{}", t.screen());
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
+}
+
+/// The daemon's status is a dot only: green while it runs, red once it
+/// stops. A new agent from the picker with the Model field left empty
+/// starts on the agent's own default: no --model in its argv.
+#[test]
+fn daemon_dot_and_a_new_agent_without_a_model() {
+    let env = Env::new(true);
+    let fake = fake_agent(&env, "claude");
+    ok(&env.bird(&["harness", "add", "fake", "--command", &fake, "--label", "Fake"]));
+    for h in ["grok", "claude", "codex"] {
+        ok(&env.bird(&["harness", "disable", h]));
+    }
+    run_marked(&env, "c1", &[&fake]);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_daemon(GREEN, 8), "{}", t.screen());
+    let top = t.vt.screen_lines()[0].clone();
+    assert!(!top.contains("daemon") && !top.contains("running"), "{top:?}");
+    assert!(t.wait_for("c1", 8), "{}", t.screen());
+    t.send(b"v");
+    assert!(t.wait_for("split 1/4", 5), "{}", t.screen());
+    t.send(b"\x1ds");
+    assert!(t.wait_for("Split right", 3), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("NEW PANE", 3), "{}", t.screen());
+    assert!(t.screen().contains("empty: the agent's default"), "{}", t.screen());
+    // Model left empty: Tab past it to Open.
+    t.send(b"\t\t\t\t");
+    t.send(b"\r");
+    assert!(t.wait_for("split 2/4", 8), "{}", t.screen());
+    let get: serde_json::Value = serde_json::from_slice(&env.bird(&["get", "fake-work", "--json"]).stdout).unwrap();
+    assert!(get["model_requested"].is_null(), "{get}");
+    let argv: Vec<String> = get["argv"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect();
+    assert!(!argv.iter().any(|a| a == "--model"), "{argv:?}");
+    // bird new without --model: the same.
+    let out: serde_json::Value = serde_json::from_slice(&ok(&env.bird(&["new", "fake", "--name", "plain", "--json"])).stdout).unwrap();
+    assert!(out["model_requested"].is_null() && !out["argv"].to_string().contains("--model"), "{out}");
+    // Two side by side: one column apart, title bars on the top row.
+    let l1 = t.vt.screen_lines()[1].clone();
+    assert!(l1.contains("▌▐"), "adjacent title bar ends: {l1:?}");
+    // Stop the daemon: the dot turns red. (The app starts a stopped daemon
+    // once on its own while Bird is enabled, so stop it again after that.)
+    let mut red = false;
+    for _ in 0..3 {
+        ok(&env.bird(&["daemon", "stop"]));
+        if t.wait_daemon(RED, 4) {
+            red = true;
+            break;
+        }
+    }
+    assert!(red, "{:?} {}", t.daemon_dot(), t.screen());
+    t.send(b"\x1dd");
+    t.pump(300);
+    t.send(b"q");
+    t.wait_exit(5);
 }
