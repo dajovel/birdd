@@ -214,17 +214,24 @@ fn bare_birdd_in_a_terminal_opens_the_app_and_restores_on_quit() {
     let env = Env::new(false);
     let mut t = Term::spawn(&env, &[BIRDD]);
     // Bird is off: the app opens on Config, with the banner.
-    assert!(t.wait_for("│Config", 5), "{}", t.screen());
+    assert!(t.wait_for("SETTINGS", 5), "{}", t.screen());
     assert!(t.wait_for("Bird is off", 3), "{}", t.screen());
     assert!(t.vt.alt_screen(), "the app uses the alternate screen");
     let top = t.vt.screen_lines()[1].clone();
     assert!(top.contains("birdd"), "{top}");
+    // Esc goes back to the agents; Tab focuses birdd, Enter opens its menu.
+    t.send(b"\x1b");
+    assert!(t.wait_for("─ AGENTS", 3), "{}", t.screen());
     t.send(b"\t");
-    assert!(t.wait_for("│Agents", 3), "{}", t.screen());
-    t.send(b"\t");
-    assert!(t.wait_for("│Commands", 3), "{}", t.screen());
-    t.send(b"\x1b[Z\x1b[Z");
-    assert!(t.wait_for("│Config", 3), "{}", t.screen());
+    assert!(t.wait_for("│birdd│", 3), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("│ Commands", 3), "{}", t.screen());
+    t.send(b"\r");
+    assert!(t.wait_for("─ COMMANDS", 3), "{}", t.screen());
+    t.send(b"\x1b");
+    assert!(t.wait_for("─ AGENTS", 3), "{}", t.screen());
+    t.send(b"\x1b[Z\rg");
+    assert!(t.wait_for("SETTINGS", 3), "{}", t.screen());
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
     assert!(!t.vt.alt_screen(), "alternate screen left");
@@ -238,7 +245,7 @@ fn sigterm_and_sighup_restore_the_terminal() {
     for sig in [libc::SIGTERM, libc::SIGHUP] {
         let env = Env::new(false);
         let mut t = Term::spawn(&env, &[BIRDD]);
-        assert!(t.wait_for("│Config", 5));
+        assert!(t.wait_for("SETTINGS", 5));
         unsafe { libc::kill(t.pty.pid, sig) };
         assert_eq!(t.wait_exit(5), Some(0), "signal {sig}");
         assert!(!t.vt.alt_screen() && t.vt.cursor_visible(), "signal {sig}");
@@ -249,7 +256,7 @@ fn sigterm_and_sighup_restore_the_terminal() {
 fn idle_app_writes_nothing_and_redraws_on_resize() {
     let env = Env::new(false);
     let mut t = Term::spawn(&env, &[BIRDD]);
-    assert!(t.wait_for("│Config", 5));
+    assert!(t.wait_for("SETTINGS", 5));
     t.pump(300);
     let before = t.bytes;
     t.pump(2500);
@@ -262,7 +269,7 @@ fn idle_app_writes_nothing_and_redraws_on_resize() {
     t.resize(40, 10);
     assert!(t.wait_for("window too small", 3), "{}", t.screen());
     t.resize(100, 30);
-    assert!(t.wait_for("│Config", 3));
+    assert!(t.wait_for("SETTINGS", 3));
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
 }
@@ -333,7 +340,7 @@ fn birdd_flags() {
 fn bird_tui_opens_the_same_app() {
     let env = Env::new(false);
     let mut t = Term::spawn(&env, &[env!("CARGO_BIN_EXE_bird"), "tui"]);
-    assert!(t.wait_for("│Config", 5), "{}", t.screen());
+    assert!(t.wait_for("SETTINGS", 5), "{}", t.screen());
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
     let help = env.bird(&["help", "ui", "--json"]);
@@ -356,7 +363,8 @@ fn agents_tab_lists_answers_stops_renames_and_removes() {
     ok(&env.bird(&["run", "w1", "--", "/bin/sh", "-c", ASKS]));
     assert!(t.wait_for("◆ w1", 10), "{}", t.screen());
     assert!(t.wait_for("Do you want to proceed?", 5), "{}", t.screen());
-    assert!(t.screen().contains("Agents 1 ◆1"), "{}", t.screen());
+    let head = t.vt.screen_lines()[..3].join("\n");
+    assert!(head.contains("birdd") && !head.contains('◆'), "no waiting count in the header: {head}");
 
     // Answer through the dialog.
     t.send(b"a");
@@ -418,19 +426,19 @@ fn preview_attach_detach_observe_and_leader() {
     // Attach, type, and an Escape the person types does not detach.
     t.send(b"\r");
     let end = Instant::now() + Duration::from_secs(5);
-    while t.screen().contains("│Agents") && Instant::now() < end {
+    while t.screen().contains("─ AGENTS") && Instant::now() < end {
         t.pump(50);
     }
-    assert!(!t.screen().contains("│Agents"), "attached: {}", t.screen());
+    assert!(!t.screen().contains("─ AGENTS"), "attached: {}", t.screen());
     t.send(b"hi");
     t.send(b"\x1b");
     t.send(b"\x1d\x1d");
     t.pump(600);
-    assert!(!t.screen().contains("│Agents"), "Escape and a doubled leader stay attached");
+    assert!(!t.screen().contains("─ AGENTS"), "Escape and a doubled leader stay attached");
     let read = String::from_utf8_lossy(&env.bird(&["read", "w1"]).stdout).to_string();
     assert!(read.contains("hi^[^]"), "keys, Escape, and one real Ctrl-] reached the pane: {read}");
     t.send(b"\x1dd");
-    assert!(t.wait_for("│Agents", 5), "detached: {}", t.screen());
+    assert!(t.wait_for("─ AGENTS", 5), "detached: {}", t.screen());
     assert!(t.vt.alt_screen());
     let get = String::from_utf8_lossy(&env.bird(&["get", "w1", "--json"]).stdout).to_string();
     assert!(get.contains("\"lifecycle\":\"running\""), "the pane keeps running");
@@ -438,13 +446,13 @@ fn preview_attach_detach_observe_and_leader() {
     // Observe: input is ignored.
     t.send(b"o");
     let end = Instant::now() + Duration::from_secs(5);
-    while t.screen().contains("│Agents") && Instant::now() < end {
+    while t.screen().contains("─ AGENTS") && Instant::now() < end {
         t.pump(50);
     }
     t.send(b"zzz");
     t.pump(400);
     t.send(b"\x1dq");
-    assert!(t.wait_for("│Agents", 5));
+    assert!(t.wait_for("─ AGENTS", 5));
     let read = String::from_utf8_lossy(&env.bird(&["read", "w1"]).stdout).to_string();
     assert!(!read.contains("zzz"), "observe ignores input: {read}");
 
@@ -464,8 +472,8 @@ fn commands_tab_searches_runs_and_asks_first() {
     let env = Env::new(true);
     let mut t = Term::spawn(&env, &[BIRDD]);
     assert!(t.wait_daemon(GREEN, 8), "{}", t.screen());
-    t.send(b"\t");
-    assert!(t.wait_for("│Commands", 3));
+    t.send(b"\t\rc");
+    assert!(t.wait_for("─ COMMANDS", 3), "{}", t.screen());
     let count = env.bird(&["help", "--json"]);
     let n = serde_json::from_slice::<serde_json::Value>(&count.stdout).unwrap()["commands"].as_array().unwrap().len();
     assert!(t.wait_for(&format!("{n} of {n} commands"), 3), "{}", t.screen());
@@ -517,8 +525,8 @@ fn config_tab_flips_every_kind_of_setting() {
     let env = Env::new(true);
     let mut t = Term::spawn(&env, &[BIRDD]);
     assert!(t.wait_daemon(GREEN, 8), "{}", t.screen());
-    t.send(b"3");
-    assert!(t.wait_for("│Config", 3), "{}", t.screen());
+    t.send(b"\t\rg");
+    assert!(t.wait_for("SETTINGS", 3), "{}", t.screen());
     assert!(t.screen().contains("[■ on ]") && t.screen().contains("[ off□]"), "{}", t.screen());
 
     assert!(seek(&mut t, "runs: bird config sounds on"), "{}", t.screen());
@@ -537,7 +545,11 @@ fn config_tab_flips_every_kind_of_setting() {
     assert!(t.wait_for("Inbox", 3));
     t.pump(1500);
     assert_eq!(config(&env)["inbox"]["enabled"], true);
-    assert!(t.vt.screen_lines()[1].contains("Inbox"), "the Inbox tab appears");
+    // The birdd menu lists Inbox now (it was hidden while off).
+    t.send(b"\t\r");
+    assert!(t.wait_for("│ Inbox", 3), "{}", t.screen());
+    t.send(b"g");
+    assert!(t.wait_for("SETTINGS", 3), "{}", t.screen());
 
     assert!(seek(&mut t, "runs: bird harness disable codex"), "{}", t.screen());
     t.send(b" ");
@@ -572,8 +584,8 @@ fn inbox_tab_shows_acks_answers_and_clears() {
     assert!(t.wait_daemon(GREEN, 8), "{}", t.screen());
     ok(&env.bird(&["run", "w1", "--", "/bin/sh", "-c", ASKS]));
     assert!(t.wait_for("◆ w1", 10), "{}", t.screen());
-    t.send(b"2");
-    assert!(t.wait_for("│Inbox", 3), "{}", t.screen());
+    t.send(b"\t\ri");
+    assert!(t.wait_for("─ INBOX", 3), "{}", t.screen());
     assert!(t.wait_for("1 unread", 8), "{}", t.screen());
     assert!(t.screen().contains("waiting"), "{}", t.screen());
     t.send(b"a");
@@ -590,7 +602,7 @@ fn inbox_tab_shows_acks_answers_and_clears() {
     ok(&env.bird(&["stop", "w1"]));
     assert!(t.wait_for("exited", 8), "{}", t.screen());
     t.send(b"\r");
-    assert!(t.wait_for("│Agents", 3), "{}", t.screen());
+    assert!(t.wait_for("─ AGENTS", 3), "{}", t.screen());
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
 }
@@ -654,7 +666,7 @@ fn rendered_attach_draws_under_a_top_bar_and_follows_the_panes_modes() {
     t.send(b"\x1d");
     assert!(t.wait_for("LEADER", 3), "{}", t.screen());
     t.send(b"d");
-    assert!(t.wait_for("│Agents", 5), "{}", t.screen());
+    assert!(t.wait_for("─ AGENTS", 5), "{}", t.screen());
 
     // Passthrough, from the setting: no top bar, the terminal goes to the pane.
     ok(&env.bird(&["config", "tui.attach", "passthrough"]));
@@ -662,13 +674,13 @@ fn rendered_attach_draws_under_a_top_bar_and_follows_the_panes_modes() {
     t.pump(4500);
     t.send(b"\r");
     let end = Instant::now() + Duration::from_secs(5);
-    while t.screen().contains("│Agents") && Instant::now() < end {
+    while t.screen().contains("─ AGENTS") && Instant::now() < end {
         t.pump(50);
     }
     assert!(!t.screen().contains("ATTACHED"), "{}", t.screen());
     assert!(t.screen().contains("MARK-中文"), "{}", t.screen());
     t.send(b"\x1dd");
-    assert!(t.wait_for("│Agents", 5), "{}", t.screen());
+    assert!(t.wait_for("─ AGENTS", 5), "{}", t.screen());
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
 }
@@ -686,10 +698,13 @@ fn mouse_is_off_by_default_and_clicks_tabs_when_on() {
     let mut t = Term::spawn(&env, &[BIRDD]);
     assert!(t.wait_daemon(GREEN, 8), "{}", t.screen());
     assert!(t.vt.mode(1000) && t.vt.mode(1006), "mouse reporting on");
+    // A click on birdd opens its menu; a click on Commands opens it.
     let top = t.vt.screen_lines()[1].clone();
-    let x = top.find("Commands").map(|b| top[..b].chars().count()).unwrap() + 1;
+    let x = top.find("birdd").map(|b| top[..b].chars().count()).unwrap() + 1;
     t.send(format!("\x1b[<0;{x};2M\x1b[<0;{x};2m").as_bytes());
-    assert!(t.wait_for("│Commands", 3), "{}", t.screen());
+    assert!(t.wait_for("│ Commands", 3), "{}", t.screen());
+    t.send(b"\x1b[<0;5;5M\x1b[<0;5;5m");
+    assert!(t.wait_for("─ COMMANDS", 3), "{}", t.screen());
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
     assert!(!t.vt.mode(1000) && !t.vt.mode(1006), "mouse reporting off after quit");
@@ -725,7 +740,7 @@ fn preview_sizes_the_agent_to_fill_it() {
     assert!(t.wait_for("ATTACHED", 5), "{}", t.screen());
     assert_eq!(until(&mut t, &env, (100, 29)), (100, 29));
     t.send(b"\x1dd");
-    assert!(t.wait_for("│Agents", 5), "{}", t.screen());
+    assert!(t.wait_for("─ AGENTS", 5), "{}", t.screen());
     assert_eq!(until(&mut t, &env, (62, 24)), (62, 24));
     t.send(b"q");
     assert_eq!(t.wait_exit(5), Some(0));
@@ -746,7 +761,7 @@ fn resize_while_attached_redraws_the_app_at_the_new_size() {
     t.resize(150, 45);
     t.pump(400);
     t.send(b"\x1dd");
-    assert!(t.wait_for("│Agents", 5), "{}", t.screen());
+    assert!(t.wait_for("─ AGENTS", 5), "{}", t.screen());
     t.pump(400);
     let lines = t.vt.screen_lines();
     assert!(lines[1].trim_end().ends_with('●'), "the tab bar reaches the right edge: {:?}", lines[1]);
@@ -1226,14 +1241,17 @@ fn agents_tab_matches_the_split_style() {
         }
     }
     let mut t = Term::spawn(&env, &[BIRDD]);
-    assert!(t.wait_for("│Agents 3 ◆2│", 10), "the active tab boxed, 0 spaces: {}", t.screen());
+    assert!(t.wait_for("─ AGENTS", 10), "{}", t.screen());
+    assert!(t.wait_for("◆ 1 more", 10), "{}", t.screen());
     let teal = bird::vt::Color::Rgb(0x73, 0xda, 0xca);
     let amber = bird::vt::Color::Rgb(0xe0, 0xaf, 0x68);
     let surface = bird::vt::Color::Rgb(0x17, 0x17, 0x17);
     let lines = t.vt.screen_lines();
-    let x = lines[1].find("│Agents").map(|b| lines[1][..b].chars().count()).unwrap();
-    assert_eq!((t.vt.cell(0, x).ch, t.vt.cell(2, x).ch), ('╭', '╰'), "{}", t.screen());
-    assert_eq!(t.vt.cell(0, x).fg, teal);
+    // The header is only birdd: no tabs and no waiting count.
+    let head = lines[..3].join("\n");
+    assert_eq!(lines[1].split_whitespace().collect::<Vec<_>>(), ["birdd", "●"], "{head}");
+    assert!(!head.contains('◆'), "{head}");
+    assert_eq!(t.vt.cell(1, 2).fg, teal);
     for c in 0..120 {
         for r in 0..3 {
             assert_eq!(t.vt.cell(r, c).bg, surface, "no fill in the tab bar at {r},{c}");

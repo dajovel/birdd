@@ -235,7 +235,7 @@ impl Settings {
     }
 
     pub fn footer() -> Vec<(&'static str, &'static str)> {
-        vec![("Space", "toggle"), ("Enter", "edit"), ("Tab", "next tab"), ("?", "keys")]
+        vec![("Space", "toggle"), ("Enter", "edit"), ("Tab", "birdd menu"), ("?", "keys")]
     }
 
     pub fn help() -> Vec<(&'static str, &'static str)> {
