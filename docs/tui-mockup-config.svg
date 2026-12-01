@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="932" height="492" viewBox="0 0 932 492" xml:space="preserve">
+<title>birdd — Config</title>
+<!-- Grid: one cell is 9 x 20 px. Column c starts at x = 16 + 9c; row r has its baseline at y = 31 + 20r. -->
+<style>
+text{font-family:Menlo,"SF Mono",Monaco,Consolas,monospace;font-size:15px;fill:#c8c8c8;white-space:pre}
+.fd{fill:#b2b2b2}.dim{fill:#51597d}.teal{fill:#73daca}.blue{fill:#7aa2f7}.yel{fill:#e0af68}
+.grn{fill:#9ece6a}.dark{fill:#0e0e0e}.cy{fill:#0db9d7}.b{font-weight:bold}
+</style>
+<rect x="0" y="0" width="932" height="492" rx="10" fill="#171717"/>
+
+<!-- tab bar -->
+<rect x="16" y="16" width="900" height="20" fill="#0e0e0e"/>
+<text x="25" y="31" class="teal b">birdd</text>
+<text x="79" y="31" class="dim">│</text>
+<text x="106" y="31"><tspan class="fd">Agents 6 </tspan><tspan class="yel b">◆1</tspan></text>
+<text x="223" y="31" class="fd">Inbox 3</text>
+<text x="304" y="31" class="fd">Commands</text>
+<rect x="385" y="16" width="90" height="20" fill="#73daca"/>
+<text x="394" y="31" class="dark b">▸ Config</text>
+<text x="763" y="31"><tspan class="dim">daemon </tspan><tspan class="grn">●</tspan><tspan class="fd"> running</tspan></text>
+
+<!-- left pane: settings (focused) -->
+<rect x="20.5" y="46" width="423" height="400" rx="6" fill="none" stroke="#73daca" stroke-width="1.5"/>
+<rect x="34" y="36" width="90" height="20" fill="#73daca"/>
+<text x="34" y="51" class="dark b"> SETTINGS </text>
+
+<text x="34" y="71" class="fd b">Bird</text>
+<text x="34" y="91">  Bird enabled</text>
+<text x="349" y="91"><tspan class="fd">[</tspan><tspan class="grn b">■ on </tspan><tspan class="fd">]</tspan></text>
+<text x="34" y="111">  Show last screen of exited</text>
+<text x="349" y="111"><tspan class="fd">[</tspan><tspan class="grn b">■ on </tspan><tspan class="fd">]</tspan></text>
+
+<text x="34" y="131" class="fd b">Alerts</text>
+<text x="34" y="151">  Sounds</text>
+<text x="349" y="151" class="dim">[ off□]</text>
+<text x="34" y="171" class="dim">    on done      (sounds off)</text>
+<text x="349" y="171" class="dim">[■ on ]</text>
+<text x="34" y="191" class="dim">    on waiting   (sounds off)</text>
+<text x="349" y="191" class="dim">[■ on ]</text>
+<text x="34" y="211">  Notifications</text>
+<text x="349" y="211" class="dim">[ off□]</text>
+
+<text x="34" y="231" class="fd b">Bot channels</text>
+<rect x="25" y="236" width="414" height="20" fill="#383838"/>
+<rect x="25" y="236" width="4" height="20" fill="#73daca"/>
+<text x="34" y="251" class="b">  Notify (webhook)</text>
+<text x="349" y="251" class="dim b">[ off□]</text>
+<text x="34" y="271">  Inbox</text>
+<text x="349" y="271"><tspan class="fd">[</tspan><tspan class="grn b">■ on </tspan><tspan class="fd">]</tspan></text>
+
+<text x="34" y="291" class="fd b">Harnesses</text>
+<text x="34" y="311">  claude   <tspan class="fd">Claude Code</tspan></text>
+<text x="349" y="311"><tspan class="fd">[</tspan><tspan class="grn b">■ on </tspan><tspan class="fd">]</tspan></text>
+<text x="34" y="331">  codex    <tspan class="fd">Codex</tspan></text>
+<text x="349" y="331"><tspan class="fd">[</tspan><tspan class="grn b">■ on </tspan><tspan class="fd">]</tspan></text>
+<text x="34" y="351">  grok     <tspan class="fd">Grok</tspan></text>
+<text x="349" y="351"><tspan class="fd">[</tspan><tspan class="grn b">■ on </tspan><tspan class="fd">]</tspan></text>
+
+<text x="34" y="371" class="fd b">TUI</text>
+<text x="34" y="391">  Mouse</text>
+<text x="349" y="391" class="dim">[ off□]</text>
+<text x="34" y="411">  ASCII glyphs</text>
+<text x="349" y="411" class="dim">[ off□]</text>
+<text x="34" y="431">  Motion</text>
+<text x="349" y="431" class="dim">[ off□]</text>
+
+<!-- right pane: detail for the focused row (not focused) -->
+<rect x="452.5" y="46" width="459" height="400" rx="6" fill="none" stroke="#525252" stroke-width="1"/>
+<rect x="466" y="36" width="72" height="20" fill="#171717"/>
+<text x="466" y="51" class="fd"> notify </text>
+
+<text x="466" y="71">Webhook on state changes.</text>
+<text x="466" y="111"><tspan class="fd">url       </tspan><tspan class="grn">set</tspan></text>
+<text x="466" y="131"><tspan class="fd">secret    </tspan><tspan class="grn">ok</tspan></text>
+<text x="466" y="151"><tspan class="fd">events    </tspan>waiting,done,exited,notify</text>
+<text x="466" y="171"><tspan class="fd">hold      </tspan>2 s</text>
+<text x="466" y="191"><tspan class="fd">gap       </tspan>10 s</text>
+<text x="466" y="211"><tspan class="fd">per hour  </tspan>30</text>
+<text x="466" y="251" class="dim">Space toggles. Enter edits a field.</text>
+<text x="466" y="291"><tspan class="dim">runs: </tspan><tspan class="cy">bird notify on</tspan></text>
+<text x="466" y="331" class="dim">"on" is refused until url is set and</text>
+<text x="466" y="351" class="dim">the secret file is ok (bird notify</text>
+<text x="466" y="371" class="dim">status says why).</text>
+
+<!-- key footer -->
+<rect x="16" y="456" width="900" height="20" fill="#0e0e0e"/>
+<text x="25" y="471"><tspan class="b">Space</tspan><tspan class="dim"> toggle  </tspan><tspan class="b">Enter</tspan><tspan class="dim"> edit  </tspan><tspan class="b">Tab</tspan><tspan class="dim"> next tab  </tspan><tspan class="b">?</tspan><tspan class="dim"> keys</tspan></text>
+<text x="844" y="471"><tspan class="b">q</tspan><tspan class="dim"> quit</tspan></text>
+</svg>

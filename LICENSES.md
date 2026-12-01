@@ -1,6 +1,6 @@
 # Third-party licenses
 
-Herd is MIT. Dependencies are used under their MIT option unless noted.
+Bird is MIT. Dependencies are used under their MIT option unless noted.
 
 | Crate | License used |
 |---|---|

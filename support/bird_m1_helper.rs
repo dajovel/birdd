@@ -46,7 +46,7 @@ fn main() {
     if quiet {
         set_echo(false);
     }
-    out("HERD_M1_READY\n");
+    out("BIRD_M1_READY\n");
     if has("--detach-tty") {
         std::thread::sleep(Duration::from_millis(100));
         unsafe {
@@ -74,7 +74,7 @@ fn main() {
     if quiet {
         std::thread::sleep(Duration::from_millis(300));
     }
-    let _ = io::stdout().write_all(b"HERD_M1_ECHO:");
+    let _ = io::stdout().write_all(b"BIRD_M1_ECHO:");
     let _ = io::stdout().write_all(&buf);
     let _ = io::stdout().flush();
     park();
@@ -108,7 +108,7 @@ fn paste_mode() -> ! {
             libc::tcsetattr(0, libc::TCSANOW, &term);
         }
     }
-    out("\x1b[?2004hHERD_M1_READY\r\n");
+    out("\x1b[?2004hBIRD_M1_READY\r\n");
     let mut got = Vec::new();
     let mut inside = false;
     let mut byte = [0u8; 1];
@@ -129,7 +129,7 @@ fn paste_mode() -> ! {
             Err(_) => break,
         }
     }
-    let mut shown = String::from("HERD_M1_PASTE:");
+    let mut shown = String::from("BIRD_M1_PASTE:");
     for b in got {
         match b {
             0x1b => shown.push_str("<ESC>"),

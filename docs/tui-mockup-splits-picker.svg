@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="932" height="492" viewBox="0 0 932 492" xml:space="preserve">
+<title>birdd — New pane picker</title>
+<!-- Grid: one cell is 9 x 20 px. Column c starts at x = 16 + 9c; row r has its baseline at y = 31 + 20r. -->
+<style>
+text{font-family:Menlo,"SF Mono",Monaco,Consolas,monospace;font-size:15px;fill:#c8c8c8;white-space:pre}
+.fd{fill:#b2b2b2}.dim{fill:#51597d}.teal{fill:#73daca}.blue{fill:#7aa2f7}.yel{fill:#e0af68}
+.grn{fill:#9ece6a}.ex{fill:#713d5f}.dark{fill:#0e0e0e}.red{fill:#ff5370}.org{fill:#ff9e64}
+.pur{fill:#bb9af7}.gry{fill:#5a5a5a}.b{font-weight:bold}
+</style>
+<rect x="0" y="0" width="932" height="492" rx="10" fill="#171717"/>
+<rect x="16" y="16" width="900" height="20" fill="#0e0e0e"/>
+<text x="25" y="31"><tspan class="teal b">birdd</tspan></text>
+<text x="79" y="31"><tspan class="dim">│</tspan></text>
+<rect x="97" y="16" width="135" height="20" fill="#73daca"/>
+<text x="106" y="31"><tspan class="dark b">▸ Agents 7 ◆1</tspan></text>
+<text x="250" y="31"><tspan class="fd">Inbox 3</tspan></text>
+<text x="331" y="31"><tspan class="fd">Commands</tspan></text>
+<text x="421" y="31"><tspan class="fd">Config</tspan></text>
+<text x="556" y="31"><tspan class="dim">split 2/4 → 3</tspan></text>
+<text x="763" y="31"><tspan class="dim">daemon </tspan><tspan class="grn">●</tspan><tspan class="fd"> running</tspan></text>
+<rect x="20.5" y="46" width="441" height="400" rx="6" fill="none" stroke="#525252" stroke-width="1"/>
+<rect x="25" y="56" width="432" height="20" fill="#242424"/>
+<text x="25" y="71"><tspan class="blue"> ● </tspan><tspan class="fd">claude-herd</tspan><tspan>  </tspan><tspan class="fd">claude</tspan><tspan class="dim"> · </tspan><tspan class="fd">Opus 5.5</tspan><tspan class="dim"> · </tspan><tspan class="blue">working</tspan></text>
+<text x="34" y="91"><tspan class="grn">● </tspan><tspan class="b">Read</tspan><tspan class="fd">(src/tui/split.rs)</tspan></text>
+<text x="34" y="111"><tspan class="dim">  ⎿  Read 412 lines</tspan></text>
+<text x="34" y="151"><tspan class="grn">● </tspan><tspan class="b">Update</tspan><tspan class="fd">(src/tui/mod.rs)</tspan></text>
+<text x="34" y="171"><tspan class="dim">  ⎿  </tspan><tspan class="grn">+38</tspan><tspan> </tspan><tspan class="red">−6</tspan><tspan class="dim"> lines</tspan></text>
+<text x="34" y="211"><tspan>● Splitting the preview into a pane tree; eac…</tspan></text>
+<text x="34" y="231"><tspan>  keeps its own observe stream and size.</tspan></text>
+<text x="34" y="271"><tspan class="org">✻ Composing… </tspan><tspan class="dim">(3m · esc to interrupt)</tspan></text>
+<rect x="470.5" y="46" width="441" height="400" rx="6" fill="none" stroke="#73daca" stroke-width="1.5"/>
+<rect x="475" y="56" width="432" height="20" fill="#2a3b39"/>
+<text x="475" y="71"><tspan class="yel"> ◆ </tspan><tspan class="b">codex-rating</tspan><tspan>  </tspan><tspan class="fd">codex</tspan><tspan class="dim"> · </tspan><tspan class="fd">gpt-5.5 high</tspan><tspan class="dim"> · </tspan><tspan class="yel">waiting</tspan></text>
+<text x="484" y="91"><tspan class="fd">• </tspan><tspan class="b">Ran </tspan><tspan class="fd">cargo test --test panes</tspan></text>
+<text x="484" y="111"><tspan class="dim">  └ 30 passed</tspan></text>
+<text x="484" y="151"><tspan class="b">Allow this command?</tspan></text>
+<text x="484" y="171"><tspan class="dim">$ git push origin birdd-tui</tspan></text>
+<text x="484" y="191"><tspan class="yel">› 1. </tspan><tspan>Yes, proceed</tspan></text>
+<text x="484" y="211"><tspan>  2. Yes, and don&#x27;t ask again</tspan></text>
+<text x="484" y="231"><tspan>  3. No, and tell Codex what to do</tspan></text>
+<rect x="16" y="456" width="900" height="20" fill="#0e0e0e"/>
+<text x="25" y="471"><tspan class="b">Ctrl-] s</tspan><tspan class="dim"> split  </tspan><tspan class="b">Ctrl-] ←↑↓→</tspan><tspan class="dim"> focus  </tspan><tspan class="b">Ctrl-] z</tspan><tspan class="dim"> zoom  </tspan><tspan class="b">Ctrl-] x</tspan><tspan class="dim"> close pane  </tspan><tspan class="b">?</tspan><tspan class="dim"> keys  </tspan></text>
+<text x="844" y="471"><tspan class="b">q</tspan><tspan class="dim"> quit</tspan></text>
+<rect x="142" y="56" width="648" height="380" fill="#000" opacity="0.35" transform="translate(4 4)"/>
+<rect x="142" y="56" width="648" height="380" fill="#242424"/>
+<rect x="146.5" y="66" width="639" height="360" rx="6" fill="none" stroke="#73daca" stroke-width="1.5"/>
+<rect x="160" y="56" width="207" height="20" fill="#73daca"/>
+<text x="160" y="71"><tspan class="dark b"> NEW PANE  split right </tspan></text>
+<text x="169" y="111"><tspan class="teal b">Show an agent</tspan><tspan class="dim">  that is not on screen yet</tspan></text>
+<rect x="151" y="116" width="630" height="20" fill="#383838"/>
+<rect x="151" y="116" width="4.05" height="20" fill="#73daca"/>
+<text x="169" y="131"><tspan class="dim">○ </tspan><tspan class="b">grok-nvim      </tspan><tspan class="fd">grok   </tspan><tspan class="dim">Grok 4.7 (high)  </tspan><tspan class="dim">idle   </tspan><tspan class="dim">~/.config/nvim</tspan></text>
+<text x="169" y="151"><tspan class="grn">✓ </tspan><tspan>codex-herd     </tspan><tspan class="fd">codex  </tspan><tspan class="dim">gpt-5.5 high     </tspan><tspan class="grn">done   </tspan><tspan class="dim">~/herd</tspan></text>
+<text x="169" y="171"><tspan class="dim">○ </tspan><tspan>test-question  </tspan><tspan class="fd">grok   </tspan><tspan class="dim">Grok 4.7 (high)  </tspan><tspan class="dim">idle   </tspan><tspan class="dim">~/herd</tspan></text>
+<text x="169" y="191"><tspan class="ex">✕ </tspan><tspan>codex-herd-2   </tspan><tspan class="fd">codex  </tspan><tspan class="dim">gpt-5.5 high     </tspan><tspan class="ex">exited </tspan><tspan class="dim">~/herd</tspan></text>
+<line x1="146.5" y1="226" x2="785.5" y2="226" stroke="#525252"/>
+<text x="169" y="251"><tspan class="teal b">Or start a new one</tspan></text>
+<text x="169" y="271"><tspan class="fd">Tool   </tspan></text>
+<rect x="241" y="256" width="162" height="20" fill="#171717" stroke="#525252" stroke-width="1"/>
+<text x="250" y="271"><tspan>claude</tspan><tspan class="dim">▾</tspan></text>
+<text x="421" y="271"><tspan class="dim">grok · claude · codex · (harness list)</tspan></text>
+<text x="169" y="291"><tspan class="fd">Model  </tspan></text>
+<rect x="241" y="276" width="162" height="20" fill="#171717" stroke="#525252" stroke-width="1"/>
+<text x="250" y="291"><tspan>Opus 5.5</tspan><tspan class="dim">▾</tspan></text>
+<text x="421" y="291"><tspan class="dim">--model; empty: the default</tspan></text>
+<text x="169" y="311"><tspan class="fd">Folder </tspan></text>
+<rect x="241" y="296" width="162" height="20" fill="#171717" stroke="#525252" stroke-width="1"/>
+<text x="250" y="311"><tspan>~/herd</tspan><tspan class="dim"></tspan></text>
+<text x="421" y="311"><tspan class="dim">Tab completes</tspan></text>
+<text x="169" y="331"><tspan class="fd">Name   </tspan></text>
+<rect x="241" y="316" width="162" height="20" fill="#171717" stroke="#525252" stroke-width="1"/>
+<text x="250" y="331"><tspan>claude-herd-2</tspan><tspan class="dim"></tspan></text>
+<text x="421" y="331"><tspan class="dim">auto: &lt;tool&gt;-&lt;folder&gt;, -2, -3</tspan></text>
+<text x="169" y="371"><tspan class="teal b">[ Open in pane ]</tspan><tspan>   </tspan><tspan class="fd">[ Cancel ]</tspan></text>
+<text x="169" y="411"><tspan class="dim">↑↓ pick · Tab next field · Enter open · q close</tspan></text>
+</svg>
