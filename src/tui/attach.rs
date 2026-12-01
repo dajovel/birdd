@@ -77,6 +77,9 @@ pub struct LeaderFilter {
     pending: bool,
     in_paste: bool,
     tail: Vec<u8>,
+    /// An escape sequence after the leader, still incomplete (`ESC`, or
+    /// `ESC [`): the read may split it, so it waits for the next read.
+    esc: Vec<u8>,
 }
 
 const PASTE_ON: &[u8] = b"\x1b[200~";
@@ -84,7 +87,22 @@ const PASTE_OFF: &[u8] = b"\x1b[201~";
 
 impl LeaderFilter {
     pub fn new(leader: u8) -> Self {
-        Self { leader, pending: false, in_paste: false, tail: Vec::new() }
+        Self { leader, pending: false, in_paste: false, tail: Vec::new(), esc: Vec::new() }
+    }
+
+    /// An escape sequence after the leader is still incomplete.
+    pub fn partial(&self) -> bool {
+        !self.esc.is_empty()
+    }
+
+    /// Nothing followed an Escape after the leader (the caller waited a
+    /// moment): a lone Escape, which does nothing.
+    pub fn flush(&mut self) -> Vec<Leader> {
+        if self.esc.is_empty() {
+            return Vec::new();
+        }
+        self.esc.clear();
+        vec![Leader::Unknown]
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Leader> {
@@ -99,28 +117,41 @@ impl LeaderFilter {
             if self.tail.len() > 6 {
                 self.tail.remove(0);
             }
+            // After leader ESC (or ESC [ / ESC O), maybe from an earlier read.
+            if !self.esc.is_empty() {
+                if self.esc.len() == 1 && (b == b'[' || b == b'O') {
+                    self.esc.push(b);
+                    continue;
+                }
+                let lone = self.esc.len() == 1;
+                self.esc.clear();
+                if !send.is_empty() {
+                    out.push(Leader::Send(std::mem::take(&mut send)));
+                }
+                if !lone {
+                    let arrow = match b {
+                        b'A' => Some(Arrow::Up),
+                        b'B' => Some(Arrow::Down),
+                        b'C' => Some(Arrow::Right),
+                        b'D' => Some(Arrow::Left),
+                        _ => None,
+                    };
+                    out.push(arrow.map(|a| Leader::Cmd(Cmd::Focus(a))).unwrap_or(Leader::Unknown));
+                    continue;
+                }
+                // A lone Escape after the leader sends nothing; this byte is
+                // read as usual.
+                out.push(Leader::Unknown);
+            }
             if self.pending {
                 self.pending = false;
                 if !send.is_empty() {
                     out.push(Leader::Send(std::mem::take(&mut send)));
                 }
                 // An arrow after the leader: `ESC [ X` or `ESC O X`, read
-                // whole (a lone Escape after the leader sends nothing).
+                // whole even when a read splits it.
                 if b == 0x1b {
-                    let arrow = match (bytes.get(i), bytes.get(i + 1)) {
-                        (Some(b'[') | Some(b'O'), Some(x)) => {
-                            i += 2;
-                            match x {
-                                b'A' => Some(Arrow::Up),
-                                b'B' => Some(Arrow::Down),
-                                b'C' => Some(Arrow::Right),
-                                b'D' => Some(Arrow::Left),
-                                _ => None,
-                            }
-                        }
-                        _ => None,
-                    };
-                    out.push(arrow.map(|a| Leader::Cmd(Cmd::Focus(a))).unwrap_or(Leader::Unknown));
+                    self.esc.push(b);
                     continue;
                 }
                 out.push(match b {
@@ -153,20 +184,15 @@ impl LeaderFilter {
         if !send.is_empty() {
             out.push(Leader::Send(send));
         }
-        if self.pending {
+        if self.pending || !self.esc.is_empty() {
             out.push(Leader::Pending);
         }
         out
     }
 }
 
-fn leader_name(b: u8) -> String {
-    match b {
-        0x1d => "Ctrl-]".into(),
-        0x1e => "Ctrl-^".into(),
-        0x1f => "Ctrl-_".into(),
-        b => format!("0x{b:02x}"),
-    }
+pub fn leader_name(b: u8) -> String {
+    crate::config::leader_label(b)
 }
 
 fn title(text: &str) {
@@ -212,12 +238,15 @@ pub fn passthrough(rt: &Path, name: &str, observe: bool, leader: u8, wake: i32) 
             libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: wake, events: libc::POLLIN, revents: 0 },
         ];
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 3, 1000) };
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 3, if filter.partial() { 25 } else { 1000 }) };
         if rc < 0 {
             if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
             break End::Ended;
+        }
+        if rc == 0 && !filter.flush().is_empty() {
+            title(&format!("birdd · {name} · {lname} d detaches"));
         }
         if fds[2].revents != 0 {
             term::drain(wake);
@@ -389,12 +418,18 @@ pub fn rendered(rt: &Path, name: &str, observe: bool, leader: u8, wake: i32, mod
             libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: wake, events: libc::POLLIN, revents: 0 },
         ];
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 3, timeout) };
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 3, if filter.partial() { timeout.min(25) } else { timeout }) };
         if rc < 0 {
             if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
             break End::Ended;
+        }
+        // Leader then a lone Escape: nothing followed it, so it does nothing.
+        if rc == 0 && !filter.flush().is_empty() {
+            pending = false;
+            note = Some(format!("{lname} d detaches · {lname} s splits"));
+            dirty = true;
         }
         if fds[2].revents != 0 {
             term::drain(wake);
@@ -509,7 +544,9 @@ mod tests {
         assert_eq!(f.feed(b"\x1ds"), vec![Leader::Cmd(Cmd::Menu)]);
         assert_eq!(f.feed(b"\x1d\x1b[Ca"), vec![Leader::Cmd(Cmd::Focus(Arrow::Right)), Leader::Send(b"a".to_vec())]);
         assert_eq!(f.feed(b"\x1d\x1bOA"), vec![Leader::Cmd(Cmd::Focus(Arrow::Up))]);
-        assert_eq!(f.feed(b"\x1d\x1b"), vec![Leader::Unknown], "a lone Escape after the leader sends nothing");
+        assert_eq!(f.feed(b"\x1d\x1b"), vec![Leader::Pending], "a lone Escape may start an arrow: wait");
+        assert_eq!(f.flush(), vec![Leader::Unknown], "nothing came: a lone Escape sends nothing");
+        assert_eq!(f.feed(b"\x1d\x1bx"), vec![Leader::Unknown, Leader::Send(b"x".to_vec())], "Escape then a key: the key is sent");
         assert_eq!(f.feed(b"\x1dz\x1dw\x1dm"), vec![Leader::Cmd(Cmd::Zoom), Leader::Cmd(Cmd::Swap), Leader::Cmd(Cmd::Model)]);
         assert_eq!(f.feed(b"\x1da"), vec![Leader::Cmd(Cmd::NextWaiting)]);
         assert_eq!(f.feed(b"\x1d?"), vec![Leader::Help]);
@@ -533,5 +570,77 @@ mod tests {
         let sent: Vec<u8> = got.iter().filter_map(|l| if let Leader::Send(b) = l { Some(b.clone()) } else { None }).flatten().collect();
         assert_eq!(sent, b"\x1b[200~x\x1dy\x1b[201~".to_vec());
         assert_eq!(got.last(), Some(&Leader::Detach));
+    }
+
+    /// Any configured leader works for every leader action; Ctrl-] is then
+    /// an ordinary key that goes to the pane.
+    #[test]
+    fn a_custom_leader_does_every_action() {
+        for leader in [0x02u8, 0x01, 0x1e, 0x1f, 0x18] {
+            let l = leader;
+            let mut f = LeaderFilter::new(l);
+            let two = |c: u8| vec![l, c];
+            assert_eq!(f.feed(&two(b'd')), vec![Leader::Detach], "{l:#x}");
+            assert_eq!(f.feed(&two(b'q')), vec![Leader::Detach]);
+            assert_eq!(f.feed(&two(l)), vec![Leader::Send(vec![l])], "leader twice sends one");
+            assert_eq!(f.feed(&two(b'n')), vec![Leader::Switch(1)]);
+            assert_eq!(f.feed(&two(b'p')), vec![Leader::Switch(-1)]);
+            assert_eq!(f.feed(&two(b'?')), vec![Leader::Help]);
+            for (c, cmd) in [(b's', Cmd::Menu), (b'z', Cmd::Zoom), (b'x', Cmd::Close), (b'w', Cmd::Swap), (b'm', Cmd::Model), (b'a', Cmd::NextWaiting)] {
+                assert_eq!(f.feed(&two(c)), vec![Leader::Cmd(cmd)], "{l:#x} {}", c as char);
+            }
+            let mut arrow = vec![l];
+            arrow.extend_from_slice(b"\x1b[D");
+            assert_eq!(f.feed(&arrow), vec![Leader::Cmd(Cmd::Focus(Arrow::Left))]);
+            assert_eq!(f.feed(&[l]), vec![Leader::Pending]);
+            assert_eq!(f.feed(b"k"), vec![Leader::Unknown]);
+            // The old default is now a plain key for the agent.
+            if l != 0x1d {
+                assert_eq!(f.feed(b"\x1dd"), vec![Leader::Send(b"\x1dd".to_vec())]);
+            }
+        }
+    }
+
+    /// Leader then an arrow, split across reads at every point: one focus
+    /// command, nothing sent to the agent (`[D` never leaks).
+    #[test]
+    fn a_leader_arrow_split_across_reads_never_leaks() {
+        for leader in [0x1du8, 0x02] {
+            for seq in [&b"\x1b[D"[..], b"\x1bOD"] {
+                let mut whole = vec![leader];
+                whole.extend_from_slice(seq);
+                whole.push(b'k');
+                // Every way to cut the bytes into two or three reads.
+                for a in 1..whole.len() {
+                    for b in a..whole.len() {
+                        let mut f = LeaderFilter::new(leader);
+                        let mut got = f.feed(&whole[..a]);
+                        got.extend(f.feed(&whole[a..b]));
+                        got.extend(f.feed(&whole[b..]));
+                        got.retain(|l| *l != Leader::Pending);
+                        assert_eq!(got, vec![Leader::Cmd(Cmd::Focus(Arrow::Left)), Leader::Send(b"k".to_vec())], "{leader:#x} cut at {a},{b}");
+                        assert!(!f.partial());
+                    }
+                }
+            }
+        }
+        // Byte by byte, with text before it.
+        let mut f = LeaderFilter::new(0x1d);
+        let mut got = Vec::new();
+        for b in b"ab\x1d\x1b[Acd" {
+            got.extend(f.feed(&[*b]));
+        }
+        got.retain(|l| *l != Leader::Pending);
+        assert_eq!(got, vec![Leader::Send(b"a".to_vec()), Leader::Send(b"b".to_vec()), Leader::Cmd(Cmd::Focus(Arrow::Up)), Leader::Send(b"c".to_vec()), Leader::Send(b"d".to_vec())]);
+        // A lone Escape waits, then does nothing; the next key is ordinary.
+        let mut f = LeaderFilter::new(0x1d);
+        assert_eq!(f.feed(b"\x1d\x1b"), vec![Leader::Pending]);
+        assert!(f.partial());
+        assert_eq!(f.flush(), vec![Leader::Unknown]);
+        assert!(!f.partial() && f.flush().is_empty());
+        assert_eq!(f.feed(b"x"), vec![Leader::Send(b"x".to_vec())]);
+        // ESC [ then a non-arrow: nothing (as before).
+        assert_eq!(f.feed(b"\x1d\x1b["), vec![Leader::Pending]);
+        assert_eq!(f.feed(b"Hy"), vec![Leader::Unknown, Leader::Send(b"y".to_vec())]);
     }
 }

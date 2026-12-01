@@ -301,7 +301,8 @@ directly, so it works while birdd is stopped and while the inbox is off.
 
 People have an app for all of this: bare `birdd` in an interactive terminal,
 or `bird tui`. It can show up to four agents at once in split panes (`v`
-on the Agents tab, or `Ctrl-] s` while attached); each pane holds a
+on the Agents tab, or `Ctrl-] s` while attached; change the leader with
+`bird config tui.leader C-b`, `C-]` is the default); each pane holds a
 writable attach, so `bird attach NAME` to an agent on screen there gets
 `attach_busy` (or `--observe`). It needs a terminal, so agents do not run it; use the
 commands here. Bare `birdd` without a terminal (one-shot shells, launchd)

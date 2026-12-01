@@ -88,16 +88,30 @@ pub struct Panel {
     pub tab: Tab,
     pub filter: String,
     pub sel: usize,
+    /// The configured leader as it reads (`Ctrl-]` by default): shown in
+    /// place of `Ctrl-]` in the entries.
+    pub lname: String,
 }
 
 impl Panel {
     pub fn new(tab: Tab) -> Self {
-        Self { tab, filter: String::new(), sel: 0 }
+        Self { tab, filter: String::new(), sel: 0, lname: "Ctrl-]".into() }
+    }
+
+    /// The same panel, showing this leader byte's name.
+    pub fn leader(mut self, byte: u8) -> Self {
+        self.lname = crate::config::leader_label(byte);
+        self
+    }
+
+    /// An entry's text with the configured leader.
+    pub fn shown(&self, text: &str) -> String {
+        text.replace("Ctrl-]", &self.lname)
     }
 
     pub fn visible(&self) -> Vec<Entry> {
         let q = self.filter.to_lowercase();
-        entries(self.tab).into_iter().filter(|x| q.is_empty() || x.keys.to_lowercase().contains(&q) || x.about.to_lowercase().contains(&q)).collect()
+        entries(self.tab).into_iter().filter(|x| q.is_empty() || self.shown(x.keys).to_lowercase().contains(&q) || x.about.to_lowercase().contains(&q)).collect()
     }
 
     pub fn key(&mut self, key: &Key) -> Outcome {
@@ -148,7 +162,7 @@ impl Panel {
         let h = r.h.saturating_sub(2 + hint_h) as usize;
         let sel = self.sel.min(vis.len().saturating_sub(1));
         let top = if sel >= h { sel + 1 - h } else { 0 };
-        let kw: u16 = vis.iter().map(|x| crate::width::str_width(x.keys) as u16).max().unwrap_or(5).clamp(5, 10);
+        let kw: u16 = vis.iter().map(|x| crate::width::str_width(&self.shown(x.keys)) as u16).max().unwrap_or(5).clamp(5, 10);
         if vis.is_empty() {
             buf.put(r.x + 2, r.y + 1, "no action matches", theme::dim(), iw.saturating_sub(1));
         }
@@ -156,11 +170,11 @@ impl Panel {
             let y = r.y + 1 + (i - top) as u16;
             let kx = r.x + 2;
             let about_style = if x.send.is_some() { theme::text2() } else { theme::dim() };
-            buf.put(kx, y, x.keys, theme::base().bold(), kw);
+            buf.put(kx, y, &self.shown(x.keys), theme::base().bold(), kw);
             let ax = kx + kw + 2;
             if r.right() > ax + 1 {
                 let aw = r.right() - ax - 1;
-                buf.put(ax, y, &ui::clip(x.about, aw as usize), about_style, aw);
+                buf.put(ax, y, &ui::clip(&self.shown(x.about), aw as usize), about_style, aw);
             }
             if i == sel {
                 ui::select_row(buf, r.x + 1, y, iw, true, ascii);
@@ -213,5 +227,28 @@ mod tests {
             p.key(&Key::Char(c));
         }
         assert!(matches!(p.key(&Key::Enter), Outcome::Info(_)));
+    }
+
+    /// The ? panel shows the configured leader in place of Ctrl-]; the
+    /// default stays Ctrl-]; filtering finds the shown name.
+    #[test]
+    fn panel_shows_the_configured_leader() {
+        let text = |p: &Panel| {
+            let mut buf = Buffer::new(70, 40, theme::base());
+            p.draw(&mut buf, Rect::new(0, 0, 70, 40), false);
+            (0..40).map(|y| buf.row_text(y)).collect::<Vec<_>>().join("\n")
+        };
+        let p = Panel::new(Tab::Agents);
+        assert!(text(&p).contains("Ctrl-] s") && text(&p).contains("Ctrl-] d"), "{}", text(&p));
+        let mut p = Panel::new(Tab::Agents).leader(0x02);
+        let t = text(&p);
+        for k in ["Ctrl-b s", "Ctrl-b a", "Ctrl-b d"] {
+            assert!(t.contains(k), "{k}: {t}");
+        }
+        assert!(!t.contains("Ctrl-]"), "{t}");
+        for c in "ctrl-b".chars() {
+            p.key(&Key::Char(c));
+        }
+        assert_eq!(p.visible().len(), 3, "the filter matches the shown leader");
     }
 }

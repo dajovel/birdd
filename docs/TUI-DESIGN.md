@@ -79,17 +79,22 @@ Anything else is the daemon, exactly as now.**
 
 ## 2. Layout and tabs
 
-One header on top (3 rows), one status line at the bottom, the view between.
-The main view is **Agents**. The header shows only the word `birdd` (and the
-daemon's shape at the right end): no tabs, no waiting count (the waiting box
-at the bottom of the agent list says who waits).
+No header row and no footer row: the view's boxes fill the screen, as in
+the split view. `birdd` and the daemon's shape lead the top border of the
+left box (`╭─ birdd ● ─ AGENTS ───╮`; the box's own title follows); below a
+banner (Config's "Bird is off") they sit on the box's top border under it.
+The hints (or a toast) end the bottom border of the right box (the preview
+on Agents): `── Tab birdd menu  ? keys  q quit ─╯`; a long one runs left
+along the bottom row. The main view is **Agents**. No tabs, no waiting
+count by `birdd` (the waiting box at the bottom of the agent list says who
+waits).
 
 - `Tab` / `Shift-Tab` move the focus between `birdd` and the agent list
   (from the preview too; `→` still focuses the preview).
-- While it has the focus, `birdd` is bold inside a small rounded teal box
-  drawn tightly around it (0 spaces: `╭─────╮`, `│birdd│`, `╰─────╯`);
-  otherwise it is plain teal bold. Nothing in the header is filled.
-- `Enter` on `birdd` drops a rounded teal menu under it, over the view:
+- While it has the focus, `birdd` is a tight teal block (the five letters,
+  dark bold on teal; reverse video without colour); otherwise it is plain
+  teal bold. Nothing else in the border is filled.
+- `Enter` on `birdd` drops a rounded teal menu right under it, over the view:
   **Commands** (`c`), **Config** (`g`), **Inbox** (`i`, only while the inbox
   is on, with its amber `◆N` unread badge). `↑` `↓` choose, `Enter` opens,
   `Esc` closes (birdd keeps the focus); `c` `g` `i` jump only while the menu
@@ -99,7 +104,7 @@ at the bottom of the agent list says who waits).
 
 Focus has three cues at once, so it reads without color too:
 
-- **Focused header**: the teal box around `birdd` (above); the agent list's
+- **Focused birdd**: the teal block on `birdd` (above); the agent list's
   border turns grey meanwhile.
 - **Focused pane** (inside a tab): its border is teal and its title (plain
   text in the border, as the split view's panes) is bold; unfocused borders
@@ -113,10 +118,7 @@ Focus has three cues at once, so it reads without color too:
 ### Agents tab
 
 ```
-
-  birdd                                                                            ●
-
-╭─ AGENTS ──────────────────────────╮╭─ ◆ codex-fix-login ──────────────────────────────────╮
+╭─ birdd ● ─ AGENTS ────────────────╮╭─ ◆ codex-fix-login ──────────────────────────────────╮
 │ ◆ codex-fix-login    waiting  2m  ││ ● Reading src/cli/commands.rs                        │
 │ ● claude-tui-design  working 14m  ││   ⎿  Read 1210 lines                                 │
 │ ✓ grok-notes         done     •   ││                                                      │
@@ -133,8 +135,7 @@ Focus has three cues at once, so it reads without color too:
 │ 1 Yes                             ││                                                      │
 │ 2 Yes, and don't ask again for c… ││                                                      │
 │ 3 No                              ││                                                      │
-╰───────────────────────────────────╯╰──────────────────────────────────────────────────────╯
- Enter attach  a answer  p prompt  n new  s stop  r resume  e rename  ? keys     q quit
+╰───────────────────────────────────╯╰──────────────────── Tab birdd menu  ? keys  q quit ─╯
 ```
 
 - The list is the left pane, the live preview the right. `←`/`→` (or `h`/`l`)
@@ -381,7 +382,12 @@ Cancel focused. There is no "don't ask again".
 ### Split view
 
 Up to four agents on screen at once (mockups: `docs/tui-mockup-splits-*.svg`).
-The tab bar says `split N/4` (`· zoom` while zoomed). Each pane has a
+No header and no footer: every row goes to the panes. `birdd` and the
+daemon status lead the top border of the top-left pane
+(`╭─ birdd ● ─ ● name ───╮`; `╭─ birdd ● zoom ─ ...` while zoomed); the status line sits at the right end of the
+bottom border of the pane that owns the bottom-right corner
+(`──── Ctrl-] ? keys ─╯`), whatever
+the layout (1 to 4 panes, or zoomed). Each pane has a
 rounded border on all four corners (`#525252`, teal when focused), like a
 Neovim float with `border = "rounded"`, and its title in the top border:
 `╭─ ● name ───╮`: a shape per state, in the state's colour, so it reads
@@ -394,13 +400,17 @@ the bold name).
 No harness, model, or state word: the model can change mid-session. No
 filled title bar and no half blocks (macOS Terminal.app draws those from
 the font, with a notch). Panes sit next to each other with no blank cells:
-the borders of neighbours are in adjacent columns or rows. The footer
-shows only `Ctrl-] ? keys`; the key list has every binding. While a pane
-waits, its right end says `◆ NAME is waiting  Ctrl-] a jump`. The first
-time the split view opens (once per install: `tui-split-hint` next to the
-layout), the footer lists every split key for 8 s or until a key is
-pressed; right after `Ctrl-]` it shows the leader's keys in amber. The
-daemon status at the tab bar's right end is a shape too: `●` running
+the borders of neighbours are in adjacent columns or rows. The status
+line shows only `Ctrl-] ? keys`; the key list has every binding. It never
+names a waiting pane: the amber borders show which panes wait (a hint on
+one pane naming another, and only one of several, misled), and `Ctrl-] a`
+jumps to the next one. The first time
+the split view opens (once per install: `tui-split-hint` next to the
+layout), the status line lists every split key for 8 s or until a key is
+pressed; right after `Ctrl-]` it shows the leader's keys in amber; a note
+(`no pane is waiting`, errors) shows there for 4 s. These may run left
+along the bottom row past the corner pane so they read whole. The
+daemon status after `birdd` is a shape too: `●` running
 (green), `✕` stopped (red), `↑` a newer birdd on disk (amber), `○`
 connecting (dim). The Model
 field in the new-pane form is optional: empty starts the agent on its own
@@ -409,7 +419,7 @@ default (no `--model`). Typing goes to the focused pane.
 | Key | Action |
 |---|---|
 | any key | sent to the focused agent unchanged |
-| `Ctrl-]` then `s`, or a right-click (`tui.mouse` on) | the pane menu: Split right, Split down, Swap agent, Change model, Close pane; at 4 panes both splits are greyed with `4 max` |
+| `Ctrl-]` then `s`, or a right-click (`tui.mouse` on) | the pane menu: Split right, Split down, Swap agent, Close pane (change model is `Ctrl-]` then `m`); at 4 panes both splits are greyed with `4 max` |
 | `Ctrl-]` then an arrow | focus the pane in that direction |
 | `Ctrl-]` then `z` | zoom the focused pane to the whole area / back |
 | `Ctrl-]` then `x` | close the pane; the agent keeps running (the last pane goes back to the app) |
@@ -460,8 +470,18 @@ Why `Ctrl-]`:
 - Escape never leaves an attach, so pressing Escape to get out of a
   dialog inside the agent does what the agent expects.
 
-The leader is configurable (`tui.leader`: `C-]` default, also `C-^`,
-`C-_`); the top bar always names the current one.
+The leader is configurable: `bird config tui.leader C-b` (or the Config
+tab's "attach leader" row). Any Ctrl key works except those that would
+break things, which are refused with the reason: `C-c` (interrupts the
+agent), `C-d` (ends input), `C-h` (Backspace), `C-i` (Tab), `C-j`/`C-m`
+(Enter), `C-[` (Esc), `C-s`/`C-q` (flow control), `C-z` (suspends),
+`C-\` (SIGQUIT), `C-@` (NUL), plain keys, and named keys (Enter, Esc,
+Tab, Space). `C-]` is the default; it may be written `Ctrl-b`, `ctrl+B`,
+or `^B`, and is stored as `C-b`. Every hint shows the configured key: the
+attach top bar, the split view's border status and first-run hint, the
+pane menu, the split key list, notes, and the `?` panel (this document
+writes the default, `Ctrl-]`). The leader pressed twice sends it once; the
+old default is then an ordinary key for the agent.
 
 The host terminal is never switched to an extended keyboard protocol (kitty
 or modifyOtherKeys), so the leader always arrives as the single byte `0x1d`.
@@ -552,7 +572,7 @@ socket. Helper threads only do blocking I/O and send messages over
   stderr, with the timeout.
 - **inbox**: re-read when an event arrives or every 5 s while the tab shows.
 
-The daemon's status is one shape at the tab bar's right end, no words:
+The daemon's status is one shape right after `birdd` in the top border, no words:
 `●` running (green), `✕` stopped (red), `↑` a newer birdd on disk (amber),
 `○` connecting (dim); ASCII `* x ^ o`.
 
@@ -780,7 +800,7 @@ text above:
   forwarded to an attached agent.
 - **New CLI keys**: `bird config sound_events.done|blocked`,
   `notification_events.done|blocked`, `tui.mouse|ascii|motion on|off`,
-  `tui.leader C-]|C-^|C-_`, `tui.attach rendered|passthrough`,
+  `tui.leader C-]|C-b|...` (a Ctrl key), `tui.attach rendered|passthrough`,
   `tui.labels words|shapes`;
   `bird config --json` adds `tui` and `event_switches`. `bird rename --self`
   and the `not_in_pane` error are new; every pane gets `BIRD_PANE`.
