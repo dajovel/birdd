@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="932" height="492" viewBox="0 0 932 492" xml:space="preserve">
+<title>birdd — Zoomed pane</title>
+<!-- Grid: one cell is 9 x 20 px. Column c starts at x = 16 + 9c; row r has its baseline at y = 31 + 20r. -->
+<style>
+text{font-family:Menlo,"SF Mono",Monaco,Consolas,monospace;font-size:15px;fill:#c8c8c8;white-space:pre}
+.fd{fill:#b2b2b2}.dim{fill:#51597d}.teal{fill:#73daca}.blue{fill:#7aa2f7}.yel{fill:#e0af68}
+.grn{fill:#9ece6a}.ex{fill:#713d5f}.dark{fill:#0e0e0e}.red{fill:#ff5370}.org{fill:#ff9e64}
+.pur{fill:#bb9af7}.gry{fill:#5a5a5a}.b{font-weight:bold}
+</style>
+<rect x="0" y="0" width="932" height="492" rx="10" fill="#171717"/>
+<rect x="16" y="16" width="900" height="20" fill="#0e0e0e"/>
+<text x="25" y="31"><tspan class="teal b">birdd</tspan></text>
+<text x="79" y="31"><tspan class="dim">│</tspan></text>
+<rect x="97" y="16" width="135" height="20" fill="#73daca"/>
+<text x="106" y="31"><tspan class="dark b">▸ Agents 7 ◆1</tspan></text>
+<text x="250" y="31"><tspan class="fd">Inbox 3</tspan></text>
+<text x="331" y="31"><tspan class="fd">Commands</tspan></text>
+<text x="421" y="31"><tspan class="fd">Config</tspan></text>
+<text x="556" y="31"><tspan class="dim">split 3/4 · zoom</tspan></text>
+<text x="763" y="31"><tspan class="dim">daemon </tspan><tspan class="grn">●</tspan><tspan class="fd"> running</tspan></text>
+<rect x="20.5" y="46" width="891" height="400" rx="6" fill="none" stroke="#73daca" stroke-width="1.5"/>
+<rect x="25" y="56" width="882" height="20" fill="#2a3b39"/>
+<text x="25" y="71"><tspan class="yel"> ◆ </tspan><tspan class="b">codex-rating</tspan><tspan>  </tspan><tspan class="fd">codex</tspan><tspan class="dim"> · </tspan><tspan class="fd">gpt-5.5 high</tspan><tspan class="dim"> · </tspan><tspan class="yel">waiting</tspan><tspan class="teal">  ⤢ zoom</tspan></text>
+<text x="34" y="91"><tspan class="fd">• </tspan><tspan class="b">Ran </tspan><tspan class="fd">cargo test --test panes</tspan></text>
+<text x="34" y="111"><tspan class="dim">  └ 30 passed</tspan></text>
+<text x="34" y="151"><tspan class="b">Allow this command?</tspan></text>
+<text x="34" y="171"><tspan class="dim">$ git push origin birdd-tui</tspan></text>
+<text x="34" y="191"><tspan class="yel">› 1. </tspan><tspan>Yes, proceed</tspan></text>
+<text x="34" y="211"><tspan>  2. Yes, and don&#x27;t ask again</tspan></text>
+<text x="34" y="231"><tspan>  3. No, and tell Codex what to do</tspan></text>
+<rect x="16" y="456" width="900" height="20" fill="#0e0e0e"/>
+<text x="25" y="471"><tspan class="b">Ctrl-] z</tspan><tspan class="dim"> unzoom  </tspan><tspan class="b">Ctrl-] ←↑↓→</tspan><tspan class="dim"> focus  </tspan><tspan class="b">Ctrl-] x</tspan><tspan class="dim"> close pane  </tspan><tspan class="b">?</tspan><tspan class="dim"> keys  </tspan></text>
+<text x="844" y="471"><tspan class="b">q</tspan><tspan class="dim"> quit</tspan></text>
+</svg>
