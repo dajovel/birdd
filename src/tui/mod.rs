@@ -711,6 +711,12 @@ impl App {
     /// The header, with an optional note (the split view's `split N/4`).
     /// Only the word `birdd`: plain teal bold, or in a tight rounded box in
     /// the focus colour while it has the focus (Enter opens its menu).
+    /// The daemon's status shape and colour (see `draw_tabbar_with`).
+    pub fn daemon_dot(&self, ascii: bool) -> (String, render::Color) {
+        let color = daemon_color(self.agents.loaded, self.agents.up, self.outdated);
+        (daemon_glyph(self.agents.loaded, self.agents.up, self.outdated, ascii).to_string(), color)
+    }
+
     fn draw_tabbar_with(&self, buf: &mut Buffer, note: Option<&str>) {
         let w = buf.w;
         buf.fill(Rect::new(0, 0, w, TOP), theme::base());

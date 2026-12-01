@@ -381,7 +381,12 @@ Cancel focused. There is no "don't ask again".
 ### Split view
 
 Up to four agents on screen at once (mockups: `docs/tui-mockup-splits-*.svg`).
-The tab bar says `split N/4` (`· zoom` while zoomed). Each pane has a
+No header and no footer: every row goes to the panes. `birdd` and the
+daemon status lead the top border of the top-left pane
+(`╭─ birdd ● ─ ● name ───╮`); the status line sits at the right end of the
+bottom border of the pane that owns the bottom-right corner
+(`──── ◆ NAME is waiting  Ctrl-] a jump ── Ctrl-] ? keys ─╯`), whatever
+the layout (1 to 4 panes, or zoomed). Each pane has a
 rounded border on all four corners (`#525252`, teal when focused), like a
 Neovim float with `border = "rounded"`, and its title in the top border:
 `╭─ ● name ───╮`: a shape per state, in the state's colour, so it reads
@@ -394,13 +399,16 @@ the bold name).
 No harness, model, or state word: the model can change mid-session. No
 filled title bar and no half blocks (macOS Terminal.app draws those from
 the font, with a notch). Panes sit next to each other with no blank cells:
-the borders of neighbours are in adjacent columns or rows. The footer
-shows only `Ctrl-] ? keys`; the key list has every binding. While a pane
-waits, its right end says `◆ NAME is waiting  Ctrl-] a jump`. The first
-time the split view opens (once per install: `tui-split-hint` next to the
-layout), the footer lists every split key for 8 s or until a key is
-pressed; right after `Ctrl-]` it shows the leader's keys in amber. The
-daemon status at the tab bar's right end is a shape too: `●` running
+the borders of neighbours are in adjacent columns or rows. The status
+line shows only `Ctrl-] ? keys`; the key list has every binding. While a
+pane waits, `◆ NAME is waiting  Ctrl-] a jump` comes before it (when both
+do not fit in that pane's border, the waiting hint stays). The first time
+the split view opens (once per install: `tui-split-hint` next to the
+layout), the status line lists every split key for 8 s or until a key is
+pressed; right after `Ctrl-]` it shows the leader's keys in amber; a note
+(`no pane is waiting`, errors) shows there for 4 s. These may run left
+along the bottom row past the corner pane so they read whole. The
+daemon status after `birdd` is a shape too: `●` running
 (green), `✕` stopped (red), `↑` a newer birdd on disk (amber), `○`
 connecting (dim). The Model
 field in the new-pane form is optional: empty starts the agent on its own
@@ -409,7 +417,7 @@ default (no `--model`). Typing goes to the focused pane.
 | Key | Action |
 |---|---|
 | any key | sent to the focused agent unchanged |
-| `Ctrl-]` then `s`, or a right-click (`tui.mouse` on) | the pane menu: Split right, Split down, Swap agent, Change model, Close pane; at 4 panes both splits are greyed with `4 max` |
+| `Ctrl-]` then `s`, or a right-click (`tui.mouse` on) | the pane menu: Split right, Split down, Swap agent, Close pane (change model is `Ctrl-]` then `m`); at 4 panes both splits are greyed with `4 max` |
 | `Ctrl-]` then an arrow | focus the pane in that direction |
 | `Ctrl-]` then `z` | zoom the focused pane to the whole area / back |
 | `Ctrl-]` then `x` | close the pane; the agent keeps running (the last pane goes back to the app) |
