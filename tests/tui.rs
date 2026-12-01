@@ -157,8 +157,27 @@ impl Term {
 
     /// The daemon dot at the tab bar's right end (one cell from the edge).
     pub fn daemon_dot(&self) -> (char, bird::vt::Color) {
-        let cell = self.vt.cell(1, self.vt.cols() as usize - 2);
+        // The split view has no header: the dot follows birdd in the
+        // top-left pane's top border (`╭─ birdd ● ─`).
+        let cell = if self.vt.screen_lines()[0].starts_with("╭─ birdd ") { self.vt.cell(0, 9) } else { self.vt.cell(1, self.vt.cols() as usize - 2) };
         (cell.ch, cell.fg)
+    }
+
+    /// Wait until the split view shows `n` panes (and no dialog title in
+    /// the count): birdd leads the top border of the top-left one.
+    pub fn wait_panes(&mut self, n: usize, secs: u64) -> bool {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            let lines = self.vt.screen_lines();
+            // A pane's top-left corner starts `╭─ ` and a state shape (or
+            // birdd); a dialog's title (PANE, KEYS, ...) is upper case.
+            let tops = |l: &String| l.match_indices("╭─ ").filter(|(i, _)| !l[i + "╭─ ".len()..].starts_with(|c: char| c.is_ascii_uppercase())).count();
+            if lines[0].starts_with("╭─ birdd ") && lines.iter().map(tops).sum::<usize>() == n {
+                return true;
+            }
+            self.pump(100);
+        }
+        false
     }
 
     /// Wait until the daemon status has this colour (any shape).
@@ -823,29 +842,36 @@ fn layout_file(env: &Env) -> serde_json::Value {
 
 /// The 2x2 grid on screen: rounded borders in adjacent columns and rows,
 /// titles in the top borders. No blank row or column anywhere.
+/// The bottom-right border in its steady state: only the key list's key.
+fn steady_keys(line: &str) -> bool {
+    line.ends_with(" Ctrl-] ? keys ─╯") && !line.contains("Ctrl-] then") && !line.contains("waiting") && line.matches("Ctrl-]").count() == 1
+}
+
 fn grid_gutter(t: &Term, w: usize, h: usize) {
     let ch = |r: usize, c: usize| t.vt.cell(r, c).ch;
-    // The tab bar takes rows 0-2 (the active tab is boxed); panes start at 3.
-    let top = 3;
-    let mid = (top..h - 1).find(|&r| ch(r, 0) == '╰').expect("a bottom line");
-    assert!(mid < h - 3, "the top row of panes ends before the last: {}", t.screen());
+    // No header and no footer: the panes cover every row.
+    let top = 0;
+    let mid = (top..h).find(|&r| ch(r, 0) == '╰').expect("a bottom line");
+    assert!(mid < h - 2, "the top row of panes ends before the last: {}", t.screen());
     let split = (1..w).find(|&c| ch(top, c) == '╮').expect("a top-right corner") + 1;
-    for (r, want) in [(top, "╭╮╭╮"), (mid, "╰╯╰╯"), (mid + 1, "╭╮╭╮"), (h - 2, "╰╯╰╯")] {
+    for (r, want) in [(top, "╭╮╭╮"), (mid, "╰╯╰╯"), (mid + 1, "╭╮╭╮"), (h - 1, "╰╯╰╯")] {
         let got: String = [ch(r, 0), ch(r, split - 1), ch(r, split), ch(r, w - 1)].iter().collect();
         assert_eq!(got, want, "row {r}: {}", t.screen());
     }
     // No half blocks anywhere in the frames or title bars.
-    for r in 1..h - 1 {
+    for r in 0..h {
         for c in 0..w {
             assert!(!('\u{2580}'..='\u{259f}').contains(&ch(r, c)), "half block at row {r} col {c}");
         }
     }
-    for r in (top + 1..mid).chain(mid + 2..h - 2) {
+    for r in (top + 1..mid).chain(mid + 2..h - 1) {
         let got: String = [ch(r, 0), ch(r, split - 1), ch(r, split), ch(r, w - 1)].iter().collect();
         assert_eq!(got, "││││", "row {r}: {}", t.screen());
     }
-    assert_eq!(t.vt.cell(1, w - 2).ch, '●', "the daemon dot");
-    assert!(!t.vt.screen_lines()[1].contains("running"), "no words, only the dot");
+    assert_eq!(t.vt.cell(0, 9).ch, '●', "the daemon dot, after birdd in the top border");
+    assert!(t.vt.screen_lines()[0].starts_with("╭─ birdd ● ─ "), "{}", t.screen());
+    assert!(!t.vt.screen_lines()[0].contains("running"), "no words, only the dot");
+    assert!(t.vt.screen_lines()[h - 1].ends_with(" Ctrl-] ? keys ─╯"), "the keys end the bottom-right border: {}", t.screen());
 }
 
 /// The split view, end to end: open, split right and down to a 2x2 grid
@@ -864,11 +890,12 @@ fn split_view_layouts_menu_picker_zoom_close_and_sizes() {
     assert!(t.wait_for("a5", 10), "{}", t.screen());
     // The list shows a1 first; v opens the split view on it.
     t.send(b"v");
-    assert!(t.wait_for("split 1/4", 5), "{}", t.screen());
+    assert!(t.wait_panes(1, 5), "{}", t.screen());
     let lines = t.vt.screen_lines();
-    assert!(lines[3].starts_with("╭─ ") && lines[3].contains(" a1 ─"), "the title is in the top border: {}", lines[3]);
-    assert!(lines[3].trim_end().ends_with('╮'), "{}", lines[3]);
-    // First run: the footer lists every split key (once per install).
+    assert!(lines[0].starts_with("╭─ birdd ● ─ ") && lines[0].contains(" a1 ─"), "birdd, then the title, in the top border: {}", lines[0]);
+    assert!(lines[0].trim_end().ends_with('╮'), "{}", lines[0]);
+    assert!(!t.screen().contains("split 1/4"), "no split N/N: {}", t.screen());
+    // First run: the bottom border lists every split key (once per install).
     assert!(lines[39].contains("Ctrl-] then s split · ←↑↓→ focus · z zoom · x close · a next waiting · d back · ? all keys"), "{}", lines[39]);
     assert!(env.base.join("cfg/bird/tui-split-hint").exists(), "the flag is saved");
     // Ctrl-] a with nothing waiting: the focus stays, a note says so.
@@ -889,12 +916,12 @@ fn split_view_layouts_menu_picker_zoom_close_and_sizes() {
     t.pump(300);
     assert!(!t.screen().contains("KEYS  split panes"), "{}", t.screen());
     let end = Instant::now() + Duration::from_secs(6);
-    while t.vt.screen_lines()[39].trim() != "Ctrl-] ? keys" && Instant::now() < end {
+    while !steady_keys(&t.vt.screen_lines()[39]) && Instant::now() < end {
         t.pump(200);
     }
-    assert_eq!(t.vt.screen_lines()[39].trim(), "Ctrl-] ? keys", "the footer has only the key list's key");
-    // One pane at 120x40: the agent fills it (118 x 34).
-    assert_eq!(wait_size(&mut t, &env, "a1", (118, 34)), (118, 34));
+    assert!(steady_keys(&t.vt.screen_lines()[39]), "the bottom border has only the key list's key: {}", t.screen());
+    // One pane at 120x40: the agent fills it, every row but the border (118 x 38).
+    assert_eq!(wait_size(&mut t, &env, "a1", (118, 38)), (118, 38));
     assert!(t.wait_for("MARK-a1", 5), "{}", t.screen());
 
     // Ctrl-] s: the menu; Enter on Split right: the picker; Enter: a2.
@@ -904,9 +931,9 @@ fn split_view_layouts_menu_picker_zoom_close_and_sizes() {
     assert!(t.wait_for("NEW PANE  split right", 3), "{}", t.screen());
     assert!(t.screen().contains("Or start a new one") && t.screen().contains("Folder"), "{}", t.screen());
     t.send(b"\r");
-    assert!(t.wait_for("split 2/4", 5), "{}", t.screen());
-    assert_eq!(wait_size(&mut t, &env, "a1", (58, 34)), (58, 34));
-    assert_eq!(wait_size(&mut t, &env, "a2", (58, 34)), (58, 34));
+    assert!(t.wait_panes(2, 5), "{}", t.screen());
+    assert_eq!(wait_size(&mut t, &env, "a1", (58, 38)), (58, 38));
+    assert_eq!(wait_size(&mut t, &env, "a2", (58, 38)), (58, 38));
     // Typing goes to the focused (new) pane.
     t.send(b"to-a2");
     let end = Instant::now() + Duration::from_secs(5);
@@ -924,7 +951,7 @@ fn split_view_layouts_menu_picker_zoom_close_and_sizes() {
     t.send(b"\r");
     assert!(t.wait_for("NEW PANE  split down", 3), "{}", t.screen());
     t.send(b"\r");
-    assert!(t.wait_for("split 3/4", 5), "{}", t.screen());
+    assert!(t.wait_panes(3, 5), "{}", t.screen());
     t.send(b"\x1d\x1b[D");
     t.pump(200);
     t.send(b"\x1ds");
@@ -932,9 +959,9 @@ fn split_view_layouts_menu_picker_zoom_close_and_sizes() {
     t.send(b"\x1b[B");
     t.pump(150);
     t.send(b"\r\r");
-    assert!(t.wait_for("split 4/4", 5), "{}", t.screen());
+    assert!(t.wait_panes(4, 5), "{}", t.screen());
     for n in ["a1", "a2", "a3", "a4"] {
-        assert_eq!(wait_size(&mut t, &env, n, (58, 16)), (58, 16), "{n} in a 2x2 grid");
+        assert_eq!(wait_size(&mut t, &env, n, (58, 18)), (58, 18), "{n} in a 2x2 grid");
     }
     grid_gutter(&t, 120, 40);
     // At four, the splits are greyed with "4 max".
@@ -950,10 +977,10 @@ fn split_view_layouts_menu_picker_zoom_close_and_sizes() {
 
     // Zoom: the focused agent (a4) takes the whole area, then back.
     t.send(b"\x1dz");
-    assert!(t.wait_for("split 4/4 · zoom", 3), "{}", t.screen());
-    assert_eq!(wait_size(&mut t, &env, "a4", (118, 34)), (118, 34));
+    assert!(t.wait_panes(1, 3), "zoom: one pane: {}", t.screen());
+    assert_eq!(wait_size(&mut t, &env, "a4", (118, 38)), (118, 38));
     t.send(b"\x1dz");
-    assert_eq!(wait_size(&mut t, &env, "a4", (58, 16)), (58, 16));
+    assert_eq!(wait_size(&mut t, &env, "a4", (58, 18)), (58, 18));
     // Focus up (a1), type there.
     t.send(b"\x1d\x1b[A");
     t.pump(200);
@@ -966,15 +993,15 @@ fn split_view_layouts_menu_picker_zoom_close_and_sizes() {
 
     // Close a1's pane: three left, a1 keeps running.
     t.send(b"\x1dx");
-    assert!(t.wait_for("split 3/4", 3), "{}", t.screen());
+    assert!(t.wait_panes(3, 3), "{}", t.screen());
     assert!(t.screen().contains("a1 keeps running"), "{}", t.screen());
     let get = String::from_utf8_lossy(&env.bird(&["get", "a1", "--json"]).stdout).to_string();
     assert!(get.contains("\"lifecycle\":\"running\""), "{get}");
     // The window grows: every agent follows its pane.
     t.resize(150, 45);
-    // 3 panes at 150x45: a4 left (75 wide, full height 43), a2 / a3 right.
-    assert_eq!(wait_size(&mut t, &env, "a4", (73, 39)), (73, 39));
-    assert_eq!(wait_size(&mut t, &env, "a2", (73, 19)), (73, 19));
+    // 3 panes at 150x45: a4 left (75 wide, full height 45), a2 / a3 right.
+    assert_eq!(wait_size(&mut t, &env, "a4", (73, 43)), (73, 43));
+    assert_eq!(wait_size(&mut t, &env, "a2", (73, 21)), (73, 21));
     // All that splitting and resizing: no agent ever read as working.
     let events = String::from_utf8_lossy(&env.bird(&["events", "--since", "0", "--json"]).stdout).to_string();
     assert!(!events.contains("\"to\":\"working\""), "resizes are not work: {events}");
@@ -989,7 +1016,7 @@ fn split_view_layouts_menu_picker_zoom_close_and_sizes() {
     t.send(b"\x1b[B");
     t.pump(200);
     t.send(b"v");
-    assert!(t.wait_for("split 3/4", 5), "{}", t.screen());
+    assert!(t.wait_panes(3, 5), "{}", t.screen());
     t.send(b"\x1dd");
     assert!(t.wait_for("─ AGENTS ", 5), "{}", t.screen());
     t.send(b"q");
@@ -1013,11 +1040,11 @@ fn split_view_new_agent_right_click_model_and_restore() {
     let mut t = Term::spawn(&env, &[BIRDD]);
     assert!(t.wait_for("c1", 8), "{}", t.screen());
     t.send(b"v");
-    assert!(t.wait_for("split 1/4", 5), "{}", t.screen());
+    assert!(t.wait_panes(1, 5), "{}", t.screen());
     // The title bar: the state dot and the name only (no harness, model, or state word).
     assert!(t.wait_for(" c1 ─", 5), "{}", t.screen());
-    assert!(t.vt.screen_lines()[3].starts_with("╭─ "), "{}", t.screen());
-    let title = t.vt.screen_lines()[3].clone();
+    assert!(t.vt.screen_lines()[0].starts_with("╭─ birdd ● ─ "), "{}", t.screen());
+    let title = t.vt.screen_lines()[0].clone();
     assert!(!title.contains("opus") && !title.contains("claude") && title.matches('·').count() <= 1, "{title:?}");
 
     // Right-click in the pane: the menu at the pointer.
@@ -1031,7 +1058,7 @@ fn split_view_new_agent_right_click_model_and_restore() {
     t.send(b"sonnet");
     t.send(b"\t\t\t");
     t.send(b"\r");
-    assert!(t.wait_for("split 2/4", 8), "{}", t.screen());
+    assert!(t.wait_panes(2, 8), "{}", t.screen());
     let get: serde_json::Value = serde_json::from_slice(&env.bird(&["get", "fake-work", "--json"]).stdout).unwrap();
     assert_eq!(get["model_requested"], "sonnet", "{get}");
     assert_eq!(get["harness"], "fake", "{get}");
@@ -1069,11 +1096,11 @@ fn split_view_new_agent_right_click_model_and_restore() {
     t.wait_exit(5);
     assert_eq!(layout_file(&env)["open"], true);
     let mut t = Term::spawn(&env, &[BIRDD]);
-    assert!(t.wait_for("split 2/4", 8), "{}", t.screen());
+    assert!(t.wait_panes(2, 8), "{}", t.screen());
     assert!(t.screen().contains("c1") && t.screen().contains("fake-work"), "{}", t.screen());
     t.pump(500);
     assert!(!t.screen().contains("Ctrl-] then"), "the first-run hint shows once, then never: {}", t.screen());
-    assert_eq!(t.vt.screen_lines()[39].trim(), "Ctrl-] ? keys", "{}", t.screen());
+    assert!(steady_keys(&t.vt.screen_lines()[39]), "{}", t.screen());
     t.send(b"\x1dd");
     assert!(t.wait_for("─ AGENTS ", 5), "{}", t.screen());
     t.send(b"q");
@@ -1099,7 +1126,7 @@ fn daemon_dot_and_a_new_agent_without_a_model() {
     assert!(!top.contains("daemon") && !top.contains("running"), "{top:?}");
     assert!(t.wait_for("c1", 8), "{}", t.screen());
     t.send(b"v");
-    assert!(t.wait_for("split 1/4", 5), "{}", t.screen());
+    assert!(t.wait_panes(1, 5), "{}", t.screen());
     t.send(b"\x1ds");
     assert!(t.wait_for("Split right", 3), "{}", t.screen());
     t.send(b"\r");
@@ -1108,7 +1135,7 @@ fn daemon_dot_and_a_new_agent_without_a_model() {
     // Model left empty: Tab past it to Open.
     t.send(b"\t\t\t\t");
     t.send(b"\r");
-    assert!(t.wait_for("split 2/4", 8), "{}", t.screen());
+    assert!(t.wait_panes(2, 8), "{}", t.screen());
     let get: serde_json::Value = serde_json::from_slice(&env.bird(&["get", "fake-work", "--json"]).stdout).unwrap();
     assert!(get["model_requested"].is_null(), "{get}");
     let argv: Vec<String> = get["argv"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect();
@@ -1117,7 +1144,7 @@ fn daemon_dot_and_a_new_agent_without_a_model() {
     let out: serde_json::Value = serde_json::from_slice(&ok(&env.bird(&["new", "fake", "--name", "plain", "--json"])).stdout).unwrap();
     assert!(out["model_requested"].is_null() && !out["argv"].to_string().contains("--model"), "{out}");
     // Two side by side: one column apart, title bars on the top row.
-    let l1 = t.vt.screen_lines()[3].clone();
+    let l1 = t.vt.screen_lines()[0].clone();
     assert!(l1.contains("╮╭") && l1.contains(" fake-work ─"), "adjacent borders, titles in them: {l1:?}");
     // Stop the daemon: the dot turns red. (The app starts a stopped daemon
     // once on its own while Bird is enabled, so stop it again after that.)
@@ -1163,7 +1190,7 @@ fn waiting_panes_are_amber_and_ctrl_bracket_a_cycles_through_them() {
     let layout = r#"{"version":1,"open":true,"focus":"i1","zoom":false,"root":{"split":"right","ratio":0.5,"a":{"pane":"i1"},"b":{"split":"down","ratio":0.5,"a":{"pane":"q1"},"b":{"pane":"q2"}}}}"#;
     fs::write(env.base.join("cfg/bird/tui-layout.json"), layout).unwrap();
     let mut t = Term::spawn(&env, &[BIRDD]);
-    assert!(t.wait_for("split 3/4", 8), "{}", t.screen());
+    assert!(t.wait_panes(3, 8), "{}", t.screen());
     // The footer: the first-run hint, then the next waiting pane (q1 after i1).
     let end = Instant::now() + Duration::from_secs(12);
     while !(t.screen().contains("q1 is waiting") || t.screen().contains("Ctrl-] then")) && Instant::now() < end {
