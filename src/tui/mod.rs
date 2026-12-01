@@ -660,13 +660,13 @@ impl App {
                 buf.put(nx, 0, note, theme::bar_dim(), w - nx);
             }
         }
-        // The daemon's status: one dot at the right end, no words. Green
-        // running, red stopped, amber when a newer birdd is on disk, dim
-        // while connecting.
+        // The daemon's status: one shape at the right end, no words, so it
+        // reads without colour too: ● running (green), ✕ stopped (red),
+        // ↑ a newer birdd on disk (amber), ○ connecting (dim).
         let color = daemon_color(self.agents.loaded, self.agents.up, self.outdated);
-        let dot = if self.opts.ascii { "*" } else { "●" };
+        let dot = daemon_glyph(self.agents.loaded, self.agents.up, self.outdated, self.opts.ascii).to_string();
         if self.w > x + 3 {
-            buf.put(self.w - 2, 0, dot, Style::new(color, theme::BAR), 1);
+            buf.put(self.w - 2, 0, &dot, Style::new(color, theme::BAR), 1);
         }
     }
 
@@ -1066,6 +1066,20 @@ fn handle_key(app: &mut App, key: Key, renderer: &mut Renderer, cursor_was: &mut
     }
 }
 
+/// The tab bar's daemon status shape.
+pub fn daemon_glyph(loaded: bool, up: bool, outdated: bool, ascii: bool) -> char {
+    match (!loaded, !up, outdated, ascii) {
+        (true, _, _, false) => '○',
+        (true, _, _, true) => 'o',
+        (_, true, _, false) => '✕',
+        (_, true, _, true) => 'x',
+        (_, _, true, false) => '↑',
+        (_, _, true, true) => '^',
+        (_, _, _, false) => '●',
+        (_, _, _, true) => '*',
+    }
+}
+
 /// The tab bar's daemon dot colour.
 pub fn daemon_color(loaded: bool, up: bool, outdated: bool) -> render::Color {
     if !loaded {
@@ -1089,6 +1103,15 @@ mod tests {
         assert_eq!(daemon_color(true, false, false), theme::ERROR);
         assert_eq!(daemon_color(true, true, true), theme::WAITING);
         assert_eq!(daemon_color(false, false, false), theme::DIM);
+        // A shape per state, so it reads without colour.
+        assert_eq!(daemon_glyph(true, true, false, false), '●');
+        assert_eq!(daemon_glyph(true, false, false, false), '✕');
+        assert_eq!(daemon_glyph(true, true, true, false), '↑');
+        assert_eq!(daemon_glyph(false, false, false, false), '○');
+        assert_eq!(
+            [daemon_glyph(true, true, false, true), daemon_glyph(true, false, false, true), daemon_glyph(true, true, true, true), daemon_glyph(false, false, false, true)],
+            ['*', 'x', '^', 'o']
+        );
     }
 
     #[test]

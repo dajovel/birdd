@@ -161,11 +161,11 @@ impl Term {
         (cell.ch, cell.fg)
     }
 
-    /// Wait until the daemon dot has this colour.
+    /// Wait until the daemon status has this colour (any shape).
     pub fn wait_daemon(&mut self, color: bird::vt::Color, secs: u64) -> bool {
         let end = Instant::now() + Duration::from_secs(secs);
         while Instant::now() < end {
-            if self.daemon_dot() == ('●', color) {
+            if self.daemon_dot().1 == color {
                 return true;
             }
             self.pump(100);
@@ -847,9 +847,16 @@ fn split_view_layouts_menu_picker_zoom_close_and_sizes() {
     t.send(b"v");
     assert!(t.wait_for("split 1/4", 5), "{}", t.screen());
     let lines = t.vt.screen_lines();
-    assert!(lines[1].starts_with("╭─ ● a1 ─"), "the title is in the top border: {}", lines[1]);
-    assert!(!lines[1].contains('·') && lines[1].trim_end().ends_with('╮'), "{}", lines[1]);
-    assert_eq!(lines[39].trim(), "Ctrl-] ? keys", "the footer has only the key list's key");
+    assert!(lines[1].starts_with("╭─ ") && lines[1].contains(" a1 ─"), "the title is in the top border: {}", lines[1]);
+    assert!(lines[1].trim_end().ends_with('╮'), "{}", lines[1]);
+    // First run: the footer lists every split key (once per install).
+    assert!(lines[39].contains("Ctrl-] then s split · ←↑↓→ focus · z zoom · x close · a next waiting · d back · ? all keys"), "{}", lines[39]);
+    assert!(env.base.join("cfg/bird/tui-split-hint").exists(), "the flag is saved");
+    // Ctrl-] a with nothing waiting: the focus stays, a note says so.
+    t.send(b"\x1da");
+    assert!(t.wait_for("no pane is waiting", 3), "{}", t.screen());
+    let lines = t.vt.screen_lines();
+    assert!(lines[39].contains("no pane is waiting") && !lines[39].contains("Ctrl-] then"), "a key ends the hint: {}", lines[39]);
     // Ctrl-] ? opens the key list (square box), with every binding; ? closes it.
     t.send(b"\x1d?");
     assert!(t.wait_for("KEYS  split panes", 3), "{}", t.screen());
@@ -858,9 +865,15 @@ fn split_view_layouts_menu_picker_zoom_close_and_sizes() {
     }
     let top = t.vt.screen_lines().iter().position(|l| l.contains("KEYS  split panes")).unwrap();
     assert!(t.vt.screen_lines()[top].contains("╭─ KEYS  split panes"), "{}", t.screen());
+    assert!(t.screen().contains("Ctrl-] a") && t.screen().contains("jump to the next waiting pane"), "{}", t.screen());
     t.send(b"?");
     t.pump(300);
     assert!(!t.screen().contains("KEYS  split panes"), "{}", t.screen());
+    let end = Instant::now() + Duration::from_secs(6);
+    while t.vt.screen_lines()[39].trim() != "Ctrl-] ? keys" && Instant::now() < end {
+        t.pump(200);
+    }
+    assert_eq!(t.vt.screen_lines()[39].trim(), "Ctrl-] ? keys", "the footer has only the key list's key");
     // One pane at 120x40: the agent fills it (118 x 36).
     assert_eq!(wait_size(&mut t, &env, "a1", (118, 36)), (118, 36));
     assert!(t.wait_for("MARK-a1", 5), "{}", t.screen());
@@ -983,9 +996,10 @@ fn split_view_new_agent_right_click_model_and_restore() {
     t.send(b"v");
     assert!(t.wait_for("split 1/4", 5), "{}", t.screen());
     // The title bar: the state dot and the name only (no harness, model, or state word).
-    assert!(t.wait_for("╭─ ● c1 ─", 5), "{}", t.screen());
+    assert!(t.wait_for(" c1 ─", 5), "{}", t.screen());
+    assert!(t.vt.screen_lines()[1].starts_with("╭─ "), "{}", t.screen());
     let title = t.vt.screen_lines()[1].clone();
-    assert!(!title.contains("opus") && !title.contains("claude") && !title.contains('·'), "{title:?}");
+    assert!(!title.contains("opus") && !title.contains("claude") && title.matches('·').count() <= 1, "{title:?}");
 
     // Right-click in the pane: the menu at the pointer.
     t.send(b"\x1b[<2;30;10M\x1b[<2;30;10m");
@@ -1038,6 +1052,9 @@ fn split_view_new_agent_right_click_model_and_restore() {
     let mut t = Term::spawn(&env, &[BIRDD]);
     assert!(t.wait_for("split 2/4", 8), "{}", t.screen());
     assert!(t.screen().contains("c1") && t.screen().contains("fake-work"), "{}", t.screen());
+    t.pump(500);
+    assert!(!t.screen().contains("Ctrl-] then"), "the first-run hint shows once, then never: {}", t.screen());
+    assert_eq!(t.vt.screen_lines()[39].trim(), "Ctrl-] ? keys", "{}", t.screen());
     t.send(b"\x1dd");
     assert!(t.wait_for("─ AGENTS ", 5), "{}", t.screen());
     t.send(b"q");
@@ -1058,6 +1075,7 @@ fn daemon_dot_and_a_new_agent_without_a_model() {
     run_marked(&env, "c1", &[&fake]);
     let mut t = Term::spawn(&env, &[BIRDD]);
     assert!(t.wait_daemon(GREEN, 8), "{}", t.screen());
+    assert_eq!(t.daemon_dot().0, '●', "running is a dot");
     let top = t.vt.screen_lines()[0].clone();
     assert!(!top.contains("daemon") && !top.contains("running"), "{top:?}");
     assert!(t.wait_for("c1", 8), "{}", t.screen());
@@ -1081,7 +1099,7 @@ fn daemon_dot_and_a_new_agent_without_a_model() {
     assert!(out["model_requested"].is_null() && !out["argv"].to_string().contains("--model"), "{out}");
     // Two side by side: one column apart, title bars on the top row.
     let l1 = t.vt.screen_lines()[1].clone();
-    assert!(l1.contains("╮╭") && l1.contains("─ ● fake-work ─"), "adjacent borders, titles in them: {l1:?}");
+    assert!(l1.contains("╮╭") && l1.contains(" fake-work ─"), "adjacent borders, titles in them: {l1:?}");
     // Stop the daemon: the dot turns red. (The app starts a stopped daemon
     // once on its own while Bird is enabled, so stop it again after that.)
     let mut red = false;
@@ -1093,6 +1111,82 @@ fn daemon_dot_and_a_new_agent_without_a_model() {
         }
     }
     assert!(red, "{:?} {}", t.daemon_dot(), t.screen());
+    assert_eq!(t.daemon_dot().0, '✕', "stopped is a cross, not only red");
+    t.send(b"\x1dd");
+    t.pump(300);
+    t.send(b"q");
+    t.wait_exit(5);
+}
+
+/// Waiting panes: a diamond and an amber border (amber even when focused;
+/// focus shows as the bold name), the footer names the next one, and
+/// Ctrl-] a cycles the focus through them.
+#[test]
+fn waiting_panes_are_amber_and_ctrl_bracket_a_cycles_through_them() {
+    let env = Env::new(true);
+    let ask = ["/bin/sh", "-c", "printf 'MARK-%s\\nBash command\\n  cargo test\\nDo you want to proceed?\\n> 1. Yes\\n  2. No\\n' \"$BIRD_MARK\"; stty raw -echo; exec cat >/dev/null"];
+    let idle = ["/bin/sh", "-c", "printf 'MARK-%s\\n' \"$BIRD_MARK\"; stty raw -echo; exec cat >/dev/null"];
+    run_marked(&env, "i1", &idle);
+    run_marked(&env, "q1", &ask);
+    run_marked(&env, "q2", &ask);
+    for q in ["q1", "q2"] {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let get: serde_json::Value = serde_json::from_slice(&env.bird(&["get", q, "--json"]).stdout).unwrap_or_default();
+            if get["activity"] == "blocked" || Instant::now() > end {
+                assert_eq!(get["activity"], "blocked", "{q} waits: {get}");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    // i1 left, q1 over q2 right; focus on i1. Saved as open: the app opens on it.
+    let layout = r#"{"version":1,"open":true,"focus":"i1","zoom":false,"root":{"split":"right","ratio":0.5,"a":{"pane":"i1"},"b":{"split":"down","ratio":0.5,"a":{"pane":"q1"},"b":{"pane":"q2"}}}}"#;
+    fs::write(env.base.join("cfg/bird/tui-layout.json"), layout).unwrap();
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_for("split 3/4", 8), "{}", t.screen());
+    assert!(t.wait_for("q2 is waiting", 8) || t.screen().contains("Ctrl-] then"), "{}", t.screen());
+    // The title row of each pane, and its first cell's colour.
+    let title = |t: &Term, name: &str| -> (usize, usize) {
+        for r in 0..40 {
+            let line = t.vt.screen_lines()[r].clone();
+            if let Some(i) = line.find(&format!(" {name} ")) {
+                return (r, line[..i].chars().count() + 1);
+            }
+        }
+        panic!("no title for {name}: {}", t.screen());
+    };
+    let amber = bird::vt::Color::Rgb(0xe0, 0xaf, 0x68);
+    let teal = bird::vt::Color::Rgb(0x73, 0xda, 0xca);
+    let check = |t: &Term, focus: &str| {
+        for n in ["i1", "q1", "q2"] {
+            let (r, c) = title(t, n);
+            let glyph = t.vt.cell(r, c - 2).ch;
+            let corner = (0..c).rev().find(|&x| t.vt.cell(r, x).ch == '╭').unwrap();
+            let border = t.vt.cell(r, corner).fg;
+            if n == "i1" {
+                assert_ne!(glyph, '◆', "{}", t.screen());
+                assert_eq!(border == teal, focus == "i1", "{n}: teal only when focused: {}", t.screen());
+            } else {
+                assert_eq!(glyph, '◆', "{n} waits: a diamond: {}", t.screen());
+                assert_eq!(border, amber, "{n}: amber, even when focused: {}", t.screen());
+            }
+            assert_eq!(t.vt.cell(r, c).bold, n == focus, "{n}: bold only when focused: {}", t.screen());
+        }
+    };
+    // Any key ends the first-run hint; the footer then names the next waiting pane.
+    t.send(b"\x1da");
+    t.pump(600);
+    check(&t, "q1");
+    let footer = t.vt.screen_lines()[39].clone();
+    assert!(footer.contains("◆ q2 is waiting  Ctrl-] a jump"), "{footer:?}");
+    t.send(b"\x1da");
+    t.pump(600);
+    check(&t, "q2");
+    assert!(t.vt.screen_lines()[39].contains("◆ q1 is waiting  Ctrl-] a jump"), "{}", t.screen());
+    t.send(b"\x1da");
+    t.pump(600);
+    check(&t, "q1");
     t.send(b"\x1dd");
     t.pump(300);
     t.send(b"q");

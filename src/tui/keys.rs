@@ -41,6 +41,7 @@ pub fn entries(tab: Tab) -> Vec<Entry> {
             e("→", "focus the preview", Some(Right)),
             e("v", "split view: up to 4 agents", Some(Char('v'))),
             e("Ctrl-] s", "split menu (while attached)", None),
+            e("Ctrl-] a", "split view: jump to the next waiting pane", None),
             e("Ctrl-] d", "detach (while attached)", None),
         ],
         Tab::Commands => vec![
