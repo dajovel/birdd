@@ -72,6 +72,9 @@ const REDRAW_SETTLE: Duration = Duration::from_millis(1_000);
 const REDRAW_MAX: Duration = Duration::from_secs(10);
 /// Screens are not judged this soon after spawn: the first draw is not work.
 const SAMPLE_GRACE: Duration = Duration::from_secs(2);
+/// An agent's own working sign this soon after it was last seen idle with a
+/// background task running is the agent waking up on its own (a `self` turn).
+const SELF_WAKE_FOR: Duration = Duration::from_secs(60);
 
 /// Rate-limited `config::is_enabled()` for one attach.
 struct EnabledGate {
@@ -149,6 +152,13 @@ struct Meta {
     agent_moved: Option<Instant>,
     /// The screen says a background task is running (a note, not activity).
     background: bool,
+    /// The last screen judged `working` showed the agent's own sign (a
+    /// spinner or "esc to interrupt" line, a spinner title), not only a
+    /// screen that moved.
+    busy_sign: bool,
+    /// When the agent was last seen idle between turns with a background
+    /// task running: it may wake up on its own when that task ends.
+    background_idle: Option<Instant>,
     /// When the agent's own records were last read for its session id.
     session_checked: Option<Instant>,
     /// The last prompt sent through `pane.prompt` (its first 200 chars,
@@ -160,7 +170,8 @@ struct Meta {
     /// The resize whose redraw has settled (the screen went still after it).
     redraw_settled: Option<Instant>,
     /// The current turn: started by a prompt or an answer through Bird,
-    /// or by Enter typed in an attach.
+    /// by Enter typed in an attach, or by the agent itself waking up after
+    /// a background task (`self`).
     turn: Turn,
     /// The last turn whose `done` was sent: one per turn, never again.
     done_reported: u64,
@@ -315,18 +326,28 @@ fn start_turn(meta: &mut Meta, kind: &'static str) -> u64 {
     meta.turn.started_ms = unix_ms();
     meta.turn.busy_seen = false;
     meta.turn.start_completion = meta.status.completion_id;
+    // Work from here on belongs to this turn, not to a wake-up.
+    meta.background_idle = None;
     meta.turn.id
 }
 
 /// Settle the open turn from what the pane shows now: done once the agent
 /// is idle again after it was seen busy (or a hook completion arrived, or
 /// the screen changed and went still), labelled `hook` when the agent's
-/// own hook says so, else `screen`.
+/// own hook says so, else `screen`. Between turns, an agent that wakes up
+/// on its own after a background task starts a turn of kind `self`.
 fn update_turn(meta: &mut Meta) {
-    if meta.turn.id == 0 || meta.turn.done.is_some() {
-        return;
-    }
     let state = bot_state(meta);
+    if meta.turn.id == 0 || meta.turn.done.is_some() {
+        let now = Instant::now();
+        if state == "idle" && meta.background {
+            meta.background_idle = Some(now);
+        }
+        if !woke_itself(meta, state, now) {
+            return;
+        }
+        start_turn(meta, "self");
+    }
     if matches!(state, "working" | "waiting") {
         meta.turn.busy_seen = true;
         return;
@@ -337,6 +358,21 @@ fn update_turn(meta: &mut Meta) {
     if let Some(by) = turn_end(state, meta.turn.busy_seen, hook_done, moved, meta.status.source == Source::Hook) {
         meta.turn.done = Some((by, now));
     }
+}
+
+/// Between turns: whether the agent has started work on its own. An agent
+/// whose turn ended while a background task still ran (a shell, a
+/// background terminal) wakes up when that task ends. So: an agent pane
+/// seen idle with a background task less than SELF_WAKE_FOR ago that now
+/// shows its own working sign (a spinner or "esc to interrupt" line, a
+/// spinner title, or its hook), not only a screen that moved. A redraw, a
+/// restart, or a resize with no background task pending is no turn.
+fn woke_itself(meta: &Meta, state: &str, now: Instant) -> bool {
+    let pending = meta
+        .background_idle
+        .is_some_and(|at| now.saturating_duration_since(at) < SELF_WAKE_FOR);
+    let own_sign = meta.busy_sign || meta.status.source == Source::Hook;
+    state == "working" && own_sign && pending && pane_agent(meta).is_some()
 }
 
 /// How a turn ended, if it has: `exited`; else idle after being seen busy
@@ -1110,6 +1146,8 @@ fn new_meta(cwd: &str, argv: &[String], status: Status, start_sec: u64) -> Meta 
         screen_changed: Instant::now(),
         agent_moved: None,
         background: false,
+        busy_sign: false,
+        background_idle: None,
         session_checked: None,
         last_prompt: None,
         resized: None,
@@ -2193,6 +2231,7 @@ fn redrawing(meta: &mut Meta, now: Instant) -> bool {
 /// new size (an app opening, a window resized): neither counts. `None` keeps
 /// the current state.
 fn judge_screen(meta: &mut Meta, lines: &[String], hash: u64, now: Instant) -> Option<Activity> {
+    meta.busy_sign = false;
     let typed = meta.last_input.is_some_and(|at| now.saturating_duration_since(at) < ECHO_FOR);
     let changed = hash != meta.screen_hash;
     if changed {
@@ -2222,6 +2261,7 @@ fn judge_screen(meta: &mut Meta, lines: &[String], hash: u64, now: Instant) -> O
         }
     }
     if let Some(marked) = activity::classify_screen(lines) {
+        meta.busy_sign = marked == Activity::Working;
         return Some(marked);
     }
     // Active title evidence is the agent's own: a braille spinner frame set
@@ -2231,6 +2271,7 @@ fn judge_screen(meta: &mut Meta, lines: &[String], hash: u64, now: Instant) -> O
     let braille = activity::spinner_title(&meta.title_seen) && since_title < STILL_FOR;
     let spinning = meta.title_flips >= 2 && since_title < Duration::from_secs(2);
     if braille || spinning {
+        meta.busy_sign = true;
         return Some(Activity::Working);
     }
     // The agent is free while its background task runs; a footer that
@@ -3051,9 +3092,11 @@ fn notify_event(from: &str, to: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether a `done` is due now: the open turn (a prompt, an answer, or
-/// Enter typed in an attach) has ended and was not reported yet, or the
-/// agent's own hook reported a new completion. Each is reported once.
+/// Whether a `done` is due now: the open turn (a prompt, an answer, Enter
+/// typed in an attach, or the agent waking up on its own) has ended and was
+/// not reported yet, or the agent's own hook reported a new completion.
+/// Each is reported once; a turn's end and a hook completion seen in the
+/// same pass are one `done`.
 fn take_done(meta: &mut Meta) -> bool {
     let completion = meta.status.completion_id;
     let seen = *meta.completion_reported.get_or_insert(completion);
@@ -4090,6 +4133,165 @@ mod tests {
         judge_screen(&mut meta, &fin, 30, at);
         at += MOVING_FOR + STILL_FOR;
         assert_eq!(judge_screen(&mut meta, &fin, 30, at), Some(Activity::Idle));
+    }
+
+    /// One pass of the daemon's loop over one pane at `at`: the screen is
+    /// judged (as `sample_screens` does), then the turn is settled and a due
+    /// `done` taken (as `watch_states` does). True when a `done` is sent.
+    fn tick(meta: &mut Meta, screen: &[&str], at: Instant) -> bool {
+        let lines: Vec<String> = screen.iter().map(|s| s.to_string()).collect();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&lines, &mut hasher);
+        let hash = std::hash::Hasher::finish(&hasher);
+        if let Some(next) = judge_screen(meta, &lines, hash, at) {
+            if activity::note_screen(&mut meta.status, next) {
+                meta.last_change_ms = unix_ms();
+            }
+        }
+        update_turn(meta);
+        take_done(meta)
+    }
+
+    /// Ticks every 500 ms for `secs` seconds on the same screen; the
+    /// number of `done`s sent.
+    fn ticks(meta: &mut Meta, screen: &[&str], at: &mut Instant, secs: u64) -> usize {
+        let mut sent = 0;
+        for _ in 0..secs * 2 {
+            *at += Duration::from_millis(500);
+            sent += tick(meta, screen, *at) as usize;
+        }
+        sent
+    }
+
+    /// The field case: a Claude turn ends with "1 shell still running";
+    /// when the shell ends, Claude wakes up on its own, works, and goes idle
+    /// again. That second working-to-idle change is a `self` turn with
+    /// exactly one `done`. A spinner with no background task pending (a
+    /// redraw) or a screen that only moves is still no turn.
+    #[test]
+    fn an_agent_waking_itself_after_a_background_task_ends_a_self_turn_with_one_done() {
+        let t0 = Instant::now();
+        let mut meta = new_meta("/", &["/opt/bin/claude".to_string()], Status::new(), 0);
+        meta.lifecycle = Lifecycle::Running;
+        meta.started_at = t0;
+        let idle = ["❯ ", "  ? for shortcuts"];
+        // The first draw, inside the grace; then still: idle.
+        assert!(!tick(&mut meta, &idle, t0 + Duration::from_millis(100)));
+        let mut at = t0 + SAMPLE_GRACE + STILL_FOR;
+        assert!(!tick(&mut meta, &idle, at));
+        assert_eq!(bot_state(&meta), "idle");
+
+        // A redraw with a spinner line and nothing pending: no turn, no done.
+        let mut sent = 0;
+        for n in 0..4 {
+            at += Duration::from_millis(500);
+            sent += tick(&mut meta, &["❯ old task", "", &format!("✶ Redrawing… {n}"), "❯ "], at) as usize;
+        }
+        assert_eq!(bot_state(&meta), "working");
+        sent += ticks(&mut meta, &idle, &mut at, 6);
+        assert_eq!((bot_state(&meta), meta.turn.id, sent), ("idle", 0, 0), "a redraw is no turn");
+
+        // The prompt's turn starts the suite in the background and ends
+        // with the shell still running: one done.
+        start_turn(&mut meta, "prompt");
+        let head = ["❯ run the suite", "", "⏺ Bash(cargo test)", "  ⎿  Running in the background (↓ to manage)", ""];
+        for glyph in ["✶", "✻", "✽", "✶"] {
+            at += Duration::from_millis(500);
+            let spin = format!("{glyph} Pondering…");
+            let screen: Vec<&str> = head.iter().copied().chain([spin.as_str(), "", "❯ ", "  1 shell"]).collect();
+            sent += tick(&mut meta, &screen, at) as usize;
+        }
+        assert_eq!(bot_state(&meta), "working");
+        let rest: Vec<&str> = head
+            .iter()
+            .copied()
+            .chain(["⏺ The suite runs in the background.", "", "✻ Worked for 3s · done 10:52 PM · 1 shell still running", "", "❯ ", "  1 shell"])
+            .collect();
+        sent += ticks(&mut meta, &rest, &mut at, 1);
+        assert_eq!((bot_state(&meta), meta.turn.id, meta.turn.kind, sent), ("idle", 1, "prompt", 1));
+        // Idle while the shell runs: nothing more.
+        assert_eq!(ticks(&mut meta, &rest, &mut at, 10), 0);
+
+        // The shell ends (the note goes): a screen that only moves is no turn.
+        let ended = ["⏺ Background command \"cargo test\" completed (exit code 0)", "", "❯ ", "  ? for shortcuts"];
+        assert_eq!(ticks(&mut meta, &ended, &mut at, 6), 0);
+        assert_eq!((bot_state(&meta), meta.turn.id), ("idle", 1), "moving alone starts no turn");
+
+        // Claude wakes up on its own: its spinner starts a `self` turn.
+        for glyph in ["✶", "✻", "✽", "✶"] {
+            at += Duration::from_millis(500);
+            let spin = format!("{glyph} Reading…");
+            assert!(!tick(&mut meta, &[ended[0], "", &spin, "", "❯ ", "  ? for shortcuts"], at));
+        }
+        assert_eq!(bot_state(&meta), "working");
+        assert_eq!((meta.turn.id, meta.turn.kind, meta.turn.done), (2, "self", None), "the agent started a turn on its own");
+
+        // It goes idle again: one done, for that turn, once.
+        let fin = [ended[0], "", "⏺ All 412 tests passed.", "", "✻ Worked for 5s · done 10:57 PM", "", "❯ ", "  ? for shortcuts"];
+        assert_eq!(ticks(&mut meta, &fin, &mut at, 6), 1, "one done for the self turn");
+        assert_eq!(bot_state(&meta), "idle");
+        assert_eq!(meta.turn.done.map(|(by, _)| by), Some("screen"));
+        assert_eq!(ticks(&mut meta, &fin, &mut at, 10), 0, "never twice for one idle change");
+
+        // The background task was the reason: with none pending any more,
+        // a redraw with a spinner is no turn again.
+        for n in 0..4 {
+            at += Duration::from_millis(500);
+            assert!(!tick(&mut meta, &[ended[0], "", &format!("✶ Redrawing… {n}"), "❯ "], at));
+        }
+        assert_eq!(ticks(&mut meta, &fin, &mut at, 6), 0);
+        assert_eq!(meta.turn.id, 2, "no turn without a pending background task");
+    }
+
+    /// The bounds of a `self` turn: an agent pane only, only within
+    /// SELF_WAKE_FOR of being seen idle with a background task, and with
+    /// hooks the self turn's end and the hook's completion are one `done`.
+    #[test]
+    fn a_self_turn_needs_an_agent_and_a_recent_background_task_and_ends_in_one_done() {
+        let setup = |program: &str| {
+            let t0 = Instant::now();
+            let mut meta = new_meta("/", &[program.to_string()], Status::new(), 0);
+            meta.lifecycle = Lifecycle::Running;
+            meta.started_at = t0;
+            tick(&mut meta, &["❯ "], t0 + Duration::from_millis(100));
+            (meta, t0 + SAMPLE_GRACE + STILL_FOR)
+        };
+        let shell = ["⏺ The suite runs in the background.", "", "✻ Worked for 3s · done 10:52 PM · 1 shell still running", "", "❯ ", "  1 shell"];
+        let spin = ["⏺ Background command \"cargo test\" completed (exit code 0)", "", "✶ Reading…", "", "❯ "];
+
+        // Not an agent (a shell script drawing the same): never a self turn.
+        let (mut meta, mut at) = setup("/bin/sh");
+        ticks(&mut meta, &shell, &mut at, 2);
+        assert_eq!(bot_state(&meta), "idle");
+        assert_eq!(ticks(&mut meta, &spin, &mut at, 2), 0);
+        assert_eq!((bot_state(&meta), meta.turn.id), ("working", 0));
+
+        // An agent last seen idle with the shell too long ago: no self turn.
+        let (mut meta, mut at) = setup("/opt/bin/claude");
+        ticks(&mut meta, &shell, &mut at, 2);
+        assert!(meta.background_idle.is_some(), "idle with a background task");
+        meta.background_idle = Instant::now().checked_sub(SELF_WAKE_FOR + Duration::from_secs(1));
+        assert_eq!(ticks(&mut meta, &spin, &mut at, 2), 0);
+        assert_eq!((bot_state(&meta), meta.turn.id), ("working", 0), "too long after the background task");
+        // Seen idle with it again, then its spinner: a self turn.
+        ticks(&mut meta, &shell, &mut at, 2);
+        assert_eq!(bot_state(&meta), "idle");
+        assert_eq!(ticks(&mut meta, &spin, &mut at, 1), 0);
+        assert_eq!((meta.turn.id, meta.turn.kind), (1, "self"));
+
+        // With hooks: the hook says working, then reports the completion.
+        // The self turn's end and that completion are one done.
+        let (mut meta, mut at) = setup("/opt/bin/claude");
+        ticks(&mut meta, &shell, &mut at, 2);
+        activity::apply_hook(&mut meta.status, activity::Effect::ToolWorking);
+        at += Duration::from_millis(500);
+        assert!(!tick(&mut meta, &shell, at));
+        assert_eq!((bot_state(&meta), meta.turn.id, meta.turn.kind), ("working", 1, "self"));
+        activity::apply_hook(&mut meta.status, activity::Effect::TurnEnded);
+        at += Duration::from_millis(500);
+        assert!(tick(&mut meta, &shell, at), "the turn ended: one done");
+        assert_eq!(meta.turn.done.map(|(by, _)| by), Some("hook"));
+        assert_eq!(ticks(&mut meta, &shell, &mut at, 3), 0, "the completion is not a second done");
     }
 
     fn alive(child: &mut std::process::Child) -> bool {

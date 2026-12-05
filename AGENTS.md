@@ -91,7 +91,12 @@ still up, so read it again before answering again.
 Turns: every `bird prompt` starts a turn and returns its id (`"turn": N`);
 `bird answer` continues the open turn (or starts one) and returns it too.
 Enter typed in an attach (or sent with `send`/`keys`) starts one as well
-(kind `input`). A `done` event (webhook and inbox) is sent once per turn,
+(kind `input`). So does an agent that wakes up on its own (kind `self`):
+one that ended its turn while a background task still ran (Claude's
+`1 shell still running`, a background terminal) and starts working again
+when that task ends. Its own working sign (a spinner or `esc to interrupt`
+line, a spinner title, or its hook) within 60 s of being seen idle with the
+task opens the turn. A `done` event (webhook and inbox) is sent once per turn,
 when that turn ends, or when the agent's own hook reports a completion;
 never for a screen that moved and went still without a turn (a start, a
 resume, a redraw, a resize by an attach or the app's preview), and never
