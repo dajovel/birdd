@@ -1795,6 +1795,75 @@ fn done_only_ends_a_real_turn_once_and_restarts_stay_quiet() {
     mock.wait_event("exited", 1, Duration::from_secs(8));
 }
 
+/// The field case: Claude ends a turn while a background shell still runs
+/// ("done 10:52 PM · 1 shell still running"). When the shell ends, Claude
+/// wakes up on its own, works, and goes idle again. That second
+/// working-to-idle change is a turn of its own (kind `self`) and sends
+/// exactly one `done`, to the webhook and the inbox alike.
+#[test]
+fn an_agent_waking_itself_after_a_background_shell_sends_one_done_for_that_turn() {
+    let guard = Guard::new(None);
+    let mock = Mock::start();
+    webhook_setup(&guard, &mock);
+    must(guard.run(&["inbox", "on"]));
+    must(guard.run(&["config", "notify.hold_s", "0.3"]));
+    must(guard.run(&["config", "notify.agent_gap_s", "0"]));
+    let (ctl, inbox) = scripted_claude(&guard, "bg");
+    wait_state(&guard, "bg", "idle");
+    let bodies = |mock: &Mock| mock.events("done").iter().map(|h| h.body.clone()).collect::<Vec<_>>();
+
+    // The prompt's turn starts the suite in the background and ends with
+    // the shell still running: one done, for that turn.
+    let turn = guard.zsh_json("prompt bg 'run the suite' --json")["turn"].as_u64().unwrap();
+    wait_inbox(&inbox, "run the suite");
+    let head = "❯ run the suite\n\n⏺ Bash(cargo test)\n  ⎿  Running in the background (↓ to manage)\n\n";
+    for glyph in ["✶", "✻", "✽", "✶"] {
+        fs::write(&ctl, format!("{head}{glyph} Pondering…\n\n────────\n❯ \n────────\n  1 shell")).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    fs::write(
+        &ctl,
+        format!("{head}⏺ The suite runs in the background.\n\n✻ Worked for 3s · done 10:52 PM · 1 shell still running\n\n────────\n❯ \n────────\n  1 shell"),
+    )
+    .unwrap();
+    let done = mock.wait_event("done", 1, Duration::from_secs(10));
+    assert_eq!((done[0].body["turn"]["id"].as_u64(), done[0].body["turn"]["kind"].as_str()), (Some(turn), Some("prompt")), "{}", done[0].body);
+    // Idle while the shell runs: nothing more.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(mock.events("done").len(), 1, "{:?}", bodies(&mock));
+
+    // The shell ends; Claude wakes up by itself, works, and goes idle.
+    let woke = format!("{head}⏺ The suite runs in the background.\n\n⏺ Background command \"cargo test\" completed (exit code 0)\n\n");
+    for glyph in ["✶", "✻", "✽", "✶", "✻"] {
+        fs::write(&ctl, format!("{woke}{glyph} Reading…\n\n────────\n❯ \n────────")).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    fs::write(
+        &ctl,
+        format!("{woke}⏺ All 412 tests passed.\n\n✻ Worked for 5s · done 10:57 PM\n\n────────\n❯ \n────────\n  ? for shortcuts"),
+    )
+    .unwrap();
+    let done = mock.wait_event("done", 2, Duration::from_secs(15));
+    let body = &done[1].body;
+    assert_eq!((body["name"].as_str(), body["agent"].as_str()), (Some("bg"), Some("claude")), "{body}");
+    assert_eq!((body["from"].as_str(), body["to"].as_str()), (Some("working"), Some("idle")), "{body}");
+    assert_eq!(body["turn"]["id"].as_u64(), Some(turn + 1), "a turn of its own: {body}");
+    assert_eq!(body["turn"]["kind"], "self", "{body}");
+    assert_eq!((body["turn"]["done"].as_bool(), body["done_by"].as_str()), (Some(true), Some("screen")), "{body}");
+    assert!(body["reply_tail"].as_str().unwrap_or("").contains("All 412 tests passed."), "{body}");
+    assert!(body["inbox"].as_u64().is_some() && body["event_id"].as_str().is_some(), "{body}");
+
+    // Exactly one per idle change: the still screen sends nothing more.
+    std::thread::sleep(Duration::from_millis(2000));
+    assert_eq!(mock.events("done").len(), 2, "{:?}", bodies(&mock));
+    let st = guard.zsh_json("state bg --json");
+    assert_eq!((st["state"].as_str(), st["turn"]["kind"].as_str(), st["turn"]["done"].as_bool()), (Some("idle"), Some("self"), Some(true)), "{st}");
+    let entries = guard.zsh_json("inbox --since 0 --json")["entries"].clone();
+    let got: Vec<(Value, Value)> = entries.as_array().unwrap().iter().map(|e| (e["kind"].clone(), e["turn"].clone())).collect();
+    assert_eq!(got, vec![(Value::from("done"), Value::from(turn)), (Value::from("done"), Value::from(turn + 1))], "the inbox too: {entries}");
+    must(guard.run(&["stop", "bg"]));
+}
+
 /// A stand-in agent that, like Codex, redraws for seconds (3.5 s, in
 /// frames) whenever its terminal size changes, and otherwise draws `ctl`.
 fn slow_redraw_agent(guard: &Guard, name: &str, program: &str, idle: &str) -> PathBuf {
