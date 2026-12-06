@@ -1864,6 +1864,66 @@ fn an_agent_waking_itself_after_a_background_shell_sends_one_done_for_that_turn(
     must(guard.run(&["stop", "bg"]));
 }
 
+/// Background notes never make a turn out of a spinner, and a turn is not
+/// over while its output still comes with its spinner gone. With old
+/// background output on screen and a footer that still counts a shell, a
+/// spinner and then output streaming with no spinner is no turn: no done,
+/// even once it stops. When the shell ends ("1 shell" leaves the footer as
+/// Claude wakes up), that turn sends one done, only after its output stops.
+#[test]
+fn background_notes_fake_no_turn_and_a_self_turn_ends_once_its_output_stops() {
+    let guard = Guard::new(None);
+    let mock = Mock::start();
+    webhook_setup(&guard, &mock);
+    must(guard.run(&["inbox", "on"]));
+    must(guard.run(&["config", "notify.hold_s", "0.3"]));
+    must(guard.run(&["config", "notify.agent_gap_s", "0"]));
+    let (ctl, _) = scripted_claude(&guard, "review");
+    wait_state(&guard, "review", "idle");
+    let dones = |guard: &Guard, mock: &Mock| {
+        let entries = guard.zsh_json("inbox --since 0 --json");
+        let recorded = entries["entries"].as_array().unwrap().iter().filter(|e| e["kind"] == "done").count();
+        (mock.events("done").len(), recorded)
+    };
+    let old = "Old output: Running in the background\n\n";
+
+    // The shell still runs: a spinner, then output streaming with no spinner.
+    fs::write(&ctl, format!("{old}❯ \n  1 shell")).unwrap();
+    wait_state(&guard, "review", "idle");
+    std::thread::sleep(Duration::from_secs(1));
+    fs::write(&ctl, format!("{old}✶ Reading…\n\n❯ \n  1 shell")).unwrap();
+    wait_state(&guard, "review", "working");
+    for n in 0..12 {
+        fs::write(&ctl, format!("{old}Streaming result {n}\n\n❯ \n  1 shell")).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    assert_eq!(dones(&guard, &mock), (0, 0), "no completion while output still streams");
+    wait_state(&guard, "review", "idle");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(dones(&guard, &mock), (0, 0), "nothing ended (the footer still counts the shell): no turn");
+
+    // The shell ends: "1 shell" leaves the footer in the frame Claude's
+    // spinner appears. Its turn goes on while output streams with no
+    // spinner, and sends one done once that output stops.
+    let head = format!("{old}⏺ Background command \"cargo test\" completed (exit code 0)\n\n");
+    fs::write(&ctl, format!("{head}✶ Reading…\n\n❯ ")).unwrap();
+    wait_for("a self turn", Duration::from_secs(5), || {
+        let st = guard.zsh_json("state review --json");
+        (st["turn"]["kind"] != "self").then(|| st.to_string())
+    });
+    for n in 0..12 {
+        fs::write(&ctl, format!("{head}Streaming result {n}\n\n❯ ")).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    assert_eq!(dones(&guard, &mock), (0, 0), "the turn goes on while its output comes");
+    let done = mock.wait_event("done", 1, Duration::from_secs(10));
+    let body = &done[0].body;
+    assert_eq!((body["turn"]["kind"].as_str(), body["done_by"].as_str()), (Some("self"), Some("screen")), "{body}");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(dones(&guard, &mock), (1, 1), "one done for the turn");
+    must(guard.run(&["stop", "review"]));
+}
+
 /// A stand-in agent that, like Codex, redraws for seconds (3.5 s, in
 /// frames) whenever its terminal size changes, and otherwise draws `ctl`.
 fn slow_redraw_agent(guard: &Guard, name: &str, program: &str, idle: &str) -> PathBuf {

@@ -73,8 +73,15 @@ fn is_hint(line: &str) -> bool {
     HINTS.iter().any(|h| lower.contains(h))
 }
 
+/// The agent's input box, if one shows: the last line that is a prompt
+/// glyph alone or with text. Above it is the agent's output; below it, its
+/// footer.
+pub fn input_line(lines: &[String]) -> Option<usize> {
+    lines.iter().rposition(|l| is_composer(l))
+}
+
 /// "✻ Brewed for 8s · done", "Worked for 1m22s", "◆ Thought for 16.9s".
-fn is_timing(line: &str) -> bool {
+pub fn is_timing(line: &str) -> bool {
     let t = line.trim_start_matches(|c: char| !c.is_alphanumeric());
     let Some(at) = t.find(" for ") else {
         return false;

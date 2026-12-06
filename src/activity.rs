@@ -349,29 +349,54 @@ pub fn background_screen(lines: &[String]) -> bool {
         .rev()
         .filter(|line| !line.trim().is_empty())
         .take(SCREEN_TAIL)
-        .any(|line| {
-            let line = line.to_lowercase();
-            BACKGROUND_MARKERS.iter().any(|m| line.contains(m)) || shell_count(&line)
-        })
+        .any(|line| background_line(line))
 }
 
-/// Claude Code's footer counts background shells: "1 shell", "2 shells",
-/// "1 shell still running".
-fn shell_count(line: &str) -> bool {
+/// True for a line that notes a background task.
+pub fn background_line(line: &str) -> bool {
+    let line = line.to_lowercase();
+    BACKGROUND_MARKERS.iter().any(|m| line.contains(m)) || counted(&line, " shell") > 0
+}
+
+/// How many background tasks a line reports: Claude Code's footer counts
+/// them ("1 shell", "2 shells", "3 background tasks"); a note without a
+/// number ("Running in the background", a background terminal) is one.
+pub fn background_tasks(line: &str) -> usize {
+    let line = line.to_lowercase();
+    let n: usize = [" shell", " background task", " background terminal"].iter().map(|word| counted(&line, word)).sum();
+    if n > 0 {
+        n
+    } else {
+        usize::from(BACKGROUND_MARKERS.iter().any(|m| line.contains(m)))
+    }
+}
+
+/// The numbers written just before `word` in a lowercase line, summed:
+/// Claude Code's "1 shell", "2 shells", "1 shell still running". A number
+/// glued to other text ("v1 shell") does not count.
+fn counted(line: &str, word: &str) -> usize {
+    let mut total = 0;
     let mut rest = line;
-    while let Some(at) = rest.find(" shell") {
+    while let Some(at) = rest.find(word) {
         let before = &rest[..at];
         let digits = before.chars().rev().take_while(|c| c.is_ascii_digit()).count();
-        let after = &rest[at + " shell".len()..];
+        let after = &rest[at + word.len()..];
         let ends = after.is_empty() || after.starts_with('s') || after.starts_with(' ') || after.starts_with('·');
         let starts = before.len() == digits
             || before[..before.len() - digits].ends_with(|c: char| c == ' ' || c == '·');
         if digits > 0 && ends && starts {
-            return true;
+            total += before[before.len() - digits..].parse::<usize>().unwrap_or(1);
         }
         rest = &rest[at + 1..];
     }
-    false
+    total
+}
+
+/// True for a line an agent shows only while it works: an "esc to
+/// interrupt" line or a spinner line. It ticks on its own.
+pub fn working_line(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    WORKING_MARKERS.iter().any(|m| lower.contains(m)) || spinner_line(line)
 }
 
 /// Glyphs Claude Code (and others) put in front of the verb while a turn runs.
