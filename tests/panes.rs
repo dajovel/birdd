@@ -1864,6 +1864,13 @@ fn an_agent_waking_itself_after_a_background_shell_sends_one_done_for_that_turn(
     must(guard.run(&["stop", "bg"]));
 }
 
+/// The `done` events sent so far: (webhook POSTs, inbox entries).
+fn dones(guard: &Guard, mock: &Mock) -> (usize, usize) {
+    let entries = guard.zsh_json("inbox --since 0 --json");
+    let recorded = entries["entries"].as_array().unwrap().iter().filter(|e| e["kind"] == "done").count();
+    (mock.events("done").len(), recorded)
+}
+
 /// Background notes never make a turn out of a spinner, and a turn is not
 /// over while its output still comes with its spinner gone. With old
 /// background output on screen and a footer that still counts a shell, a
@@ -1880,11 +1887,6 @@ fn background_notes_fake_no_turn_and_a_self_turn_ends_once_its_output_stops() {
     must(guard.run(&["config", "notify.agent_gap_s", "0"]));
     let (ctl, _) = scripted_claude(&guard, "review");
     wait_state(&guard, "review", "idle");
-    let dones = |guard: &Guard, mock: &Mock| {
-        let entries = guard.zsh_json("inbox --since 0 --json");
-        let recorded = entries["entries"].as_array().unwrap().iter().filter(|e| e["kind"] == "done").count();
-        (mock.events("done").len(), recorded)
-    };
     let old = "Old output: Running in the background\n\n";
 
     // The shell still runs: a spinner, then output streaming with no spinner.
@@ -1919,6 +1921,45 @@ fn background_notes_fake_no_turn_and_a_self_turn_ends_once_its_output_stops() {
     let done = mock.wait_event("done", 1, Duration::from_secs(10));
     let body = &done[0].body;
     assert_eq!((body["turn"]["kind"].as_str(), body["done_by"].as_str()), (Some("self"), Some("screen")), "{body}");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(dones(&guard, &mock), (1, 1), "one done for the turn");
+    must(guard.run(&["stop", "review"]));
+}
+
+/// A turn is not over when only its spinner is gone for a moment (a partial
+/// redraw) with old background text on screen, even after a working phase
+/// long enough that no recent output protects the gap: the background note
+/// does not skip the grace after the turn's last sign of work. Output then
+/// resumes, and the turn sends one done once it stops.
+#[test]
+fn a_spinner_gone_for_a_moment_does_not_end_a_turn_next_to_background_text() {
+    let guard = Guard::new(None);
+    let mock = Mock::start();
+    webhook_setup(&guard, &mock);
+    must(guard.run(&["inbox", "on"]));
+    must(guard.run(&["config", "notify.hold_s", "0.3"]));
+    must(guard.run(&["config", "notify.agent_gap_s", "0"]));
+    let (ctl, _) = scripted_claude(&guard, "review");
+    wait_state(&guard, "review", "idle");
+    let old = "Old output: Running in the background\n\n";
+    fs::write(&ctl, format!("{old}❯ \n  1 shell")).unwrap();
+    wait_state(&guard, "review", "idle");
+    std::thread::sleep(Duration::from_secs(1));
+    // The shell ends as Claude wakes up: a self turn, its spinner on screen
+    // for 3.5 s with no new output.
+    fs::write(&ctl, format!("{old}✶ Reading…\n\n❯ ")).unwrap();
+    wait_state(&guard, "review", "working");
+    std::thread::sleep(Duration::from_millis(3500));
+    // A partial redraw drops only the spinner for 0.9 s; then output resumes.
+    fs::write(&ctl, format!("{old}❯ ")).unwrap();
+    std::thread::sleep(Duration::from_millis(900));
+    for n in 0..12 {
+        fs::write(&ctl, format!("{old}Streaming result {n}\n\n❯ \n  1 shell")).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    assert_eq!(dones(&guard, &mock), (0, 0), "no done while the turn goes on");
+    let done = mock.wait_event("done", 1, Duration::from_secs(10));
+    assert_eq!(done[0].body["turn"]["kind"], "self", "{}", done[0].body);
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(dones(&guard, &mock), (1, 1), "one done for the turn");
     must(guard.run(&["stop", "review"]));

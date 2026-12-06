@@ -97,9 +97,11 @@ running`): the task leaves the agent's footer (Claude's `1 shell`), and
 within 30 s the agent shows its own working sign (a spinner or `esc to
 interrupt` line, a spinner title, or its hook). Background text left in the
 transcript, or a footer that still counts the task, is no end, so a spinner
-next to it is no turn. Without hooks, other turns an agent starts by itself
-send no `done`. A turn is not over while the agent's output still changes,
-even with its spinner gone and a background note on screen.
+next to it is no turn, and a count that comes back cancels the end. Without
+hooks, other turns an agent starts by itself send no `done`. A working
+agent is idle only 3 s after its last sign of work (its spinner, its title,
+its output changing), even with a background note on screen, so a short
+gap (the spinner gone for a moment) does not end a turn.
 A `done` event (webhook and inbox) is sent once per turn,
 when that turn ends, or when the agent's own hook reports a completion;
 never for a screen that moved and went still without a turn (a start, a
