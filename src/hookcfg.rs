@@ -11,37 +11,87 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// Bird's command is subscribed, with no matcher, to every event an agent
+// documents. Those that change the state are mapped in `hooks::effect`;
+// the rest are observed only.
+
+/// Every event in Claude Code's hooks reference.
 const CLAUDE_EVENTS: &[&str] = &[
     "SessionStart",
+    "Setup",
     "UserPromptSubmit",
+    "UserPromptExpansion",
+    "PreSkillShellCommand",
     "PreToolUse",
     "PermissionRequest",
+    "PermissionDenied",
     "PostToolUse",
+    "PostToolUseFailure",
+    "PostToolBatch",
     "Notification",
+    "MessageDisplay",
+    "SubagentStart",
+    "SubagentStop",
+    "TaskCreated",
+    "TaskCompleted",
     "Stop",
+    "StopFailure",
+    "TeammateIdle",
+    "InstructionsLoaded",
+    "ConfigChange",
+    "CwdChanged",
+    "DirectoryAdded",
+    "FileChanged",
+    "WorktreeCreate",
+    "WorktreeRemove",
+    "PreCompact",
+    "PostCompact",
+    "PreModelSwitch",
+    "PostModelSwitch",
+    "Elicitation",
+    "ElicitationResult",
     "SessionEnd",
 ];
 
+/// Codex's HOOK_EVENT_NAMES. It has no Notification, PostToolUseFailure,
+/// StopFailure, PermissionDenied, or StopCancelled.
 const CODEX_EVENTS: &[&str] = &[
     "SessionStart",
+    "SessionEnd",
     "UserPromptSubmit",
     "PreToolUse",
     "PermissionRequest",
     "PostToolUse",
+    "PreCompact",
+    "PostCompact",
+    "SubagentStart",
+    "SubagentStop",
     "Stop",
-    "SessionEnd",
+    "Interrupt",
+    "PreModelRequest",
+    "PostModelRequest",
 ];
 
-/// Grok reads Claude-style hook files from `$GROK_HOME/hooks/*.json`;
-/// Bird's is `hooks/bird.json`, a file of its own.
+/// Grok's hooks guide. It reads Claude-style hook files from
+/// `$GROK_HOME/hooks/*.json`; Bird's is `hooks/bird.json`, a file of its
+/// own. Grok has no PermissionRequest: a prompt arrives as a Notification
+/// (`permission_prompt`). SubagentEnd is only an alias of SubagentStop.
 const GROK_EVENTS: &[&str] = &[
     "SessionStart",
+    "SessionEnd",
     "UserPromptSubmit",
     "PreToolUse",
     "PostToolUse",
-    "Notification",
+    "PostToolUseFailure",
+    "PermissionDenied",
     "Stop",
-    "SessionEnd",
+    "StopFailure",
+    "StopCancelled",
+    "Notification",
+    "SubagentStart",
+    "SubagentStop",
+    "PreCompact",
+    "PostCompact",
 ];
 
 /// The agents Bird can install hooks for.
@@ -508,6 +558,96 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bird-hooks-{tag}-{}", nonce()));
         fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    fn names(list: &[&str]) -> std::collections::BTreeSet<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Bird subscribes to every event each agent documents: Claude's hooks
+    /// reference (34), Codex's HOOK_EVENT_NAMES (14), Grok's hooks guide
+    /// with StopCancelled (15). Grok has no PermissionRequest (a prompt is a
+    /// Notification), and Codex has no Notification.
+    #[test]
+    fn each_agent_subscribes_every_event_it_documents() {
+        let claude = [
+            "SessionStart", "Setup", "UserPromptSubmit", "UserPromptExpansion", "PreSkillShellCommand",
+            "PreToolUse", "PermissionRequest", "PermissionDenied", "PostToolUse", "PostToolUseFailure",
+            "PostToolBatch", "Notification", "MessageDisplay", "SubagentStart", "SubagentStop",
+            "TaskCreated", "TaskCompleted", "Stop", "StopFailure", "TeammateIdle", "InstructionsLoaded",
+            "ConfigChange", "CwdChanged", "DirectoryAdded", "FileChanged", "WorktreeCreate",
+            "WorktreeRemove", "PreCompact", "PostCompact", "PreModelSwitch", "PostModelSwitch",
+            "Elicitation", "ElicitationResult", "SessionEnd",
+        ];
+        let codex = [
+            "SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PermissionRequest",
+            "PostToolUse", "PreCompact", "PostCompact", "SubagentStart", "SubagentStop", "Stop",
+            "Interrupt", "PreModelRequest", "PostModelRequest",
+        ];
+        let grok = [
+            "SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse",
+            "PostToolUseFailure", "PermissionDenied", "Stop", "StopFailure", "StopCancelled",
+            "Notification", "SubagentStart", "SubagentStop", "PreCompact", "PostCompact",
+        ];
+        for (kind, want) in [("claude", &claude[..]), ("codex", &codex[..]), ("grok", &grok[..])] {
+            let got = events_for(kind).unwrap();
+            assert_eq!(names(got), names(want), "{kind}");
+            assert_eq!(got.len(), want.len(), "{kind}: no event twice");
+        }
+        assert!(!events_for("grok").unwrap().contains(&"PermissionRequest"));
+        for absent in ["Notification", "PostToolUseFailure", "StopFailure", "PermissionDenied", "StopCancelled"] {
+            assert!(!events_for("codex").unwrap().contains(&absent), "codex has no {absent}");
+        }
+    }
+
+    /// `bird hooks print` and `install` subscribe the same events: one group
+    /// per event, no matcher, only Bird's command. Codex's print keeps the
+    /// commented notify fallback for when hooks are unavailable.
+    #[test]
+    fn print_and_install_subscribe_every_event_with_no_matcher() {
+        let exe = Path::new("/opt/bird/bird");
+        for kind in KINDS {
+            let events = events_for(kind).unwrap();
+            let text = snippet(exe, kind).unwrap();
+            let body: String = text.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n");
+            let printed: Value = serde_json::from_str(&body).unwrap();
+            let keys: Vec<&str> = printed["hooks"].as_object().unwrap().keys().map(String::as_str).collect();
+            assert_eq!(names(&keys), names(events), "{kind}");
+            let one = json!([{"hooks": [{"type": "command", "command": command_line(exe, kind)}]}]);
+            for event in events {
+                assert_eq!(printed["hooks"][event], one, "{kind} {event}");
+            }
+            let dir = scratch(&format!("every-{kind}"));
+            install(&dir, exe, kind).unwrap();
+            let written: Value = serde_json::from_str(&fs::read_to_string(config_file(&dir, kind).unwrap()).unwrap()).unwrap();
+            assert_eq!(written["hooks"], printed["hooks"], "{kind}");
+            let st = status(&dir, kind);
+            assert_eq!((st["on"].clone(), st["missing"].clone()), (json!(true), json!([])), "{kind}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+        let codex = snippet(exe, "codex").unwrap();
+        assert!(codex.contains("# notify = [\"/opt/bird/bird\", \"hook\", \"codex\"]"), "{codex}");
+    }
+
+    /// A file from an older Bird, with fewer events, reads as on with the
+    /// new events missing; `on` again adds them.
+    #[test]
+    fn an_older_install_shows_the_new_events_missing_until_on_again() {
+        let dir = scratch("older");
+        let exe = Path::new("/opt/bird/bird");
+        let ours = command_line(exe, "grok");
+        fs::create_dir_all(dir.join("hooks")).unwrap();
+        let old = json!({"hooks": {"Stop": [group(&ours)], "PreToolUse": [group(&ours)], "Notification": [group(&ours)]}});
+        fs::write(dir.join("hooks/bird.json"), old.to_string()).unwrap();
+        let st = status(&dir, "grok");
+        assert_eq!(st["on"], true, "{st}");
+        let missing: Vec<&str> = st["missing"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        for new in ["StopCancelled", "StopFailure", "PermissionDenied", "PostToolUseFailure"] {
+            assert!(missing.contains(&new), "{new}: {st}");
+        }
+        install(&dir, exe, "grok").unwrap();
+        assert_eq!(status(&dir, "grok")["missing"], json!([]));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn mode_of(path: &Path) -> u32 {

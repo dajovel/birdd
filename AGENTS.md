@@ -419,10 +419,26 @@ The app's Config tab has one switch per agent (it asks first).
 `bird hooks status` health: `off`, `ok` (this daemon heard a hook that
 matched a pane), `no_events_yet` (on, nothing heard since birdd started:
 start or prompt that agent; Codex may ask once to trust the hook, or need
-`features.hooks` on), `partial` (some events missing: off, then on),
-`no_pane_matched` (heard, but not from a Bird pane), `daemon_stopped`.
+`features.hooks` on), `partial` (some events missing, as after an update
+that subscribes more: `bird hooks on KIND` again), `no_pane_matched`
+(heard, but not from a Bird pane), `daemon_stopped`.
 
-`bird hook` reads one JSON payload from stdin. It keeps the event name, session id, cwd, notification type, and tool name. It exits 0 and prints nothing. It does not start `birdd`. If the socket is down it appends one spool line and still exits 0. Do not put secrets or prompt text in hook payloads. Bird drops those fields and does not log them.
+Bird's command is subscribed, with no matcher, to every hook event the
+agent documents (Claude 34, Codex 14, Grok 15). A prompt, a tool, or a
+permission answer means working. A permission prompt, a question tool
+(`AskUserQuestion`, `ExitPlanMode`), an MCP elicitation, or a Notification
+that needs input (`permission_prompt`, `elicitation_dialog`,
+`elicitation_url_dialog`, `agent_needs_input`) means waiting. `Stop`, Grok's
+`StopCancelled` (an interrupt, a declined prompt), and Codex's `Interrupt`
+end the turn; `StopFailure` (an API error) ends it without a completion.
+A subagent's turn end (`agent_id`, `agent_type`, `agentId`, `agentType`,
+or Grok's `subagentType`) and Grok's observe-only Stop as a session closes
+are not the main agent's. Type-only markers are conservatively suppressed:
+a main Claude session launched with `--agent` can also carry `agent_type`,
+so its marked turn-end reports are ignored too. The other events are
+observed only.
+
+`bird hook` reads one JSON payload from stdin. It keeps the event name, session id, cwd, notification type, and tool name, under whichever keys the agent uses (Grok's `hookEventName`, `sessionId`, `toolName`, `notificationType`; Codex notify's `thread-id`). It exits 0 and prints nothing. It does not start `birdd`. If the socket is down it appends one spool line and still exits 0. Do not put secrets or prompt text in hook payloads. Bird drops those fields and does not log them.
 
 Install and uninstall are opt-in. They require `--dir`, show the change, and write a backup before editing an existing file. Pass a directory you mean to edit.
 

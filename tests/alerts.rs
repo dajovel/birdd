@@ -58,6 +58,10 @@ impl Guard {
         cmd.env("BIRD_AFPLAY", recorder);
         cmd.env("BIRD_OSASCRIPT", recorder);
         cmd.env("BIRD_ALERT_LOG", &self.alert_log);
+        // Run inside a Bird pane, the tests must not reach the live daemon.
+        for key in ["BIRD_SOCKET", "BIRD_PANE", "BIRD_INSTANCE_ID"] {
+            cmd.env_remove(key);
+        }
         cmd
     }
 
