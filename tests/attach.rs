@@ -54,6 +54,10 @@ impl Guard {
         cmd.env("BIRD_RUNTIME_DIR", &self.dir);
         cmd.env("XDG_CONFIG_HOME", &self.config_home);
         cmd.env("XDG_DATA_HOME", &self.data_home);
+        // Run inside a Bird pane, the tests must not reach the live daemon.
+        for key in ["BIRD_SOCKET", "BIRD_PANE", "BIRD_INSTANCE_ID"] {
+            cmd.env_remove(key);
+        }
         cmd
     }
 

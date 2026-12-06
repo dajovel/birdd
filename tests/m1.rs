@@ -13,6 +13,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static GUARD_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// A command for `program` without the variables that name the live
+/// daemon: run inside a Bird pane, a test must never reach it.
+fn isolated(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    for key in ["BIRD_SOCKET", "BIRD_PANE", "BIRD_INSTANCE_ID"] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
 struct Guard {
     bird: PathBuf,
     dir: PathBuf,
@@ -49,7 +59,7 @@ impl Guard {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(&self.bird);
+        let mut cmd = isolated(&self.bird);
         cmd.env("BIRD_RUNTIME_DIR", &self.dir);
         cmd.env("XDG_CONFIG_HOME", &self.config_home);
         cmd.env("XDG_DATA_HOME", &self.data_home);
@@ -278,7 +288,7 @@ fn symlink_runtime_dir_is_rejected() {
     fs::create_dir(&config).unwrap();
     fs::create_dir(&data).unwrap();
     let bird = PathBuf::from(env!("CARGO_BIN_EXE_bird"));
-    let enable = Command::new(&bird)
+    let enable = isolated(&bird)
         .env("XDG_CONFIG_HOME", &config)
         .env("XDG_DATA_HOME", &data)
         .env("BIRD_RUNTIME_DIR", &real)
@@ -286,14 +296,14 @@ fn symlink_runtime_dir_is_rejected() {
         .output()
         .unwrap();
     assert!(success(&enable), "{}", explain(&enable));
-    let output = Command::new(&bird)
+    let output = isolated(&bird)
         .env("XDG_CONFIG_HOME", &config)
         .env("XDG_DATA_HOME", &data)
         .env("BIRD_RUNTIME_DIR", &link)
         .args(["daemon", "start"])
         .output()
         .unwrap();
-    let _ = Command::new(&bird)
+    let _ = isolated(&bird)
         .env("XDG_CONFIG_HOME", &config)
         .env("XDG_DATA_HOME", &data)
         .env("BIRD_RUNTIME_DIR", &real)
@@ -462,7 +472,7 @@ fn fresh_install_stays_off_and_does_not_bind_a_socket() {
     assert!(!socket.exists(), "disabled start created a socket");
 
     let birdd = PathBuf::from(env!("CARGO_BIN_EXE_birdd"));
-    let direct = Command::new(&birdd)
+    let direct = isolated(&birdd)
         .env("BIRD_RUNTIME_DIR", &guard.dir)
         .env("XDG_CONFIG_HOME", &guard.config_home)
         .env("XDG_DATA_HOME", &guard.data_home)

@@ -38,6 +38,10 @@ impl Guard {
             .env("CLAUDE_CONFIG_DIR", self.base.join("claude-home"))
             .env("GROK_HOME", self.base.join("grok-home"))
             .env_remove("HERD_RUNTIME_DIR")
+            // Run inside a Bird pane, the tests must not reach the live daemon.
+            .env_remove("BIRD_SOCKET")
+            .env_remove("BIRD_PANE")
+            .env_remove("BIRD_INSTANCE_ID")
             .output()
             .unwrap()
     }
@@ -72,6 +76,9 @@ impl Drop for Guard {
             .env("BIRD_RUNTIME_DIR", self.base.join("rt"))
             .env("XDG_CONFIG_HOME", self.base.join("cfg"))
             .env("XDG_DATA_HOME", self.base.join("data"))
+            .env_remove("BIRD_SOCKET")
+            .env_remove("BIRD_PANE")
+            .env_remove("BIRD_INSTANCE_ID")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();

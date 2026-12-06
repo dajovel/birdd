@@ -42,6 +42,9 @@ impl Guard {
         cmd.env("XDG_DATA_HOME", self.base.join("data"));
         cmd.env_remove("BIRD_EXITED_KEEP_MS");
         cmd.env_remove("HERD_RUNTIME_DIR");
+        for key in LIVE_DAEMON_VARS {
+            cmd.env_remove(key);
+        }
         // Agent records birdd reads for session ids: never the real ones.
         cmd.env("CLAUDE_CONFIG_DIR", self.base.join("claude-home"));
         cmd.env("GROK_HOME", self.base.join("grok-home"));
@@ -121,6 +124,28 @@ fn wait_for(what: &str, limit: Duration, mut check: impl FnMut() -> Option<Strin
         std::thread::sleep(Duration::from_millis(100));
     }
     panic!("{what}: still {last}");
+}
+
+/// The variables a Bird pane gives its processes that name the live
+/// daemon. A test run inside a pane inherits them; no test command may.
+const LIVE_DAEMON_VARS: [&str; 3] = ["BIRD_SOCKET", "BIRD_PANE", "BIRD_INSTANCE_ID"];
+
+/// Every command a test runs goes without the live daemon's socket, pane
+/// id, and instance id, so `bird hook` and the rest reach only the test's
+/// own daemon (BIRD_RUNTIME_DIR).
+#[test]
+fn guard_commands_never_reach_the_live_daemon() {
+    let guard = Guard::new(None);
+    for cmd in [guard.command(), guard.zsh_command("status")] {
+        let removed: Vec<String> = cmd
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        for key in LIVE_DAEMON_VARS {
+            assert!(removed.iter().any(|k| k == key), "{key} is passed on: {removed:?}");
+        }
+    }
 }
 
 #[test]
@@ -722,6 +747,10 @@ fn show_last_screen_is_a_setting_for_the_cli_and_the_socket() {
 impl Guard {
     /// Run `bird ARGS` as a bot does: through zsh, stdin closed, no TTY.
     fn zsh(&self, args: &str) -> Output {
+        self.zsh_command(args).output().unwrap()
+    }
+
+    fn zsh_command(&self, args: &str) -> Command {
         let mut cmd = Command::new("/bin/zsh");
         cmd.arg("-c")
             .arg(format!("'{}' {args}", self.bird.display()))
@@ -734,7 +763,10 @@ impl Guard {
             .env("CODEX_HOME", self.base.join("codex-home"))
             .env_remove("BIRD_EXITED_KEEP_MS")
             .env_remove("HERD_RUNTIME_DIR");
-        cmd.output().unwrap()
+        for key in LIVE_DAEMON_VARS {
+            cmd.env_remove(key);
+        }
+        cmd
     }
 
     fn zsh_json(&self, args: &str) -> Value {

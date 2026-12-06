@@ -54,6 +54,10 @@ impl Guard {
         cmd.env("BIRD_RUNTIME_DIR", &self.dir);
         cmd.env("XDG_CONFIG_HOME", &self.config_home);
         cmd.env("XDG_DATA_HOME", &self.data_home);
+        // Run inside a Bird pane, the tests must not reach the live daemon.
+        for key in ["BIRD_SOCKET", "BIRD_PANE", "BIRD_INSTANCE_ID"] {
+            cmd.env_remove(key);
+        }
         cmd
     }
 }
@@ -227,6 +231,60 @@ fn assert_user_untouched(before: &[(PathBuf, bool, Option<SystemTime>)]) {
         let now = meta.as_ref().and_then(|meta| meta.modified().ok());
         assert_eq!(&now, mtime, "{}", path.display());
     }
+}
+
+/// A test run inside a Bird pane inherits the live daemon's socket, pane
+/// id, and instance id; every command here goes without them, so a `bird
+/// hook` reaches only the test's own daemon (BIRD_RUNTIME_DIR).
+#[test]
+fn guard_commands_never_reach_the_live_daemon() {
+    let guard = Guard::bare();
+    let removed: Vec<String> = guard
+        .command()
+        .get_envs()
+        .filter(|(_, value)| value.is_none())
+        .map(|(key, _)| key.to_string_lossy().into_owned())
+        .collect();
+    for key in ["BIRD_SOCKET", "BIRD_PANE", "BIRD_INSTANCE_ID"] {
+        assert!(removed.iter().any(|k| k == key), "{key} is passed on: {removed:?}");
+    }
+}
+
+/// Grok's camelCase payloads and Codex's Interrupt, end to end: `bird
+/// hook` runs in the pane and forwards the normalized event, which the
+/// daemon parses again. Grok's prompt works and its permission prompt
+/// waits; a subagent's Stop and the observe-only Stop at session end change
+/// nothing; StopCancelled ends the turn. Codex's Interrupt ends the turn.
+#[test]
+fn grok_and_codex_hook_payloads_drive_the_state() {
+    let guard = Guard::new();
+    let bird = guard.bird.to_string_lossy().into_owned();
+    for (name, kind) in [("grokker", "grok"), ("codexer", "codex")] {
+        must(guard.command().args(["run", name, "--", helper(), &bird, kind]).output().unwrap());
+        wait_screen(&guard, name, "BIRD_M2_READY");
+    }
+
+    let prompt = format!(r#"{{"hookEventName":"user_prompt_submit","sessionId":"grok-m2","cwd":"/tmp","prompt":"{CANARY}"}}"#);
+    send_hook(&guard, "grokker", &prompt, 1);
+    let working = wait_until(&guard, "grokker", "working");
+    assert_eq!((working["source"].as_str(), working["session_id"].as_str()), (Some("hook"), Some("grok-m2")), "{working}");
+    send_hook(&guard, "grokker", r#"{"hookEventName":"notification","sessionId":"grok-m2","notificationType":"permission_prompt"}"#, 2);
+    assert_eq!(wait_until(&guard, "grokker", "blocked")["activity"], "blocked");
+    send_hook(&guard, "grokker", r#"{"hookEventName":"stop","sessionId":"grok-m2","reason":"end_turn","subagentType":"explore"}"#, 3);
+    send_hook(&guard, "grokker", r#"{"hook_event_name":"Stop","hookEventName":"stop","sessionId":"grok-m2","reason":"channel_closed"}"#, 4);
+    assert_eq!(pane(&guard, "grokker")["activity"], "blocked", "a subagent's Stop and the session-end Stop change nothing");
+    send_hook(&guard, "grokker", r#"{"hookEventName":"stop_cancelled","sessionId":"grok-m2","reason":"permission_rejected"}"#, 5);
+    let ended = pane(&guard, "grokker");
+    assert_eq!((ended["activity"].as_str(), ended["source"].as_str()), (Some("done"), Some("hook")), "{ended}");
+
+    send_hook(&guard, "codexer", r#"{"hook_event_name":"UserPromptSubmit","session_id":"thr-m2","turn_id":"t1","prompt":"x"}"#, 1);
+    assert_eq!(wait_until(&guard, "codexer", "working")["source"], "hook");
+    send_hook(&guard, "codexer", r#"{"hook_event_name":"Interrupt","session_id":"thr-m2","turn_id":"t1"}"#, 2);
+    let interrupted = pane(&guard, "codexer");
+    assert_eq!((interrupted["activity"].as_str(), interrupted["source"].as_str()), (Some("done"), Some("hook")), "{interrupted}");
+
+    let log = fs::read_to_string(guard.dir.join("birdd.log")).unwrap_or_default();
+    assert!(!log.contains(CANARY), "{log}");
 }
 
 #[test]
@@ -678,4 +736,55 @@ fn a_remembered_name_follows_rename_across_restarts() {
     let seen = must(guard.command().args(["seen", "archived"]).output().unwrap());
     assert!(text(&seen.stdout).contains("name: archived"), "{}", text(&seen.stdout));
     assert_user_untouched(&marks);
+}
+
+/// Normalize aliases before the disk boundary, retain no input text, and
+/// keep both the stdin hook and the legacy notify-argument path silent.
+#[test]
+fn hook_aliases_spool_only_allowlisted_fields_and_notify_fallback_stays_quiet() {
+    let guard = Guard::bare();
+    let raw = format!(r#"{{"hookEventName":"stop_cancelled","sessionId":"alias-session","toolName":"run_terminal_command","notificationType":"permission_prompt","prompt":"{CANARY}","toolInput":{{"command":"{CANARY}"}}}}"#);
+    let out = hook_stdin(&guard, &["hook", "grok"], &raw);
+    assert!(success(&out) && out.stdout.is_empty() && out.stderr.is_empty());
+    let spool = guard.dir.join("hooks.spool");
+    let first = fs::read_to_string(&spool).unwrap();
+    assert!(first.contains("StopCancelled") && first.contains("alias-session"));
+    assert!(first.contains("run_terminal_command") && first.contains("permission_prompt"));
+    assert!(!first.contains(CANARY) && !first.contains("toolInput"));
+    let ignored = hook_stdin(&guard, &["hook", "grok"], r#"{"hookEventName":"stop","subagentType":"child"}"#);
+    assert!(success(&ignored) && ignored.stdout.is_empty() && ignored.stderr.is_empty());
+    assert_eq!(fs::read_to_string(&spool).unwrap(), first, "subagent stop is never forwarded or spooled");
+    let notify = format!(r#"{{"type":"agent-turn-complete","thread-id":"notify-session","last-assistant-message":"{CANARY}"}}"#);
+    let out = guard.command().args(["hook", "codex", &notify]).stdin(Stdio::null()).output().unwrap();
+    assert!(success(&out) && out.stdout.is_empty() && out.stderr.is_empty());
+    let body = fs::read_to_string(&spool).unwrap();
+    assert!(body.contains("agent-turn-complete") && body.contains("notify-session"));
+    assert!(!body.contains(CANARY) && !guard.dir.join("bird.sock").exists());
+}
+
+#[test]
+fn elicitation_and_subagent_end_hooks_preserve_main_turn_state() {
+    let guard = Guard::new();
+    let bird = guard.bird.to_string_lossy().into_owned();
+    must(guard.command().args(["run", "fixture", "--", helper(), &bird, "claude"]).output().unwrap());
+    wait_screen(&guard, "fixture", "BIRD_M2_READY");
+    let cases = [
+        (r#"{"hook_event_name":"UserPromptSubmit"}"#, "working"),
+        (r#"{"hook_event_name":"Elicitation"}"#, "blocked"),
+        (r#"{"hook_event_name":"SubagentStop"}"#, "blocked"),
+        (r#"{"hook_event_name":"StopFailure","agentType":"child"}"#, "blocked"),
+        (r#"{"hook_event_name":"ElicitationResult"}"#, "working"),
+        (r#"{"hook_event_name":"Notification","notificationType":"agent_needs_input"}"#, "blocked"),
+        (r#"{"hook_event_name":"PermissionDenied"}"#, "working"),
+        (r#"{"hook_event_name":"Notification","notification_type":"elicitation_url_dialog"}"#, "blocked"),
+        (r#"{"hook_event_name":"StopCancelled","agent_type":"child"}"#, "blocked"),
+        (r#"{"hook_event_name":"PostToolBatch"}"#, "working"),
+        (r#"{"hook_event_name":"StopFailure"}"#, "idle"),
+    ];
+    for (i, (raw, expected)) in cases.iter().enumerate() {
+        send_hook(&guard, "fixture", raw, i + 1);
+        let got = pane(&guard, "fixture");
+        assert_eq!(got["activity"], *expected, "event {i}: {got}");
+        assert_eq!(got["completion_id"], 0, "no child completion changes the main turn");
+    }
 }
