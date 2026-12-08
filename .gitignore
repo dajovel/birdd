@@ -1,1 +1,19 @@
 /target
+
+# Credentials and local config (never commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+id_rsa*
+id_ed25519*
+keys.json
+token
+*.pid
+
+# macOS
+.DS_Store
