@@ -65,7 +65,7 @@ means this account has no access; stop and tell the user.
 
 ```sh
 mkdir -p "$HOME/src"
-gh repo clone dajovel/birdd "$HOME/src/birdd" -- --branch herd-panes-state
+gh repo clone dajovel/birdd "$HOME/src/birdd"
 cd "$HOME/src/birdd"
 ```
 
@@ -76,7 +76,7 @@ git -C "$HOME/src/birdd" branch --show-current
 ls "$HOME/src/birdd/Cargo.toml"
 ```
 
-Prints `herd-panes-state` and the path to `Cargo.toml`.
+Prints `main` and the path to `Cargo.toml`.
 
 ## 4. Build
 
@@ -310,7 +310,7 @@ asks.
 ## 9. Neovim integration (optional)
 
 The Neovim front end (the birdd float, `:BirdEnable`, `:BirdStatus`) lives in
-the `nvim-config` repository, branch `herd-panes`, under `lua/bird/`. It calls
+the `nvim-config` repository, under `lua/bird/`. It calls
 the `bird` CLI, so `bird` must be on Neovim's PATH (step 6). With that config
 installed:
 
@@ -369,7 +369,6 @@ rm -f "$HOME/.local/bin/bird" "$HOME/.local/bin/birdd"
 | `bird status` shows an `update:` line | The running birdd is older than the one on disk. `bird daemon restart` (ask first: agents restart). |
 | `bird notify on` refused, or `bird notify test` fails: secret file | `bird notify status` shows `secret`. Create it (step 8b) or `chmod 600` it. |
 | `bird notify test` fails: http 4xx | The URL or the secret is wrong; the webhook refused it. |
-| `bird status` shows a `legacy:` line | A daemon from before the rename (herdd) is still running. `bird daemon restart` moves its agents to birdd. |
 | `command not found: bird` | `$HOME/.local/bin` is not on PATH (step 6). |
 | `cargo` not found right after installing Rust | `source "$HOME/.cargo/env"` or open a new shell. |
 | A pane looks stuck or wrong | `bird list`, then `bird read <name>`. Never send Escape to a pane unless the user asked for it. |

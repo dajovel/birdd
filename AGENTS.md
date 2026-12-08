@@ -616,8 +616,7 @@ The flags live in the same `config.json` as `enabled`, and `bird enable` and `bi
 
 `sounds` and `notifications` default to false. Each per-event key defaults to true once its master flag is on; set one to `false` to silence that event. Do not turn alerts on unless the user asked for them.
 
-`bird run`, `bird send`, `bird prompt`, `bird keys`, `bird attach`, `bird resume`, `bird restart`, `bird daemon start`, and `bird daemon restart` fail with `disabled` while the flag is off. The daemon enforces this too, so a direct socket client cannot bypass it. `bird list`, `bird read`, `bird wait`, `bird seen`, `bird stop`, and `bird remove` can still reach a daemon that is already running, so live panes can be inspected and wound down. `bird disable` does not kill those panes. While Bird is disabled, Neovim uses herdr again.
-
+`bird run`, `bird send`, `bird prompt`, `bird keys`, `bird attach`, `bird resume`, `bird restart`, `bird daemon start`, and `bird daemon restart` fail with `disabled` while the flag is off. The daemon enforces this too, so a direct socket client cannot bypass it. `bird list`, `bird read`, `bird wait`, `bird seen`, `bird stop`, and `bird remove` can still reach a daemon that is already running, so live panes can be inspected and wound down. `bird disable` does not kill those panes.
 ## After a restart
 
 `birdd` keeps the screen in memory. When the daemon exits, the PTY closes. The process and the screen are gone. A small state file remembers pane names, completion marks, and the last hook session id and cwd. It does not remember the screen or a live process. After `bird daemon start`, those names show as lifecycle `exited` with pid 0. Bird does not resurrect the process. A later process can pick up a remembered name's marks only after its pid and start time match. A fresh `bird run NAME` reusing a remembered name starts clean: not `done`, no inherited session id.
