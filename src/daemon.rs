@@ -1339,7 +1339,7 @@ fn attach_session(server: &Arc<Server>, mut conn: Conn, id: Value, params: &Valu
                 resize_locked(&pane, &mut vt, cols, rows);
             }
         }
-        let snapshot = vt.snapshot_ansi(SNAPSHOT_HISTORY);
+        let snapshot = vt.snapshot_attach_ansi(SNAPSHOT_HISTORY);
         pending.store(snapshot.len(), Ordering::SeqCst);
         let _ = tx.send(snapshot);
         attach.next_id += 1;

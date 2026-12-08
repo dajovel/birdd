@@ -309,8 +309,8 @@ impl Vt {
     }
 
     /// Change the grid size. Rows are kept from the top unless the cursor
-    /// would fall off the bottom; then the top rows scroll into history
-    /// (primary screen only) so the cursor line stays visible.
+    /// would fall off the bottom; then the top rows scroll into history so
+    /// the cursor line stays visible.
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let cols = cols.clamp(1, MAX_DIM);
         let rows = rows.clamp(1, MAX_DIM);
@@ -318,8 +318,10 @@ impl Vt {
             return;
         }
         let (old_cols, old_rows) = (self.cols, self.rows);
-        let (primary, gone) = resize_screen(&self.primary, old_cols, old_rows, cols, rows);
-        let (alternate, _) = resize_screen(&self.alternate, old_cols, old_rows, cols, rows);
+        let (primary, gone_primary) = resize_screen(&self.primary, old_cols, old_rows, cols, rows);
+        let (alternate, gone_alternate) =
+            resize_screen(&self.alternate, old_cols, old_rows, cols, rows);
+        let gone = if self.alt { gone_alternate } else { gone_primary };
         self.primary = primary;
         self.alternate = alternate;
         self.cols = cols;
@@ -332,11 +334,24 @@ impl Vt {
     }
 
     /// Bytes that redraw this screen, with colors, on a fresh terminal of
-    /// the same size: up to `history` scrollback rows (primary screen only),
-    /// then the visible grid, cursor, replayed modes, and the current pen.
+    /// the same size. Primary-screen snapshots include up to `history`
+    /// scrollback rows; alternate-screen snapshots preserve the alternate
+    /// buffer and redraw only its visible grid.
     pub fn snapshot_ansi(&self, history: usize) -> Vec<u8> {
+        self.snapshot_ansi_on_active_buffer(history, true)
+    }
+
+    /// Attach snapshots use the terminal's primary buffer so its native
+    /// scrollback remains reachable, even when the pane itself is using the
+    /// alternate screen. The pane's current grid is still drawn as the live
+    /// screen, after the retained history has been sent above it.
+    pub fn snapshot_attach_ansi(&self, history: usize) -> Vec<u8> {
+        self.snapshot_ansi_on_active_buffer(history, false)
+    }
+
+    fn snapshot_ansi_on_active_buffer(&self, history: usize, preserve_alternate: bool) -> Vec<u8> {
         let mut out = String::from("\x1b[0m");
-        if self.alt {
+        if self.alt && preserve_alternate {
             out.push_str("\x1b[?1049h");
         } else if !self.scrollback.is_empty() {
             out.push_str("\x1b[H\x1b[2J");
@@ -364,6 +379,12 @@ impl Vt {
             out.push_str("\x1b[?25l");
         }
         for mode in &self.modes {
+            if self.alt
+                && !preserve_alternate
+                && matches!(*mode, 9 | 1000 | 1002 | 1003 | 1005 | 1006 | 1015)
+            {
+                continue;
+            }
             out.push_str(&format!("\x1b[?{mode}h"));
         }
         if self.app_keypad {
@@ -1155,12 +1176,9 @@ impl Vt {
             }
             return;
         }
-        let alt = self.alt;
         for _ in 0..n {
             let row = self.take_top_row();
-            if !alt {
-                self.push_scrollback(row);
-            }
+            self.push_scrollback(row);
             self.push_blank_row();
         }
     }
@@ -1641,6 +1659,30 @@ mod tests {
         let snap = String::from_utf8(vt.snapshot_ansi(100)).unwrap();
         assert!(snap.starts_with("\x1b[0m\x1b[?1049h"), "{snap:?}");
         assert!(!snap.contains("one"));
+    }
+
+    #[test]
+    fn attach_snapshot_exposes_alternate_screen_scrollback_and_live_screen() {
+        let mut pane = Vt::new(16, 3);
+        pane.feed(b"\x1b[?1049h\x1b[?1000;1006h");
+        pane.feed(b"OLD-ONE\r\nOLD-TWO\r\nOLD-THREE\r\nOLD-FOUR\r\nOLD-FIVE\r\nLIVE-ONE\r\nLIVE-TWO");
+        assert!(pane.alt_screen());
+        assert!(trim_trailing_empty(pane.history_lines()).iter().any(|line| line == "OLD-ONE"));
+
+        let snapshot = pane.snapshot_attach_ansi(100);
+        assert!(!String::from_utf8_lossy(&snapshot).contains("\x1b[?1049h"));
+        assert!(!String::from_utf8_lossy(&snapshot).contains("\x1b[?1000h"));
+        assert!(!String::from_utf8_lossy(&snapshot).contains("\x1b[?1006h"));
+
+        // An attaching terminal receives old rows into its native scrollback,
+        // while the visible grid remains the pane's live view when scrolled down.
+        let mut terminal = Vt::new(16, 3);
+        terminal.feed(&snapshot);
+        let history = trim_trailing_empty(terminal.history_lines());
+        assert!(history.iter().any(|line| line == "OLD-ONE"), "{history:?}");
+        assert!(history.iter().any(|line| line == "OLD-TWO"), "{history:?}");
+        assert_eq!(visible(&terminal), visible(&pane));
+        assert!(visible(&terminal).iter().any(|line| line == "LIVE-TWO"));
     }
 
     #[test]

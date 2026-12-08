@@ -3,6 +3,7 @@
 //! Every command uses an isolated runtime, config, and data directory. No
 //! test sends Escape to a pane.
 
+use bird::vt::{trim_trailing_empty, Vt};
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -157,6 +158,10 @@ impl Sink {
         text(&self.0.lock().unwrap())
     }
 
+    fn bytes(&self) -> Vec<u8> {
+        self.0.lock().unwrap().clone()
+    }
+
     fn wait(&self, needle: &str) -> String {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(5) {
@@ -273,6 +278,31 @@ fn attach_shows_colored_snapshot_then_live_output_and_forwards_input() {
     assert!(live.contains("PONG hello attach"));
     assert!(wait_read(&guard, "agent", "PONG hello attach").contains("PONG hello attach"));
     assert_eq!(attach.detach(), 0);
+    must(guard.command().args(["stop", "agent"]).output().unwrap());
+}
+
+#[test]
+fn attach_scrollback_shows_earlier_rows_and_keeps_the_live_view() {
+    let guard = Guard::new();
+    guard.start_pane("agent");
+    must(guard.command().args(["send", "agent", "--", "alt-scrollback\r"]).output().unwrap());
+    wait_read(&guard, "agent", "LIVE_MARKER");
+
+    let attach = Attach::start(&guard, &["agent", "--cols", "40", "--rows", "5"]);
+    let snapshot = attach.out.wait("LIVE_MARKER");
+    assert!(snapshot.contains("EARLIER_000"), "earlier rows missing from attach snapshot: {snapshot:?}");
+    assert!(!snapshot.contains("\x1b[?1000h"), "scrollback mouse events should stay with the terminal");
+    let out = attach.out.clone();
+    assert_eq!(attach.detach(), 0);
+
+    // A terminal can scroll up through the attached history and back down to
+    // the current screen without losing the pane's live rows.
+    let mut terminal = Vt::new(40, 5);
+    terminal.feed(&out.bytes());
+    let history = trim_trailing_empty(terminal.history_lines());
+    let live = trim_trailing_empty(terminal.screen_lines());
+    assert!(history.iter().any(|line| line == "EARLIER_000"), "{history:?}");
+    assert!(live.iter().any(|line| line == "LIVE_MARKER"), "{live:?}");
     must(guard.command().args(["stop", "agent"]).output().unwrap());
 }
 

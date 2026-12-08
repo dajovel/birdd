@@ -62,6 +62,12 @@ fn main() {
                     out(&row);
                 }
                 out("FLOOD_DONE\r\n");
+            } else if text == "alt-scrollback" {
+                out("\x1b[?1049h\x1b[?1000;1006h");
+                for index in 0..60 {
+                    out(&format!("EARLIER_{index:03}\r\n"));
+                }
+                out("LIVE_MARKER\r\n");
             } else if text == "size" {
                 out(&format!("SIZE {}\r\n", size()));
             } else {
