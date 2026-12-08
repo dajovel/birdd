@@ -9,10 +9,6 @@ Milestone 1 speaks protocol version 1 over one local Unix socket. There is no TC
 Build with `cargo build --release`. [INSTALL.md](INSTALL.md) has the full macOS (Apple Silicon) install, written for a coding agent to follow step by step: prerequisites, build, installing `bird` and `birdd` into `$HOME/.local/bin`, verification, an optional login item, updating, uninstalling, and troubleshooting.
 
 
-## Renamed from Herd
-
-Bird was called Herd: the binaries are now `bird` and `birdd`, and the paths are `bird/` (config, data, runtime; socket `bird.sock`); environment variables are `BIRD_*`. Until Bird writes its own, it reads the old `herd/config.json` and `herd/state.json` next to its own (never writing them), so an enabled Herd stays enabled. A herdd from before the rename keeps running untouched; `bird status` says so, and `bird daemon restart` moves its live agents to birdd (resumed where a session id is known) and stops it.
-
 ## Commands
 
 ```

@@ -20,7 +20,7 @@ text{font-family:Menlo,"SF Mono",Monaco,Consolas,monospace;font-size:15px;fill:#
 <text x="763" y="31"><tspan class="dim">daemon </tspan><tspan class="grn">●</tspan><tspan class="fd"> running</tspan></text>
 <rect x="20.5" y="46" width="441" height="400" rx="6" fill="none" stroke="#525252" stroke-width="1"/>
 <rect x="25" y="56" width="432" height="20" fill="#242424"/>
-<text x="25" y="71"><tspan class="blue"> ● </tspan><tspan class="fd">claude-herd</tspan><tspan>  </tspan><tspan class="fd">claude</tspan><tspan class="dim"> · </tspan><tspan class="fd">Opus 5.5</tspan><tspan class="dim"> · </tspan><tspan class="blue">working</tspan></text>
+<text x="25" y="71"><tspan class="blue"> ● </tspan><tspan class="fd">claude-build</tspan><tspan>  </tspan><tspan class="fd">claude</tspan><tspan class="dim"> · </tspan><tspan class="fd">Opus 5.5</tspan><tspan class="dim"> · </tspan><tspan class="blue">working</tspan></text>
 <text x="34" y="91"><tspan class="grn">● </tspan><tspan class="b">Read</tspan><tspan class="fd">(src/tui/split.rs)</tspan></text>
 <text x="34" y="111"><tspan class="dim">  ⎿  Read 412 lines</tspan></text>
 <text x="34" y="151"><tspan class="grn">● </tspan><tspan class="b">Update</tspan><tspan class="fd">(src/tui/mod.rs)</tspan></text>

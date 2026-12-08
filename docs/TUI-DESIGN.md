@@ -8,8 +8,8 @@ attach leader. Mockups: `docs/tui-mockup-agents.svg`,
 Typing `birdd` in a terminal opens a full-screen app for a person: see every agent and its
 state at a glance, watch one live, type into it, start and wind down agents,
 run any `bird` command with a form, read the inbox, and switch every setting
-on or off. It is to Bird what herdr is to herdr's server, with calmer drawing
-and no surprises in the keymap.
+on or off. It gives Bird a full-screen interface with a calm display
+and a predictable keymap.
 
 Agents keep using the CLI (`AGENTS.md`). The TUI adds no daemon feature an
 agent could not reach through `bird`; it is a client of the same socket and
@@ -141,7 +141,7 @@ Focus has three cues at once, so it reads without color too:
 - The list is the left pane, the live preview the right. `←`/`→` (or `h`/`l`)
   move focus between them. The preview follows the list selection after a
   150 ms pause, so scrolling the list does not reconnect for every row.
-- Order is priority, like herdr's `agent_panel_sort = "priority"`: waiting,
+- Order is priority: waiting,
   done-unseen, working, idle, starting, exited; by name inside each group.
   `S` toggles to plain name order.
 - Each row: state glyph, name, state word, age in that state (whole minutes,
@@ -458,8 +458,8 @@ bytes arrive inside bracketed-paste markers and go through whole).
 
 Why `Ctrl-]`:
 
-- herdr's prefix is `Ctrl-B`; tmux uses `Ctrl-B`, screen `Ctrl-A`. Both pass
-  through, so herdr or tmux inside a pane still work.
+- tmux uses `Ctrl-B` and screen uses `Ctrl-A`. Both pass through, so
+  those tools still work inside a pane.
 - Claude Code, Codex, and Grok bind `Esc`, `Ctrl-C`, `Ctrl-O`, `Ctrl-T`,
   `Ctrl-G`, `Ctrl-R`, `Shift-Tab`; none binds `Ctrl-]`.
 - Neovim's `Ctrl-W` (windows), `Ctrl-O`/`Ctrl-I` (jumps) and `Ctrl-\ Ctrl-N`
@@ -738,7 +738,7 @@ real daemon is never touched):
   visible, no mouse or paste mode left (check `Vt` modes).
 
 **Manual pass** (by the reviewer, listed in the phase report): Terminal.app,
-iTerm2, Ghostty; inside herdr; inside Neovim `:terminal`; `NO_COLOR`;
+iTerm2, Ghostty; inside tmux; inside Neovim `:terminal`; `NO_COLOR`;
 a 256-color terminal; ASCII glyphs; fast output from three agents at once
 without visible tearing.
 
