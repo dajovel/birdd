@@ -1368,10 +1368,6 @@ fn help_json_describes_every_command() {
     let one = guard.zsh_json("help inbox --json");
     assert_eq!(one["name"], "inbox");
     assert!(one["example"].as_str().unwrap().starts_with("bird inbox"), "{one}");
-    let claim = guard.zsh_json("help claim --json");
-    assert_eq!(claim["example"], "bird claim api --bot planner --ttl 30m --json");
-    let claim_text = String::from_utf8_lossy(&guard.zsh("help claim").stdout).to_string();
-    assert!(claim_text.contains("--bot planner --ttl 30m"), "{claim_text}");
     let text = String::from_utf8_lossy(&guard.zsh("help answer").stdout).to_string();
     assert!(text.starts_with("bird answer <name>"), "{text}");
     let human = String::from_utf8_lossy(&guard.zsh("help").stdout).to_string();

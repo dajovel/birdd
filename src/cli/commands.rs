@@ -333,7 +333,7 @@ pub(super) static COMMANDS: &[CommandDef] = &[
             ("--release", "drop the claim (your own, or anyone's with --force)"),
         ],
         output: "{\"name\",\"claim\":{\"bot\",\"until_ms\"}|null}; error claimed",
-        example: "bird claim api --bot planner --ttl 30m --json",
+        example: "bird claim api --bot herd --ttl 30m --json",
         ask_first: false,
         run: |c| cmd_claim(c.args, c.json),
     },

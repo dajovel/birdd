@@ -535,7 +535,7 @@ fn enable_disable_round_trip_keeps_a_live_pane() {
     assert!(off_text.contains("enabled: false"), "{off_text}");
     assert!(off_text.contains("daemon: running"), "{off_text}");
     assert!(
-        off_text.contains("Neovim will use its previous pane tool again"),
+        off_text.contains("Neovim will use herdr again"),
         "{off_text}"
     );
     assert!(pid_alive(pid), "disable killed the live pane");

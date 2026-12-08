@@ -2047,7 +2047,7 @@ fn legacy_daemon() -> Option<(std::path::PathBuf, u32)> {
     Some((sock, client::daemon_pid_from_hello(&hello).unwrap_or(0)))
 }
 
-const LEGACY_NOTE: &str = "an older daemon is still running; `bird daemon restart` moves its agents to birdd";
+const LEGACY_NOTE: &str = "a herdd from before the rename to Bird is still running; `bird daemon restart` moves its agents to birdd";
 
 /// True when the birdd binary on disk is newer than the running daemon.
 pub fn binary_newer(binary_mtime_sec: u64, daemon_start_sec: u64) -> bool {
@@ -2147,7 +2147,7 @@ fn cmd_disable(args: &[&str], json_out: bool) -> Result<Outcome, BirdError> {
     }
     config::set_enabled(false)?;
     let daemon = daemon_label();
-    let note = "Bird is disabled for new work. Neovim will use its previous pane tool again.";
+    let note = "Bird is disabled for new work. Neovim will use herdr again.";
     if json_out {
         return Ok(ok(json!({
             "enabled": false,
