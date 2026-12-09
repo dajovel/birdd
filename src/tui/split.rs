@@ -470,6 +470,8 @@ pub struct Conn {
     pub error: Option<String>,
     pub asked: (u16, u16),
     pub retry: Instant,
+    /// Rows scrolled back in this pane's local history.
+    pub scroll_back: usize,
 }
 
 impl Conn {
@@ -489,9 +491,9 @@ impl Conn {
                 let mut vt = Vt::new(cols.max(1), rows.max(1));
                 vt.feed(&rest);
                 let _ = stream.set_nonblocking(true);
-                Self { stream: Some(stream), vt, write, error: None, asked: size, retry }
+                Self { stream: Some(stream), vt, write, error: None, asked: size, retry, scroll_back: 0 }
             }
-            Err(e) => Self { stream: None, vt: Vt::new(1, 1), write: false, error: Some(e), asked: size, retry },
+            Err(e) => Self { stream: None, vt: Vt::new(1, 1), write: false, error: Some(e), asked: size, retry, scroll_back: 0 },
         }
     }
 
@@ -1077,7 +1079,34 @@ impl Workspace {
                     self.changed();
                 }
             }
-            _ => {}
+            MouseKind::ScrollUp | MouseKind::ScrollDown => {
+                if self.overlay.is_some() {
+                    return;
+                }
+                let Some((name, rect)) = self.layout.rects(area).into_iter().find(|(_, r)| r.contains(m.x, m.y)) else { return };
+                let Some(conn) = self.conns.get_mut(&name) else { return };
+                let up = m.kind == MouseKind::ScrollUp;
+                if conn.vt.has_scrollback() {
+                    if up {
+                        conn.scroll_back = conn.scroll_back.saturating_add(3).min(2_000);
+                    } else {
+                        conn.scroll_back = conn.scroll_back.saturating_sub(3);
+                    }
+                } else if conn.write {
+                    let pane_mouse = conn.vt.mode(1006) && (conn.vt.mode(9) || conn.vt.mode(1000) || conn.vt.mode(1002) || conn.vt.mode(1003));
+                    let bytes = if pane_mouse {
+                        let pane_area = content(rect);
+                        let x = m.x.saturating_sub(pane_area.x).saturating_add(1);
+                        let y = m.y.saturating_sub(pane_area.y).saturating_add(1);
+                        format!("\x1b[<{};{};{}M", if up { 64 } else { 65 }, x, y).into_bytes()
+                    } else if up {
+                        b"\x1b[5~".to_vec()
+                    } else {
+                        b"\x1b[6~".to_vec()
+                    };
+                    conn.send(&bytes);
+                }
+            }
         }
     }
 }
@@ -1178,7 +1207,16 @@ pub fn draw_pane_lead(buf: &mut Buffer, r: Rect, name: &str, p: Option<&Value>, 
     }
     let inner = content(r);
     match conn {
-        Some(c) if c.stream.is_some() => super::preview::draw_vt(&c.vt, buf, inner, ascii, false),
+        Some(c) if c.stream.is_some() => {
+            if c.scroll_back == 0 {
+                super::preview::draw_vt(&c.vt, buf, inner, ascii, false);
+            } else {
+                for (i, line) in c.vt.history_view_lines(c.scroll_back).iter().enumerate() {
+                    if i >= inner.h as usize { break; }
+                    buf.put(inner.x, inner.y + i as u16, line, theme::base(), inner.w);
+                }
+            }
+        }
         Some(c) => {
             let msg = if st == theme::State::Exited {
                 format!("exited · {lname} x closes the pane · {lname} m restarts it with a model")
@@ -1266,7 +1304,7 @@ impl Workspace {
             let top_left = r.x == area.x && r.y == area.y;
             draw_pane_lead(&mut buf, r, &name, p, conn, focused, self.layout.zoom, ascii, if top_left { &lead } else { &[] }, &leader);
             if focused && self.overlay.is_none() && !self.pending {
-                if let Some(c) = conn.filter(|c| c.stream.is_some() && c.write && c.vt.cursor_visible()) {
+                if let Some(c) = conn.filter(|c| c.stream.is_some() && c.write && c.scroll_back == 0 && c.vt.cursor_visible()) {
                     let inner = content(r);
                     let (cr, cc) = c.vt.cursor();
                     if cc < inner.w && cr < inner.h {
@@ -1541,7 +1579,7 @@ pub fn run(app: &mut App, rx: &Receiver<data::Msg>, wake: i32, layout: Layout, m
         ws.act(app, Act::Menu);
     }
     let ascii = app.opts.ascii;
-    let mouse = app.opts.mouse;
+    let mouse = true;
     let mouse_was = term::mouse_on();
     term::set_mouse(mouse);
     let mut renderer = Renderer::new(super::render::ColorMode::detect());
@@ -2267,7 +2305,7 @@ mod tests {
         // An exited pane says how to close or restart it with this leader.
         let mut buf = Buffer::new(80, 10, theme::base());
         let p = json!({"name": "a", "lifecycle": "exited", "activity": "idle"});
-        let c = Conn { stream: None, vt: Vt::new(10, 4), write: true, error: None, asked: (10, 4), retry: Instant::now() };
+        let c = Conn { stream: None, vt: Vt::new(10, 4), write: true, error: None, asked: (10, 4), retry: Instant::now(), scroll_back: 0 };
         draw_pane_lead(&mut buf, Rect::new(0, 0, 80, 10), "a", Some(&p), Some(&c), false, false, false, &[], "Ctrl-b");
         assert!(buf.row_text(1).contains("Ctrl-b x closes the pane · Ctrl-b m restarts"), "{}", buf.row_text(1));
     }
