@@ -760,6 +760,39 @@ fn rendered_attach_wheel_scrolls_its_own_primary_and_alternate_history() {
 }
 
 #[test]
+fn rendered_attach_sends_wheel_to_fullscreen_chat_without_local_history() {
+    let env = Env::new(true);
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_daemon(GREEN, 8), "{}", t.screen());
+    let helper = env!("CARGO_BIN_EXE_bird_tui_scroll_helper");
+    ok(&env.bird(&["run", "w1", "--", helper]));
+    assert!(t.wait_for("w1", 8), "{}", t.screen());
+
+    t.send(b"\r");
+    assert!(t.wait_for("ATTACHED", 5), "{}", t.screen());
+    assert!(t.wait_for("LIVE AGENT CHAT", 5), "{}", t.screen());
+    assert!(t.vt.mode(1000) && t.vt.mode(1006));
+    assert!(t.screen().contains("LIVE AGENT CHAT"), "{}", t.screen());
+
+    // The helper keeps a static alternate-screen page and has no retained
+    // terminal rows; it changes its own chat page only when PageUp/Down lands.
+    t.send(b"\x1b[<64;4;5M");
+    assert!(t.wait_for("EARLIER AGENT CHAT", 3), "wheel did not reach the pane's chat: {}", t.screen());
+    let earlier = t.vt.screen_lines();
+    assert!(earlier[0].contains("ATTACHED"), "bar remains pinned: {earlier:?}");
+    assert!(earlier[1].contains("OLDER"), "pane row one is not blank: {}", t.screen());
+    assert!(earlier.iter().skip(1).any(|line| line.contains("EARLIER AGENT CHAT")), "{}", t.screen());
+
+    t.send(b"\x1b[<65;4;5M");
+    assert!(t.wait_for("LIVE AGENT CHAT", 3), "wheel down did not return the pane to its live page: {}", t.screen());
+    assert!(t.vt.screen_lines()[0].contains("ATTACHED"), "{}", t.screen());
+    t.send(b"\x1dd");
+    assert!(t.wait_for("─ AGENTS", 5), "{}", t.screen());
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}
+
+#[test]
 fn mouse_is_off_by_default_and_clicks_tabs_when_on() {
     let env = Env::new(true);
     let mut t = Term::spawn(&env, &[BIRDD]);

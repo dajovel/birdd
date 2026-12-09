@@ -475,12 +475,30 @@ pub fn rendered(rt: &Path, name: &str, observe: bool, leader: u8, wake: i32, mod
             };
             let mut result = None;
             pending = false;
-            let (keys, wheel) = take_wheel(&buf[..n], &mut mouse_pending);
-            if wheel != 0 {
-                if wheel > 0 {
-                    scroll_back = scroll_back.saturating_add(wheel as usize).min(2_000);
-                } else {
-                    scroll_back = scroll_back.saturating_sub((-wheel) as usize);
+            let (keys, events) = take_mouse(&buf[..n], &mut mouse_pending);
+            for event in events {
+                let pane_mouse = vt.mode(9) || vt.mode(1000) || vt.mode(1002) || vt.mode(1003);
+                if let Some(wheel) = event.wheel {
+                    if vt.has_scrollback() {
+                        if wheel > 0 {
+                            scroll_back = scroll_back.saturating_add(wheel as usize).min(2_000);
+                        } else {
+                            scroll_back = scroll_back.saturating_sub((-wheel) as usize);
+                        }
+                    } else if !observe {
+                        let keys = if pane_mouse {
+                            event.bytes
+                        } else if wheel > 0 {
+                            b"\x1b[5~".to_vec()
+                        } else {
+                            b"\x1b[6~".to_vec()
+                        };
+                        if stream.write_all(&input_frames(&keys)).is_err() {
+                            result = Some(End::Ended);
+                        }
+                    }
+                } else if pane_mouse && !observe && stream.write_all(&input_frames(&event.bytes)).is_err() {
+                    result = Some(End::Ended);
                 }
             }
             for item in filter.feed(&keys) {
@@ -521,13 +539,19 @@ pub fn rendered(rt: &Path, name: &str, observe: bool, leader: u8, wake: i32, mod
     Ok(end)
 }
 
-/// Route wheel reports to this renderer's own scrollback. Preserve other
-/// reports, including Shift-modified mouse input used for terminal selection.
-fn take_wheel(bytes: &[u8], pending: &mut Vec<u8>) -> (Vec<u8>, i16) {
+struct MouseEvent {
+    wheel: Option<i16>,
+    bytes: Vec<u8>,
+}
+
+/// Remove SGR mouse reports from keyboard bytes so they cannot be typed into
+/// an agent. The caller routes wheel reports to local history, a requested
+/// pane mouse mode, or the pane's PageUp/PageDown chat controls.
+fn take_mouse(bytes: &[u8], pending: &mut Vec<u8>) -> (Vec<u8>, Vec<MouseEvent>) {
     let mut input = std::mem::take(pending);
     input.extend_from_slice(bytes);
     let mut rest = Vec::new();
-    let mut delta = 0i16;
+    let mut events = Vec::new();
     let mut i = 0;
     while i < input.len() {
         if b"\x1b[<".starts_with(&input[i..]) {
@@ -539,8 +563,10 @@ fn take_wheel(bytes: &[u8], pending: &mut Vec<u8>) -> (Vec<u8>, i16) {
                 let stop = i + 3 + end;
                 let report = String::from_utf8_lossy(&input[i + 3..stop]);
                 let fields: Vec<u16> = report.split(';').filter_map(|field| field.parse().ok()).collect();
-                if fields.len() == 3 && fields[0] & 64 != 0 && fields[0] & 4 == 0 {
-                    delta = delta.saturating_add(if fields[0] & 1 == 0 { 3 } else { -3 });
+                if fields.len() == 3 {
+                    let bytes = input[i..=stop].to_vec();
+                    let wheel = (fields[0] & 64 != 0).then_some(if fields[0] & 1 == 0 { 3 } else { -3 });
+                    events.push(MouseEvent { wheel, bytes });
                     i = stop + 1;
                     continue;
                 }
@@ -555,7 +581,7 @@ fn take_wheel(bytes: &[u8], pending: &mut Vec<u8>) -> (Vec<u8>, i16) {
         rest.push(input[i]);
         i += 1;
     }
-    (rest, delta)
+    (rest, events)
 }
 
 /// Write on a non-blocking stream, waiting while it is full.
@@ -577,19 +603,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wheel_reports_are_local_and_shift_reports_are_preserved() {
+    fn mouse_reports_are_separated_from_keyboard_and_split_reads() {
         let mut pending = Vec::new();
-        let (rest, delta) = take_wheel(b"x\x1b[<64;2;3My\x1b[<68;2;3M", &mut pending);
-        assert_eq!(delta, 3);
-        assert_eq!(rest, b"xy\x1b[<68;2;3M");
-        let (rest, delta) = take_wheel(b"\x1b[<65;2;3M", &mut pending);
+        let (rest, events) = take_mouse(b"x\x1b[<64;2;3My\x1b[<36;2;3M", &mut pending);
+        assert_eq!(rest, b"xy");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].wheel, Some(3));
+        assert_eq!(events[1].wheel, None, "shift drag remains a mouse event, not keyboard text");
+        assert_eq!(events[1].bytes, b"\x1b[<36;2;3M");
+        let (rest, events) = take_mouse(b"\x1b[<64;2;", &mut pending);
+        assert!(rest.is_empty() && events.is_empty());
+        let (rest, events) = take_mouse(b"3M", &mut pending);
         assert!(rest.is_empty());
-        assert_eq!(delta, -3);
-        let (rest, delta) = take_wheel(b"\x1b[<64;2;", &mut pending);
-        assert!(rest.is_empty() && delta == 0);
-        let (rest, delta) = take_wheel(b"3M", &mut pending);
-        assert!(rest.is_empty());
-        assert_eq!(delta, 3);
+        assert_eq!(events[0].wheel, Some(3));
     }
 
     #[test]
