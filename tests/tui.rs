@@ -723,6 +723,43 @@ fn rendered_attach_draws_under_a_top_bar_and_follows_the_panes_modes() {
 }
 
 #[test]
+fn rendered_attach_wheel_scrolls_its_own_primary_and_alternate_history() {
+    for alternate in [false, true] {
+        let env = Env::new(true);
+        let mut t = Term::spawn(&env, &[BIRDD]);
+        assert!(t.wait_daemon(GREEN, 8), "{}", t.screen());
+        let prefix = if alternate { "printf '\\033[?1049h'; " } else { "" };
+        let command = format!("{prefix}i=0; while [ \"$i\" -lt 80 ]; do printf 'LINE%02d\\r\\n' \"$i\"; i=$((i+1)); done; stty raw -echo; exec cat -v");
+        ok(&env.bird(&["run", "w1", "--", "/bin/sh", "-c", &command]));
+        assert!(t.wait_for("LINE79", 10), "pane history did not arrive: {}", t.screen());
+        t.send(b"\r");
+        assert!(t.wait_for("ATTACHED", 5), "{}", t.screen());
+        assert!(t.vt.mode(1000) && t.vt.mode(1006), "embedded attach enables mouse reporting with tui.mouse off");
+        let before = t.vt.screen_lines();
+        let live_line = before[1].clone();
+        assert!(before[0].contains("ATTACHED"), "top bar remains at row one: {before:?}");
+        t.send(b"\x1b[<64;4;5M");
+        t.pump(250);
+        let scrolled = t.vt.screen_lines();
+        assert!(scrolled[0].contains("ATTACHED"), "scrolling does not move the bar: {scrolled:?}");
+        assert!(scrolled[1].contains("LINE"), "pane row one is not blank: {scrolled:?}");
+        assert_ne!(scrolled[1], live_line, "wheel changes the embedded pane viewport");
+        let line_number = |line: &str| line.find("LINE").and_then(|i| line.get(i + 4..i + 6)).and_then(|s| s.parse::<u32>().ok());
+        let live_number = line_number(&live_line);
+        let scroll_number = line_number(&scrolled[1]);
+        assert!(matches!((live_number, scroll_number), (Some(live), Some(old)) if old < live), "wheel shows earlier pane output: {live_line:?} -> {:?}", scrolled[1]);
+        t.send(b"\x1b[<65;4;5M");
+        t.pump(250);
+        assert_eq!(t.vt.screen_lines()[1], live_line, "wheel down returns to the live view");
+        t.send(b"\x1dd");
+        assert!(t.wait_for("─ AGENTS", 5), "{}", t.screen());
+        assert!(!t.vt.mode(1000) && !t.vt.mode(1006), "detach restores the prior mouse mode");
+        t.send(b"q");
+        assert_eq!(t.wait_exit(5), Some(0));
+    }
+}
+
+#[test]
 fn mouse_is_off_by_default_and_clicks_tabs_when_on() {
     let env = Env::new(true);
     let mut t = Term::spawn(&env, &[BIRDD]);

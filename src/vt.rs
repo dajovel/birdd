@@ -272,6 +272,16 @@ impl Vt {
         self.render_rows(rows)
     }
 
+    /// A fixed-height text viewport ending `back` rows before the live view.
+    /// It is used by the app's embedded attach, which renders into its own
+    /// frame instead of relying on the host terminal's scrollback.
+    pub fn history_view_lines(&self, back: usize) -> Vec<String> {
+        let rows = self.history_lines();
+        let end = rows.len().saturating_sub(back.min(rows.len().saturating_sub(self.rows)));
+        let start = end.saturating_sub(self.rows);
+        rows[start..end].to_vec()
+    }
+
     /// Draw a fixed-height viewport into retained output. `back` is the
     /// number of rows above the live screen; the returned frame always starts
     /// at row one and occupies exactly the current terminal height.
@@ -362,6 +372,16 @@ impl Vt {
         let mut out = String::from("\x1b[0m");
         if self.alt {
             out.push_str("\x1b[?1049h");
+            let skip = self.alt_scrollback.len().saturating_sub(history);
+            if skip < self.alt_scrollback.len() {
+                out.push_str("\x1b[H\x1b[2J");
+                for row in self.alt_scrollback.iter().skip(skip) {
+                    render_row(&mut out, row);
+                    out.push_str("\r\n");
+                }
+                for _ in 0..self.rows { out.push('\n'); }
+            }
+            out.push_str("\x1b[H\x1b[2J");
         } else if !self.scrollback.is_empty() {
             out.push_str("\x1b[H\x1b[2J");
             let skip = self.scrollback.len().saturating_sub(history);
@@ -1691,10 +1711,14 @@ mod tests {
         copy.feed(&snap);
         assert_eq!(visible(&copy), visible(&vt));
         assert!(trim_trailing_empty(copy.history_lines()).contains(&"one".to_string()));
-        vt.feed(b"\x1b[?1049hALT");
+        vt.feed(b"\x1b[?1049hALT1\r\nALT2\r\nALT3\r\nALT4");
         let snap = String::from_utf8(vt.snapshot_ansi(100)).unwrap();
         assert!(snap.starts_with("\x1b[0m\x1b[?1049h"), "{snap:?}");
         assert!(!snap.contains("one"));
+        let mut alt_copy = Vt::new(10, 2);
+        alt_copy.feed(snap.as_bytes());
+        assert_eq!(visible(&alt_copy), visible(&vt));
+        assert!(trim_trailing_empty(alt_copy.history_lines()).contains(&"ALT1".to_string()));
     }
 
     #[test]
