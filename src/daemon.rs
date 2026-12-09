@@ -424,6 +424,7 @@ struct Attacher {
     tx: mpsc::Sender<Vec<u8>>,
     pending: Arc<AtomicUsize>,
     dropped: Arc<AtomicBool>,
+    scroll_back: usize,
 }
 
 #[derive(Default)]
@@ -1232,6 +1233,7 @@ fn fan_out(pane: &Pane, bytes: &[u8]) {
         return;
     }
     attach.list.retain(|a| {
+        if a.scroll_back > 0 { return true; }
         let pending = a.pending.fetch_add(bytes.len(), Ordering::SeqCst) + bytes.len();
         if pending > ATTACH_QUEUE_CAP {
             a.dropped.store(true, Ordering::SeqCst);
@@ -1350,6 +1352,7 @@ fn attach_session(server: &Arc<Server>, mut conn: Conn, id: Value, params: &Valu
             tx,
             pending: Arc::clone(&pending),
             dropped: Arc::clone(&dropped),
+            scroll_back: 0,
         });
         (attach_id, vt.cols(), vt.rows())
     };
@@ -1432,6 +1435,24 @@ fn attach_input(pane: &Pane, conn: &mut Conn, attach_id: u64, writable: bool) {
                     };
                     if allowed {
                         resize_locked(pane, &mut vt, cols, rows);
+                    }
+                }
+                attach::FRAME_SCROLL => {
+                    if payload.len() != 2 { return; }
+                    let delta = i16::from_be_bytes([payload[0], payload[1]]);
+                    let vt = lock_vt(&pane.vt);
+                    let mut attaches = lock_attach(&pane.attach);
+                    let Some(target) = attaches.list.iter_mut().find(|a| a.id == attach_id) else { return; };
+                    target.scroll_back = if delta > 0 {
+                        target.scroll_back.saturating_add(delta as usize).min(SNAPSHOT_HISTORY)
+                    } else {
+                        target.scroll_back.saturating_sub((-delta) as usize)
+                    };
+                    let frame = if target.scroll_back == 0 { vt.snapshot_ansi(0) } else { vt.scroll_view_ansi(target.scroll_back) };
+                    let pending = target.pending.fetch_add(frame.len(), Ordering::SeqCst) + frame.len();
+                    if pending > ATTACH_QUEUE_CAP || target.tx.send(frame).is_err() {
+                        target.dropped.store(true, Ordering::SeqCst);
+                        return;
                     }
                 }
                 _ => return,

@@ -62,6 +62,10 @@ fn main() {
                     out(&row);
                 }
                 out("FLOOD_DONE\r\n");
+            } else if text == "fill" || text == "altfill" {
+                if text == "altfill" { out("\x1b[?1049h"); }
+                for i in 0..50 { out(&format!("LINE{i:02}\r\n")); }
+                out("FILL_DONE\r\n");
             } else if text == "size" {
                 out(&format!("SIZE {}\r\n", size()));
             } else {

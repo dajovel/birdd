@@ -277,6 +277,42 @@ fn attach_shows_colored_snapshot_then_live_output_and_forwards_input() {
 }
 
 #[test]
+fn wheel_scrolls_earlier_rows_in_primary_and_alternate_panes() {
+    for command in ["fill", "altfill"] {
+        let guard = Guard::new();
+        guard.start_pane("agent");
+        let mut attach = Attach::start(&guard, &["agent", "--rows", "10", "--cols", "40"]);
+        attach.out.wait("BIRD_READY");
+        attach.send(format!("{command}\r").as_bytes());
+        attach.out.wait("FILL_DONE");
+        attach.send(b"\x1b[<64;4;5M");
+        let start = Instant::now();
+        loop {
+            let screen = attach.out.text();
+            let redraw = screen.rfind("\x1b[1;1H").map(|i| &screen[i..]).unwrap_or("");
+            if redraw.starts_with("\x1b[1;1HLINE") { break; }
+            assert!(start.elapsed() < Duration::from_secs(5), "scroll redraw missing earlier row: {screen:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let text = attach.out.text();
+        let row_one = text.rfind("\x1b[1;1H").map(|i| &text[i..]).unwrap_or("");
+        assert!(row_one.starts_with("\x1b[1;1HLINE"), "row one is blank: {row_one:?}");
+        assert!(!row_one.starts_with("\x1b[1;1HLINE49"), "wheel did not move off the live tail: {row_one:?}");
+        attach.send(b"\x1b[<65;4;5M");
+        let start = Instant::now();
+        loop {
+            let screen = attach.out.text();
+            let redraw = screen.rfind("\x1b[1;1H").map(|i| &screen[i..]).unwrap_or("");
+            if redraw.starts_with("\x1b[1;1HLINE42") { break; }
+            assert!(start.elapsed() < Duration::from_secs(5), "live view was not restored: {screen:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(attach.detach(), 0);
+        must(guard.command().args(["stop", "agent"]).output().unwrap());
+    }
+}
+
+#[test]
 fn detach_keeps_the_process_and_a_second_attach_sees_the_screen() {
     let guard = Guard::new();
     guard.start_pane("agent");
