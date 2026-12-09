@@ -793,6 +793,61 @@ fn rendered_attach_sends_wheel_to_fullscreen_chat_without_local_history() {
 }
 
 #[test]
+fn split_wheel_scrolls_the_pane_under_pointer_with_mouse_setting_off() {
+    let env = Env::new(true);
+    let helper = env!("CARGO_BIN_EXE_bird_tui_scroll_helper");
+    let history = "i=0; while [ \"$i\" -lt 80 ]; do printf 'HIST%02d\\r\\n' \"$i\"; i=$((i+1)); done; stty raw -echo; exec cat -v";
+    ok(&env.bird(&["run", "a", "--", "/bin/sh", "-c", history]));
+    ok(&env.bird(&["run", "b", "--", helper]));
+    let layout = r#"{"version":1,"open":true,"focus":"b","zoom":false,"root":{"split":"right","ratio":0.5,"a":{"pane":"a"},"b":{"pane":"b"}}}"#;
+    fs::write(env.base.join("cfg/bird/tui-layout.json"), layout).unwrap();
+    let mut t = Term::spawn(&env, &[BIRDD]);
+    assert!(t.wait_panes(2, 8), "{}", t.screen());
+    assert!(t.wait_for("LIVE AGENT CHAT", 5), "{}", t.screen());
+    assert!(t.vt.mode(1000) && t.vt.mode(1006), "split enables mouse with tui.mouse off");
+    let top = t.vt.screen_lines()[0].clone();
+
+    // The second pane has no retained terminal history and does not request
+    // mouse reporting. A wheel over it must become PageUp for that pane.
+    t.send(b"\x1b[<64;90;10M");
+    assert!(t.wait_for("EARLIER AGENT CHAT", 3), "wheel did not reach the pane under the pointer: {}", t.screen());
+    let screen = t.vt.screen_lines();
+    assert_eq!(screen[0], top, "both pane frames remain in place: {screen:?}");
+    assert!(screen.iter().any(|line| line.find("EARLIER AGENT CHAT").is_some_and(|x| x > 60)), "scroll targeted the pane under the pointer: {screen:?}");
+    assert!(t.screen().contains("HIST"), "the other pane remains in place: {}", t.screen());
+
+    t.send(b"\x1b[<65;90;10M");
+    let end = Instant::now() + Duration::from_secs(3);
+    while t.screen().contains("EARLIER AGENT CHAT") && Instant::now() < end {
+        t.pump(50);
+    }
+    assert!(!t.screen().contains("EARLIER AGENT CHAT"), "wheel down returns that pane to live: {}", t.screen());
+
+    let number = |line: &str| line.find("HIST").and_then(|i| line.get(i + 4..i + 6)).and_then(|s| s.parse::<u32>().ok());
+    let live_a = number(&t.vt.screen_lines()[1]).expect("left pane starts with retained history");
+    t.send(b"\x1b[<64;30;10M");
+    let end = Instant::now() + Duration::from_secs(3);
+    let mut old_a = None;
+    while Instant::now() < end {
+        old_a = number(&t.vt.screen_lines()[1]);
+        if old_a.is_some_and(|n| n < live_a) { break; }
+        t.pump(50);
+    }
+    assert!(old_a.is_some_and(|n| n < live_a), "wheel scrolls retained history in the pane under the pointer: {}", t.screen());
+    t.send(b"\x1b[<65;30;10M");
+    let end = Instant::now() + Duration::from_secs(3);
+    while number(&t.vt.screen_lines()[1]) != Some(live_a) && Instant::now() < end {
+        t.pump(50);
+    }
+    assert_eq!(number(&t.vt.screen_lines()[1]), Some(live_a), "wheel down returns retained history to live");
+    t.send(b"\x1dd");
+    assert!(t.wait_for("─ AGENTS", 5), "{}", t.screen());
+    assert!(!t.vt.mode(1000) && !t.vt.mode(1006), "split restores mouse reporting on exit");
+    t.send(b"q");
+    assert_eq!(t.wait_exit(5), Some(0));
+}
+
+#[test]
 fn mouse_is_off_by_default_and_clicks_tabs_when_on() {
     let env = Env::new(true);
     let mut t = Term::spawn(&env, &[BIRDD]);
