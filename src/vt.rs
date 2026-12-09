@@ -282,6 +282,11 @@ impl Vt {
         rows[start..end].to_vec()
     }
 
+    /// Whether the active screen has rows retained above its visible grid.
+    pub fn has_scrollback(&self) -> bool {
+        if self.alt { !self.alt_scrollback.is_empty() } else { !self.scrollback.is_empty() }
+    }
+
     /// Draw a fixed-height viewport into retained output. `back` is the
     /// number of rows above the live screen; the returned frame always starts
     /// at row one and occupies exactly the current terminal height.
@@ -1577,6 +1582,18 @@ mod tests {
         assert!(history.iter().any(|l| l == "b") || history.iter().any(|l| l == "c") || history.iter().any(|l| l == "d"));
         assert!(vt.scrollback.len() <= 2);
         assert!(!history.iter().any(|l| l == "a"));
+    }
+
+    #[test]
+    fn active_history_detects_retained_rows_on_each_screen() {
+        let mut vt = Vt::new(10, 3);
+        assert!(!vt.has_scrollback());
+        vt.feed(b"a\r\nb\r\nc\r\nd");
+        assert!(vt.has_scrollback());
+        vt.feed(b"\x1b[?1049h");
+        assert!(!vt.has_scrollback(), "alternate screen has no history yet");
+        vt.feed(b"a\r\nb\r\nc\r\nd");
+        assert!(vt.has_scrollback());
     }
 
     #[test]

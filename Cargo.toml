@@ -34,3 +34,7 @@ path = "support/bird_alert_helper.rs"
 [[bin]]
 name = "bird_attach_helper"
 path = "support/bird_attach_helper.rs"
+
+[[bin]]
+name = "bird_tui_scroll_helper"
+path = "support/bird_tui_scroll_helper.rs"
