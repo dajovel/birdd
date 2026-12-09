@@ -28,11 +28,13 @@ use std::time::{Duration, Instant};
 pub const FRAME_INPUT: u8 = 0;
 pub const FRAME_RESIZE: u8 = 1;
 pub const FRAME_DETACH: u8 = 2;
+pub const FRAME_SCROLL: u8 = 3;
 pub const MAX_FRAME: usize = u16::MAX as usize;
 /// Written to the local terminal when an attach ends, so modes the pane
 /// turned on (alternate screen, hidden cursor, mouse and focus reports,
 /// bracketed paste, application cursor keys and keypad) do not outlive it.
 pub const TERMINAL_RESET: &[u8] = b"\x1b[0m\x1b[?1049l\x1b[?25h\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>";
+const ATTACH_MOUSE: &[u8] = b"\x1b[?1000h\x1b[?1006h";
 /// How long `bird attach` retries while another writable attach is closing.
 const BUSY_RETRY: Duration = Duration::from_millis(1500);
 
@@ -172,6 +174,7 @@ pub fn run(runtime_dir: &Path, opts: &Options) -> Result<i32, BirdError> {
     let (mut stream, leftover) = handshake_with_retry(runtime_dir, opts, size)?;
     let raw = RawMode::enter();
     let mut out = std::io::stdout().lock();
+    let _ = write_out(&mut out, ATTACH_MOUSE);
     if !leftover.is_empty() && write_out(&mut out, &leftover).is_err() {
         return Ok(0);
     }
@@ -224,7 +227,7 @@ pub fn run(runtime_dir: &Path, opts: &Options) -> Result<i32, BirdError> {
                     break;
                 }
                 Ok(n) => {
-                    if write_out(&mut out, &buf[..n]).is_err() {
+                    if write_out(&mut out, &buf[..n]).is_err() || write_out(&mut out, ATTACH_MOUSE).is_err() {
                         break;
                     }
                 }
@@ -238,7 +241,12 @@ pub fn run(runtime_dir: &Path, opts: &Options) -> Result<i32, BirdError> {
         if stdin_open && fds[0].revents != 0 {
             let n = unsafe { libc::read(0, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             if n > 0 {
-                if stream.write_all(&input_frames(&buf[..n as usize])).is_err() {
+                let (scroll, forwarded) = extract_wheel(&buf[..n as usize]);
+                if scroll != 0 && stream.write_all(&frame(FRAME_SCROLL, &scroll.to_be_bytes())).is_err() {
+                    ended_by_daemon = true;
+                    break;
+                }
+                if !forwarded.is_empty() && stream.write_all(&input_frames(&forwarded)).is_err() {
                     ended_by_daemon = true;
                     break;
                 }
@@ -261,6 +269,38 @@ pub fn run(runtime_dir: &Path, opts: &Options) -> Result<i32, BirdError> {
         let _ = write_out(&mut out, note.as_bytes());
     }
     Ok(0)
+}
+
+/// Consume SGR wheel reports locally; Shift-modified mouse reports pass
+/// through so terminal text selection remains available.
+fn extract_wheel(bytes: &[u8]) -> (i16, Vec<u8>) {
+    let mut out = Vec::new();
+    let mut scroll = 0i16;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"\x1b[<") {
+            if let Some(end) = bytes[i..].iter().position(|b| *b == b'M' || *b == b'm') {
+                let stop = i + end;
+                let report = &bytes[i + 3..stop];
+                let fields: Vec<&[u8]> = report.split(|b| *b == b';').collect();
+                if fields.len() == 3 {
+                    if let Ok(code) = std::str::from_utf8(fields[0]).unwrap_or("").parse::<u16>() {
+                        if code & 64 != 0 && code & 4 == 0 {
+                            scroll = scroll.saturating_add(if code & 1 == 0 { 3 } else { -3 });
+                            i = stop + 1;
+                            continue;
+                        }
+                    }
+                }
+                out.extend_from_slice(&bytes[i..=stop]);
+                i = stop + 1;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    (scroll, out)
 }
 
 fn write_out(out: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
@@ -393,5 +433,13 @@ mod tests {
         reader.push(&wire);
         assert_eq!(reader.next_frame().unwrap().1.len(), MAX_FRAME);
         assert_eq!(reader.next_frame().unwrap().1.len(), 10);
+    }
+
+    #[test]
+    fn wheel_is_local_but_shift_mouse_is_forwarded() {
+        let (delta, rest) = extract_wheel(b"\x1b[<64;4;5Mkey\x1b[<68;4;5M");
+        assert_eq!(delta, 3);
+        assert_eq!(rest, b"key\x1b[<68;4;5M");
+        assert_eq!(extract_wheel(b"\x1b[<65;4;5M").0, -3);
     }
 }

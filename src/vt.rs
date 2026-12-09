@@ -138,6 +138,8 @@ pub struct Vt {
     pen: Pen,
     scrollback: VecDeque<Vec<Cell>>,
     scroll_bytes: usize,
+    alt_scrollback: VecDeque<Vec<Cell>>,
+    alt_scroll_bytes: usize,
     /// Rows ever pushed into scrollback (dropped ones included): the line
     /// number of the screen's top row, for `lines_since` cursors.
     pushed: u64,
@@ -190,6 +192,8 @@ impl Vt {
             pen: Pen::reset(),
             scrollback: VecDeque::new(),
             scroll_bytes: 0,
+            alt_scrollback: VecDeque::new(),
+            alt_scroll_bytes: 0,
             pushed: 0,
             row_cap,
             byte_cap,
@@ -262,9 +266,29 @@ impl Vt {
     }
 
     pub fn history_lines(&self) -> Vec<String> {
-        let mut rows: Vec<Vec<Cell>> = self.scrollback.iter().cloned().collect();
+        let history = if self.alt { &self.alt_scrollback } else { &self.scrollback };
+        let mut rows: Vec<Vec<Cell>> = history.iter().cloned().collect();
         rows.extend(self.active_rows());
         self.render_rows(rows)
+    }
+
+    /// Draw a fixed-height viewport into retained output. `back` is the
+    /// number of rows above the live screen; the returned frame always starts
+    /// at row one and occupies exactly the current terminal height.
+    pub fn scroll_view_ansi(&self, back: usize) -> Vec<u8> {
+        let history_rows = if self.alt { &self.alt_scrollback } else { &self.scrollback };
+        let mut history: Vec<Vec<Cell>> = history_rows.iter().cloned().collect();
+        history.extend(self.active_rows());
+        let end = history.len().saturating_sub(back.min(history.len().saturating_sub(self.rows)));
+        let start = end.saturating_sub(self.rows);
+        let rows = &history[start..end];
+        let mut out = String::from("\x1b[0m\x1b[?1049l\x1b[H\x1b[2J");
+        for (i, row) in rows.iter().enumerate() {
+            out.push_str(&format!("\x1b[{};1H", i + 1));
+            render_row(&mut out, row);
+        }
+        out.push_str("\x1b[?25h");
+        out.into_bytes()
     }
 
     /// True while the program uses the alternate screen (a full-screen TUI).
@@ -1155,10 +1179,11 @@ impl Vt {
             }
             return;
         }
-        let alt = self.alt;
         for _ in 0..n {
             let row = self.take_top_row();
-            if !alt {
+            if self.alt {
+                self.push_alt_scrollback(row);
+            } else {
                 self.push_scrollback(row);
             }
             self.push_blank_row();
@@ -1218,12 +1243,28 @@ impl Vt {
         }
     }
 
+    fn push_alt_scrollback(&mut self, row: Vec<Cell>) {
+        let cost = row.len().saturating_mul(std::mem::size_of::<Cell>());
+        self.alt_scrollback.push_back(row);
+        self.alt_scroll_bytes = self.alt_scroll_bytes.saturating_add(cost);
+        while self.alt_scrollback.len() > self.row_cap
+            || (self.alt_scroll_bytes > self.byte_cap && !self.alt_scrollback.is_empty())
+        {
+            if let Some(old) = self.alt_scrollback.pop_front() {
+                let cost = old.len().saturating_mul(std::mem::size_of::<Cell>());
+                self.alt_scroll_bytes = self.alt_scroll_bytes.saturating_sub(cost);
+            }
+        }
+    }
+
     fn set_alternate(&mut self, on: bool) {
         if on == self.alt {
             return;
         }
         if on {
             self.alternate = Screen::new(self.cols, self.rows);
+            self.alt_scrollback.clear();
+            self.alt_scroll_bytes = 0;
             self.alt = true;
         } else {
             self.alt = false;
@@ -1548,6 +1589,19 @@ mod tests {
         assert_eq!(visible(&vt), vec!["primary".to_string()]);
         vt.feed(b"\x1b[?25h");
         assert!(vt.cursor_visible());
+    }
+
+    #[test]
+    fn scroll_view_keeps_a_full_frame_for_primary_and_alternate_history() {
+        for alt in [false, true] {
+            let mut vt = Vt::new(12, 3);
+            if alt { vt.feed(b"\x1b[?1049h"); }
+            vt.feed(b"EARLY\r\nSECOND\r\nTHIRD\r\nFOURTH\r\nFIFTH\r\n");
+            let frame = String::from_utf8(vt.scroll_view_ansi(3)).unwrap();
+            assert!(frame.contains("\x1b[1;1HEARLY"), "{frame:?}");
+            assert!(frame.contains("SECOND"), "{frame:?}");
+            assert!(!frame.contains("\x1b[1;1H\x1b[2;1H"), "row one must be populated: {frame:?}");
+        }
     }
 
     #[test]
