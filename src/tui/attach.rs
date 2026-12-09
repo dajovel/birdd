@@ -349,12 +349,14 @@ pub fn rendered(rt: &Path, name: &str, observe: bool, leader: u8, wake: i32, mod
     vt.feed(&rest);
     let _ = stream.set_nonblocking(true);
     let mouse_was = term::mouse_on();
-    term::set_mouse(false);
+    term::set_mouse(true);
     let lname = leader_name(leader);
     let mut renderer = Renderer::new(mode);
     let mut cursor_was = None;
     let mut filter = LeaderFilter::new(leader);
     let mut note: Option<String> = None;
+    let mut scroll_back = 0usize;
+    let mut mouse_pending = Vec::new();
     let mut pending = false;
     let mut dirty = true;
     let mut last = std::time::Instant::now() - std::time::Duration::from_secs(1);
@@ -398,8 +400,15 @@ pub fn rendered(rt: &Path, name: &str, observe: bool, leader: u8, wake: i32, mod
             let st = if pending { Style::new(theme::WAITING, theme::BAR).bold() } else { theme::bar() };
             frame.put(x, 0, &text, st, w - x);
             let area = Rect::new(0, 1, w, h.saturating_sub(1));
-            super::preview::draw_vt(&vt, &mut frame, area, ascii, false);
-            let cursor = if vt.cursor_visible() && !pending {
+            if scroll_back == 0 {
+                super::preview::draw_vt(&vt, &mut frame, area, ascii, false);
+            } else {
+                for (i, line) in vt.history_view_lines(scroll_back).iter().enumerate() {
+                    if i >= area.h as usize { break; }
+                    frame.put(area.x, area.y + i as u16, line, theme::base(), area.w);
+                }
+            }
+            let cursor = if scroll_back == 0 && vt.cursor_visible() && !pending {
                 let (r, c) = vt.cursor();
                 (c < w && r + 1 < h).then_some((c, r + 1))
             } else {
@@ -466,7 +475,15 @@ pub fn rendered(rt: &Path, name: &str, observe: bool, leader: u8, wake: i32, mod
             };
             let mut result = None;
             pending = false;
-            for item in filter.feed(&buf[..n]) {
+            let (keys, wheel) = take_wheel(&buf[..n], &mut mouse_pending);
+            if wheel != 0 {
+                if wheel > 0 {
+                    scroll_back = scroll_back.saturating_add(wheel as usize).min(2_000);
+                } else {
+                    scroll_back = scroll_back.saturating_sub((-wheel) as usize);
+                }
+            }
+            for item in filter.feed(&keys) {
                 match item {
                     Leader::Send(bytes) => {
                         note = None;
@@ -504,6 +521,43 @@ pub fn rendered(rt: &Path, name: &str, observe: bool, leader: u8, wake: i32, mod
     Ok(end)
 }
 
+/// Route wheel reports to this renderer's own scrollback. Preserve other
+/// reports, including Shift-modified mouse input used for terminal selection.
+fn take_wheel(bytes: &[u8], pending: &mut Vec<u8>) -> (Vec<u8>, i16) {
+    let mut input = std::mem::take(pending);
+    input.extend_from_slice(bytes);
+    let mut rest = Vec::new();
+    let mut delta = 0i16;
+    let mut i = 0;
+    while i < input.len() {
+        if b"\x1b[<".starts_with(&input[i..]) {
+            pending.extend_from_slice(&input[i..]);
+            break;
+        }
+        if input[i..].starts_with(b"\x1b[<") {
+            if let Some(end) = input[i + 3..].iter().position(|b| *b == b'M' || *b == b'm') {
+                let stop = i + 3 + end;
+                let report = String::from_utf8_lossy(&input[i + 3..stop]);
+                let fields: Vec<u16> = report.split(';').filter_map(|field| field.parse().ok()).collect();
+                if fields.len() == 3 && fields[0] & 64 != 0 && fields[0] & 4 == 0 {
+                    delta = delta.saturating_add(if fields[0] & 1 == 0 { 3 } else { -3 });
+                    i = stop + 1;
+                    continue;
+                }
+                rest.extend_from_slice(&input[i..=stop]);
+                i = stop + 1;
+                continue;
+            } else {
+                pending.extend_from_slice(&input[i..]);
+                break;
+            }
+        }
+        rest.push(input[i]);
+        i += 1;
+    }
+    (rest, delta)
+}
+
 /// Write on a non-blocking stream, waiting while it is full.
 pub fn write_blocking(stream: &mut std::os::unix::net::UnixStream, mut bytes: &[u8]) -> std::io::Result<()> {
     while !bytes.is_empty() {
@@ -521,6 +575,22 @@ pub fn write_blocking(stream: &mut std::os::unix::net::UnixStream, mut bytes: &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_reports_are_local_and_shift_reports_are_preserved() {
+        let mut pending = Vec::new();
+        let (rest, delta) = take_wheel(b"x\x1b[<64;2;3My\x1b[<68;2;3M", &mut pending);
+        assert_eq!(delta, 3);
+        assert_eq!(rest, b"xy\x1b[<68;2;3M");
+        let (rest, delta) = take_wheel(b"\x1b[<65;2;3M", &mut pending);
+        assert!(rest.is_empty());
+        assert_eq!(delta, -3);
+        let (rest, delta) = take_wheel(b"\x1b[<64;2;", &mut pending);
+        assert!(rest.is_empty() && delta == 0);
+        let (rest, delta) = take_wheel(b"3M", &mut pending);
+        assert!(rest.is_empty());
+        assert_eq!(delta, 3);
+    }
 
     #[test]
     fn translate_follows_the_panes_modes() {
