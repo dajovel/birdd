@@ -69,7 +69,10 @@ jobs:
 
       - name: Test
         if: matrix.platform == 'macos-arm64'
-        run: cargo test --locked
+        # tests/tui.rs drives the app in real terminals with short waits; one at a time on CI runners.
+        run: |
+          cargo test --locked --lib --bins --test alerts --test attach --test harness --test m1 --test m2 --test panes
+          cargo test --locked --test tui -- --test-threads=1
 
       - name: Smoke test
         if: matrix.platform == 'macos-arm64'
