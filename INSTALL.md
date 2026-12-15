@@ -1,7 +1,7 @@
 # Installing birdd
 
-Step-by-step install for a fresh macOS machine on Apple Silicon, written for a
-coding agent to follow. Run each block, then run its **Verify** block and
+Step-by-step install for a fresh Mac (Apple Silicon, or Intel for the
+prebuilt builds), written for a coding agent to follow. Run each block, then run its **Verify** block and
 compare the output before going on. Stop and report to the user when a check
 fails; do not improvise around it.
 
@@ -13,8 +13,96 @@ Rules for the agent:
 - Never print or paste tokens. `gh auth status` is fine; `gh auth token` is not.
 - Never overwrite an installed binary in place (see step 5).
 
-The result: `bird` (CLI) and `birdd` (daemon) in `$HOME/.local/bin`. Bird is
-off until `bird enable`.
+The result: `bird` (CLI) and `birdd` (daemon) on PATH, in `$HOME/.local/bin`
+(or Homebrew's `bin` for path A). Bird is off until `bird enable`.
+
+## 0. Choose a path
+
+There are three ways to get the two binaries. Ask the user which one they
+want; with no preference, use B when a release exists, else C.
+
+- **A. Homebrew**: `brew install dajovel/tap/birdd`. Needs Homebrew and the
+  published tap. Then continue at step 7.
+- **B. Download a build** from GitHub Releases (macOS arm64 or x86_64). No
+  Rust needed. Then continue at step 6.
+- **C. Build from source**: steps 1 to 6. Needs Rust and the Xcode command
+  line tools.
+
+### A. Homebrew
+
+```sh
+command -v brew && brew --version | head -1
+brew install dajovel/tap/birdd
+```
+
+**Verify**
+
+```sh
+command -v bird birdd
+bird help | head -1
+```
+
+Prints two paths in Homebrew's `bin` (`/opt/homebrew/bin` on Apple Silicon,
+`/usr/local/bin` on Intel) and `bird — headless agent panes`. `No available
+formula` or a failed tap means the tap is not published yet: use B or C.
+Continue at step 7. Update with `brew upgrade birdd`; uninstall with `brew
+uninstall birdd` (after `bird daemon stop`, ask first).
+
+### B. Download a build
+
+Each release has one archive per platform, `birdd-VERSION-macos-arm64.tar.gz`
+and `birdd-VERSION-macos-x86_64.tar.gz`, each with a `.sha256` beside it, plus
+`SHA256SUMS`. An archive holds one folder with `bird`, `birdd`, the licenses
+and the docs. The builds are not notarized; files downloaded with `gh` or
+`curl` are not quarantined, so macOS runs them. There is no Linux build:
+birdd uses macOS-only APIs.
+
+`gh` must be signed in (step 2).
+
+```sh
+command -v gh && gh --version | head -1
+tag=$(gh release view --repo dajovel/birdd --json tagName --jq .tagName)
+case "$(uname -m)" in
+  arm64) platform=macos-arm64 ;;
+  x86_64) platform=macos-x86_64 ;;
+esac
+dl=$(mktemp -d)
+gh release download "$tag" --repo dajovel/birdd --dir "$dl" \
+  --pattern "birdd-${tag#v}-$platform.tar.gz" --pattern "birdd-${tag#v}-$platform.tar.gz.sha256"
+(cd "$dl" && shasum -a 256 -c "birdd-${tag#v}-$platform.tar.gz.sha256")
+tar -xzf "$dl/birdd-${tag#v}-$platform.tar.gz" -C "$dl"
+echo "$dl/birdd-${tag#v}-$platform"
+```
+
+Without `gh`, the same files are at
+`https://github.com/dajovel/birdd/releases/download/TAG/birdd-VERSION-PLATFORM.tar.gz`
+(and `.sha256`); `curl -fLO` them.
+
+**Verify**: `shasum` prints `birdd-VERSION-PLATFORM.tar.gz: OK`, and the last
+line is the extracted folder. `release not found` means nothing is published
+yet: use C. A checksum that does not match: stop and tell the user.
+
+Install from that folder with the copy-then-`mv` rule of step 5:
+
+```sh
+src="$dl/birdd-${tag#v}-$platform"
+mkdir -p "$HOME/.local/bin"
+for b in bird birdd; do
+  cp "$src/$b" "$HOME/.local/bin/$b.new" &&
+  chmod 755 "$HOME/.local/bin/$b.new" &&
+  mv -f "$HOME/.local/bin/$b.new" "$HOME/.local/bin/$b"
+done
+"$HOME/.local/bin/bird" help | head -1; echo "rc=$?"
+rm -rf "$dl"
+```
+
+**Verify**: prints `bird — headless agent panes` and `rc=0`. Continue at
+step 6. To update, run B again with the new release (then see "Update" about
+restarting the daemon).
+
+### C. Build from source
+
+Steps 1 to 6 below.
 
 ## 1. Prerequisites
 
@@ -43,8 +131,8 @@ command -v gh && gh --version | head -1
 
 ## 2. GitHub access
 
-The repository is private, so `gh` must be signed in to an account that can
-read it.
+`gh` clones the repository (and downloads releases for path B). The
+repository is public, but `gh` must still be signed in.
 
 ```sh
 gh auth status
@@ -58,7 +146,7 @@ credentials.
 gh repo view dajovel/birdd --json name,visibility
 ```
 
-**Verify**: prints `{"name":"birdd","visibility":"PRIVATE"}`. An error here
+**Verify**: prints `{"name":"birdd","visibility":"PUBLIC"}`. An error here
 means this account has no access; stop and tell the user.
 
 ## 3. Clone
@@ -324,6 +412,9 @@ change the user's Neovim config without asking.
 
 ## Update
 
+Homebrew (path A): `brew upgrade birdd`. A downloaded build (path B): run B
+again. From source (path C):
+
 ```sh
 cd "$HOME/src/birdd"
 git status --short            # must be empty; stop if the user has local changes
@@ -349,7 +440,8 @@ loads the new one, but it stops every running agent and starts them again
 bird daemon stop
 launchctl bootout "gui/$(id -u)/local.birdd" 2>/dev/null
 rm -f "$HOME/Library/LaunchAgents/local.birdd.plist"
-rm -f "$HOME/.local/bin/bird" "$HOME/.local/bin/birdd"
+rm -f "$HOME/.local/bin/bird" "$HOME/.local/bin/birdd"   # paths B and C
+brew uninstall birdd 2>/dev/null                           # path A
 ```
 
 `bird daemon stop` ends every running agent pane; ask first if any are live
@@ -369,6 +461,8 @@ rm -f "$HOME/.local/bin/bird" "$HOME/.local/bin/birdd"
 | `bird status` shows an `update:` line | The running birdd is older than the one on disk. `bird daemon restart` (ask first: agents restart). |
 | `bird notify on` refused, or `bird notify test` fails: secret file | `bird notify status` shows `secret`. Create it (step 8b) or `chmod 600` it. |
 | `bird notify test` fails: http 4xx | The URL or the secret is wrong; the webhook refused it. |
+| macOS says `bird` "cannot be opened because the developer cannot be verified" | The archive was downloaded with a browser, which quarantines it. Use `gh release download` or `curl` (path B), or, with the user's OK, `xattr -d com.apple.quarantine` on the two binaries. |
+| `gh release view` says `release not found` | No build is published yet. Build from source (path C). |
 | `command not found: bird` | `$HOME/.local/bin` is not on PATH (step 6). |
 | `cargo` not found right after installing Rust | `source "$HOME/.cargo/env"` or open a new shell. |
 | A pane looks stuck or wrong | `bird list`, then `bird read <name>`. Never send Escape to a pane unless the user asked for it. |

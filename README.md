@@ -6,7 +6,7 @@ Milestone 1 speaks protocol version 1 over one local Unix socket. There is no TC
 
 ## Install
 
-Build with `cargo build --release`. [INSTALL.md](INSTALL.md) has the full macOS (Apple Silicon) install, written for a coding agent to follow step by step: prerequisites, build, installing `bird` and `birdd` into `$HOME/.local/bin`, verification, an optional login item, updating, uninstalling, and troubleshooting.
+Homebrew: `brew install dajovel/tap/birdd`. Prebuilt macOS archives (arm64 and x86_64, with SHA-256 sums) are on the [Releases](https://github.com/dajovel/birdd/releases) page. From source: `cargo build --release`. [INSTALL.md](INSTALL.md) covers all three and has the full macOS (Apple Silicon) install, written for a coding agent to follow step by step: prerequisites, build, installing `bird` and `birdd` into `$HOME/.local/bin`, verification, an optional login item, updating, uninstalling, and troubleshooting.
 
 For AI tools, [llms.txt](llms.txt) is a short map of the repository: what Bird is and where INSTALL.md, AGENTS.md and the `bird` command docs are.
 

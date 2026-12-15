@@ -1,0 +1,142 @@
+# Build bird and birdd for macOS and attach them to a GitHub Release.
+#
+# - A pushed tag vX.Y.Z (matching Cargo.toml) builds, tests, packages and publishes
+#   the release with the archives, their .sha256 files, SHA256SUMS and the rendered
+#   Homebrew formula (birdd.rb).
+# - A manual run (workflow_dispatch) or a pull request that changes this file or
+#   packaging/ does the same build and keeps the files as a workflow artifact only.
+#   Nothing is published.
+#
+# Linux is not built: birdd uses Darwin-only APIs (proc_pidinfo, getpeereid,
+# _CS_DARWIN_USER_TEMP_DIR).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "packaging/**"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            target: aarch64-apple-darwin
+          - platform: macos-x86_64
+            target: x86_64-apple-darwin
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          cargo_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            if [ "$version" != "$cargo_version" ]; then
+              echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $cargo_version"
+              exit 1
+            fi
+          else
+            version="$cargo_version-dev.${GITHUB_SHA::7}"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Version: $version"
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+          cargo --version
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin bird --bin birdd
+
+      - name: Test
+        if: matrix.platform == 'macos-arm64'
+        run: cargo test --locked
+
+      - name: Smoke test
+        if: matrix.platform == 'macos-arm64'
+        run: |
+          target/${{ matrix.target }}/release/bird help > help.txt
+          grep -q "headless agent panes" help.txt
+
+      - name: Package
+        run: packaging/package.sh "${{ steps.version.outputs.version }}" ${{ matrix.platform }} target/${{ matrix.target }}/release dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: birdd-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  assemble:
+    name: Checksums and formula
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: birdd-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify, checksums, formula
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          cd dist
+          sha256sum -c ./*.sha256
+          cat ./*.sha256 > SHA256SUMS
+          cd ..
+          packaging/homebrew/render-formula.sh "$VERSION" dist > dist/birdd.rb
+          ruby -c dist/birdd.rb
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: [build, assemble]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "birdd $VERSION" \
+            --generate-notes

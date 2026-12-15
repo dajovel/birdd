@@ -1,10 +1,10 @@
 # birdd
 
-> Bird is a headless supervisor for named agent panes on one Mac (Apple Silicon). The daemon `birdd` owns each pane's PTY and an in-memory screen; the `bird` CLI lists panes, reads their screens, sends prompts, keys and answers, and stops them, over one local Unix socket (mode 0600, same user only; no network). It is written in Rust and is off until `bird enable`. Typing `birdd` in a terminal opens a full-screen app over the same socket.
+> Bird is a headless supervisor for named agent panes on one Mac (macOS only; Apple Silicon or Intel). The daemon `birdd` owns each pane's PTY and an in-memory screen; the `bird` CLI lists panes, reads their screens, sends prompts, keys and answers, and stops them, over one local Unix socket (mode 0600, same user only; no network). It is written in Rust and is off until `bird enable`. Typing `birdd` in a terminal opens a full-screen app over the same socket.
 
 Start here, in this order:
 
-- [INSTALL.md](INSTALL.md): step-by-step install for a coding agent: prerequisites, build, install `bird` and `birdd` into `$HOME/.local/bin` (copy, then `mv`; never overwrite in place), enable, verify, update, uninstall, troubleshooting.
+- [INSTALL.md](INSTALL.md): step-by-step install for a coding agent, three ways: Homebrew (`brew install dajovel/tap/birdd`), a downloaded build from [GitHub Releases](https://github.com/dajovel/birdd/releases) (`birdd-VERSION-macos-arm64.tar.gz` or `-macos-x86_64`, each with a `.sha256`), or build from source. Then install `bird` and `birdd` into `$HOME/.local/bin` (copy, then `mv`; never overwrite in place), enable, verify, update, uninstall, troubleshooting.
 - [README.md](README.md): what Bird is, every command, the birdd app, pane lifecycle, runtime directory, environment.
 - [AGENTS.md](AGENTS.md): the agent guide and the rules for driving panes, including "For bots" (one-shot shell calls) and "Inbox".
 
@@ -13,6 +13,11 @@ Start here, in this order:
 - [Command list](README.md#commands): every `bird` command and its arguments.
 - [Agent guide](AGENTS.md): how an agent uses `bird` safely; `bird help --agent` prints the same text, and [docs/agent-guide.md](docs/agent-guide.md) points to it.
 - `bird help --json`: every command, from the same table the CLI runs on, for programs.
+
+## Packaging
+
+- [.github/workflows/release.yml](.github/workflows/release.yml): builds the macOS archives; a `v*` tag publishes them to a GitHub Release.
+- [packaging/homebrew/birdd.rb](packaging/homebrew/birdd.rb): the Homebrew formula for the tap `dajovel/homebrew-tap`.
 
 ## Optional
 
