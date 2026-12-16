@@ -11,6 +11,7 @@ const USAGE: &str = "\
 usage: birdd            in a terminal: open the app; otherwise start the daemon
        birdd --daemon   start the daemon (always)
        birdd --tui      open the app (needs a terminal)
+       birdd --version, -V  print the version
        birdd --help     this text";
 
 fn daemon() -> ! {
@@ -28,6 +29,7 @@ fn main() {
         [] | ["--daemon"] => daemon(),
         ["--tui"] => std::process::exit(bird::tui::run_main()),
         ["--help"] | ["-h"] => println!("{USAGE}"),
+        ["--version"] | ["-V"] => println!("birdd {}", env!("CARGO_PKG_VERSION")),
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2);
