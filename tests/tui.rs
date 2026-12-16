@@ -24,7 +24,7 @@ impl Env {
     pub fn new(enabled: bool) -> Self {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() % 1_000_000_000;
-        let base = std::env::temp_dir().join(format!("bt-{nanos}-{n}"));
+        let base = std::env::temp_dir().join(format!("bt-{nanos}-{}-{n}", std::process::id()));
         for sub in ["rt", "cfg/bird", "data", "home", "work"] {
             fs::create_dir_all(base.join(sub)).unwrap();
         }
