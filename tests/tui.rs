@@ -197,6 +197,25 @@ impl Term {
         false
     }
 
+    pub fn wait_pane_focused(&mut self, name: &str, secs: u64) -> bool {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            for (r, line) in self.vt.screen_lines().iter().enumerate() {
+                if !line.starts_with("╭─ ") {
+                    continue;
+                }
+                if let Some(i) = line.find(&format!(" {name} ")) {
+                    let c = line[..i].chars().count() + 1;
+                    if self.vt.cell(r, c).bold {
+                        return true;
+                    }
+                }
+            }
+            self.pump(50);
+        }
+        false
+    }
+
     /// Wait until the daemon status has this colour (any shape).
     pub fn wait_daemon(&mut self, color: bird::vt::Color, secs: u64) -> bool {
         let end = Instant::now() + Duration::from_secs(secs);
@@ -1553,7 +1572,7 @@ fn custom_leader_drives_the_split_view_and_shows_in_every_hint() {
     assert!(!t.vt.screen_lines()[0].contains("zoom"), "{}", t.screen());
     // Ctrl-b ←: focus a1. Ctrl-] is an ordinary key there now; Ctrl-b Ctrl-b sends one Ctrl-b.
     t.send(b"\x02\x1b[D");
-    t.pump(300);
+    assert!(t.wait_pane_focused("a1", 3), "{}", t.screen());
     t.send(b"\x1dX\x02\x02Y");
     let end = Instant::now() + Duration::from_secs(5);
     while !read_of(&env, "a1").contains("^]X^BY") && Instant::now() < end {
