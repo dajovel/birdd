@@ -363,13 +363,21 @@ fn every_launcher_still_starts_the_daemon() {
             .filter(|line| line.contains("birdd"))
             .collect::<Vec<_>>()
             .join("\n");
+        let process_detail = processes
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .filter_map(|pid| Command::new("/usr/sbin/lsof").args(["-nP", "-p", pid]).output().ok())
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
         panic!(
-            "daemon error: {}; lock: {:?}; path: {}; child exit: {:?}; processes: {}; screen: {}",
+            "daemon error: {}; lock: {:?}; path: {}; child exit: {:?}; processes: {}; open files: {}; screen: {}",
             fs::read_to_string(env.base.join("rt/birdd.err")).unwrap_or_default(),
             fs::read_to_string(env.base.join("rt/birdd.lock")).unwrap_or_default(),
             env.socket().display(),
             t.exited,
             processes,
+            process_detail,
             t.screen()
         );
     }
