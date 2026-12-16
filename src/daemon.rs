@@ -500,7 +500,7 @@ pub fn run() -> Result<(), BirdError> {
         }
     };
     let _ = fs::remove_file(&socket);
-    daemonize();
+    daemonize(&runtime_dir);
     let _ = fs::remove_file(runtime_dir.join(runtime::ERR_NAME));
     let _ = writeln!(lock, "{}", std::process::id());
     let log = match Logger::open(&runtime_dir.join(runtime::LOG_NAME)) {
@@ -552,29 +552,24 @@ fn startup_error(runtime_dir: &Path, message: &str) -> ! {
     std::process::exit(1);
 }
 
-fn daemonize() {
+fn daemonize(runtime_dir: &Path) {
     unsafe {
         let pid = libc::fork();
         if pid < 0 {
-            let message = b"birdd: daemon fork failed\n";
-            libc::write(2, message.as_ptr() as *const libc::c_void, message.len());
-            libc::_exit(1);
+            daemonize_failure(runtime_dir, "first fork");
         }
         if pid > 0 {
             libc::_exit(0);
         }
         if libc::setsid() < 0 {
-            let message = b"birdd: daemon setsid failed\n";
-            libc::write(2, message.as_ptr() as *const libc::c_void, message.len());
-            libc::_exit(1);
+            daemonize_failure(runtime_dir, "setsid");
         }
         let pid = libc::fork();
         if pid != 0 {
             if pid < 0 {
-                let message = b"birdd: daemon second fork failed\n";
-                libc::write(2, message.as_ptr() as *const libc::c_void, message.len());
+                daemonize_failure(runtime_dir, "second fork");
             }
-            libc::_exit(if pid < 0 { 1 } else { 0 });
+            libc::_exit(0);
         }
         libc::umask(0o077);
         libc::chdir(c"/".as_ptr());
@@ -590,6 +585,12 @@ fn daemonize() {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
     }
+}
+
+fn daemonize_failure(runtime_dir: &Path, operation: &str) -> ! {
+    let message = format!("daemon {operation} failed: {}", std::io::Error::last_os_error());
+    let _ = fs::write(runtime_dir.join(runtime::ERR_NAME), message);
+    unsafe { libc::_exit(1) }
 }
 
 fn bind_socket(path: &Path) -> Result<UnixListener, BirdError> {
