@@ -339,8 +339,9 @@ fn every_launcher_still_starts_the_daemon() {
     if !started {
         t.pump(100);
         panic!(
-            "daemon error: {}; screen: {}",
+            "daemon error: {}; child exit: {:?}; screen: {}",
             fs::read_to_string(env.base.join("rt/birdd.err")).unwrap_or_default(),
+            t.exited,
             t.screen()
         );
     }
