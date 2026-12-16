@@ -338,12 +338,19 @@ fn every_launcher_still_starts_the_daemon() {
     let started = wait_path(&env.socket(), 5);
     if !started {
         t.pump(100);
+        let ps = Command::new("/bin/ps").args(["-axo", "pid,ppid,command"]).output().unwrap();
+        let processes = String::from_utf8_lossy(&ps.stdout)
+            .lines()
+            .filter(|line| line.contains("birdd"))
+            .collect::<Vec<_>>()
+            .join("\n");
         panic!(
-            "daemon error: {}; lock: {:?}; path: {}; child exit: {:?}; screen: {}",
+            "daemon error: {}; lock: {:?}; path: {}; child exit: {:?}; processes: {}; screen: {}",
             fs::read_to_string(env.base.join("rt/birdd.err")).unwrap_or_default(),
             fs::read_to_string(env.base.join("rt/birdd.lock")).unwrap_or_default(),
             env.socket().display(),
             t.exited,
+            processes,
             t.screen()
         );
     }
