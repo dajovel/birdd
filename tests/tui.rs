@@ -335,12 +335,15 @@ fn every_launcher_still_starts_the_daemon() {
     // --daemon in a terminal: the daemon.
     let env = Env::new(true);
     let mut t = Term::spawn(&env, &[BIRDD, "--daemon"]);
-    assert!(
-        wait_path(&env.socket(), 5),
-        "daemon error: {}; screen: {}",
-        fs::read_to_string(env.base.join("rt/birdd.err")).unwrap_or_default(),
-        t.screen()
-    );
+    let started = wait_path(&env.socket(), 5);
+    if !started {
+        t.pump(100);
+        panic!(
+            "daemon error: {}; screen: {}",
+            fs::read_to_string(env.base.join("rt/birdd.err")).unwrap_or_default(),
+            t.screen()
+        );
+    }
     t.pump(100);
     assert!(!t.screen().contains("Agents"));
 
