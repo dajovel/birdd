@@ -556,16 +556,24 @@ fn daemonize() {
     unsafe {
         let pid = libc::fork();
         if pid < 0 {
+            let message = b"birdd: daemon fork failed\n";
+            libc::write(2, message.as_ptr() as *const libc::c_void, message.len());
             libc::_exit(1);
         }
         if pid > 0 {
             libc::_exit(0);
         }
         if libc::setsid() < 0 {
+            let message = b"birdd: daemon setsid failed\n";
+            libc::write(2, message.as_ptr() as *const libc::c_void, message.len());
             libc::_exit(1);
         }
         let pid = libc::fork();
         if pid != 0 {
+            if pid < 0 {
+                let message = b"birdd: daemon second fork failed\n";
+                libc::write(2, message.as_ptr() as *const libc::c_void, message.len());
+            }
             libc::_exit(if pid < 0 { 1 } else { 0 });
         }
         libc::umask(0o077);
