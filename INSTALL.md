@@ -55,7 +55,7 @@ run `gh auth login` themselves (it is interactive); do not handle their
 credentials.
 
 ```sh
-gh repo view dajovel/birdd --json name,visibility
+gh repo view OWNER/REPOSITORY --json name,visibility
 ```
 
 **Verify**: prints `{"name":"birdd","visibility":"PRIVATE"}`. An error here
@@ -65,7 +65,7 @@ means this account has no access; stop and tell the user.
 
 ```sh
 mkdir -p "$HOME/src"
-gh repo clone dajovel/birdd "$HOME/src/birdd"
+gh repo clone OWNER/REPOSITORY "$HOME/src/birdd"
 cd "$HOME/src/birdd"
 ```
 

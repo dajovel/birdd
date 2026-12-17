@@ -626,3 +626,11 @@ The flags live in the same `config.json` as `enabled`, and `bird enable` and `bi
 - Never send Escape (`bird keys NAME Esc`) unless the user clearly asked for that key.
 - Do not put secrets, tokens, or prompt text into log-facing arguments, and do not ask Bird to log screen dumps. Bird does not log send or prompt payloads.
 - Do not add a git remote, push, or edit the Neovim config unless the user asked.
+
+## Versioning
+
+- Every pull request that will be merged bumps the minor version by one (1.1.0 → 1.2.0 → 1.3.0 and so on). The `[package]` version in `Cargo.toml` is the single source of truth. Update the `bird` package version in `Cargo.lock` to match, by text edit if Cargo is unavailable.
+- In the same PR, add an entry at the top of `CHANGELOG.md` headed `## X.Y (YYYY-MM-DD)` with one or two plain-language sentences about what changed.
+- After each merge, tag the merge commit on `main` as `vX.Y.0` and publish a GitHub Release titled `X.Y` using that changelog entry as the release notes. The owner has approved tagging and publishing every merge, so do both without asking.
+- Use three parts in `Cargo.toml` and tags (`1.1.0`, `v1.1.0`). Text for people may say `1.1`.
+- Never include names, usernames or personal paths in shipped files, the changelog or release notes.

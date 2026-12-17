@@ -23,6 +23,10 @@ struct Outcome {
 
 pub fn entry() -> i32 {
     let args: Vec<String> = env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
+        println!("bird {}", env!("CARGO_PKG_VERSION"));
+        return 0;
+    }
     if leading_command(&args) == Some("hook") {
         crate::hook::ingest(&hook_args(&args));
         return 0;
@@ -2557,6 +2561,7 @@ Bird is off until `bird enable`.
   bird tui                            (alias: ui; bare birdd in a terminal opens it too)
   bird help [<command>] [--json]
   bird help --agent
+  bird --version | -V
 
 For bots (one-shot calls, compact JSON; see AGENTS.md \"For bots\"):
   bird agents --json
