@@ -637,7 +637,9 @@ mod tests {
             let line = line.trim_start();
             if let Some(rest) = line.strip_prefix("bird ") {
                 if let Some(word) = rest.split_whitespace().next() {
-                    if word.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
+                    if word.starts_with(|c: char| c.is_ascii_lowercase())
+                        && word.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+                    {
                         listed.insert(word.to_string());
                     }
                 }
