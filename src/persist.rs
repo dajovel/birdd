@@ -1,4 +1,5 @@
-//! Remembered panes. This file does not store a screen or a live process.
+//! Remembered panes. This file does not store a screen, a live process,
+//! or the pane's environment.
 //!
 //! Each record keeps the pane's stable id, its launch argv and cwd, the
 //! agent's session id, and its status marks. A daemon start loads them and

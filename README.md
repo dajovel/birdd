@@ -138,7 +138,7 @@ This is the stable surface for any client (the Neovim float is one). Every call 
 - **Daemon restart.** `bird daemon restart` (`daemon.restart`) stops birdd and its panes, starts the birdd binary on disk, and brings back every pane that was live, with its name, id, cwd, and argv, resuming the agent's conversation where a session id is known. Exited panes stay exited. Against an older birdd without `daemon.restart`, the CLI reads each live pane's argv, cwd, and session id first and starts them on the new daemon itself (ids are new then).
 - **Outdated daemon.** `bird status` and `bird daemon status` say when the birdd on disk is newer than the running daemon (`"daemon_outdated": true`). Bird never restarts itself; run `bird daemon restart`.
 - **Settings.** `bird config show_last_screen on|off` (default on) says whether clients show an exited agent's last screen in its preview. `bird config --json` lists every setting. Over the socket: `config.get` returns the same object, and `config.set {"key": "show_last_screen", "value": false}` changes `sounds`, `notifications`, or `show_last_screen` and returns them all.
-- `pane.spawn` also takes `"resume_session"`: start `argv` on that agent session.
+- `pane.spawn` also takes `"resume_session"` (start `argv` on that agent session) and `"env"` (an object of variables from the client). Omitting `env`, as an older client does, uses the daemon's own environment. `pane.restart` and `pane.resume` take the same `"env"`.
 - Pane fields for clients: `id`, `agent` (`claude`, `codex`, `grok`, or null), `resumable` (resume would reopen a conversation), `restartable` (a launch argv is stored), `resumed` (this run is a resume), `exit_code`, and `screen_kept` (false for a pane from an earlier daemon). `pane.get` adds `argv` (launch), `run_argv` (running), and `launch_cwd`.
 
 Named keys: `Enter`, `Tab`, `Esc`, `C-c`, `C-d`, `C-z`, `Up`, `Down`, `Left`, `Right`, `BSpace`.
@@ -153,7 +153,7 @@ The daemon, not the client, holds the PTYs and the screen. A new `bird list` or 
 
 A daemon exit does not hand the PTYs off. The kernel signals the pane sessions when the master side closes, and the in-memory screen is gone. `bird daemon status` says this when the daemon is stopped. Only `bird daemon restart` starts panes again, and only the ones that were live when it ran.
 
-A state file remembers each pane's name, id, launch argv and cwd, completion marks, and the last hook session id and cwd. It does not store the screen or a live process. The launch argv is stored as given to `bird run`, so keep secrets out of it. The path is `$XDG_DATA_HOME/bird/state.json`, or `~/.local/share/bird/state.json` when `XDG_DATA_HOME` is unset. The directory is mode `0700` and the file is mode `0600`. After a restart those names show as lifecycle `exited` with pid 0. A new process can reuse a remembered name only when its pid and start time match.
+A state file remembers each pane's name, id, launch argv and cwd, completion marks, and the last hook session id and cwd. It does not store the screen, a live process, or the pane's environment. The launch argv is stored as given to `bird run`, so keep secrets out of it. The path is `$XDG_DATA_HOME/bird/state.json`, or `~/.local/share/bird/state.json` when `XDG_DATA_HOME` is unset. The directory is mode `0700` and the file is mode `0600`. After a restart those names show as lifecycle `exited` with pid 0. A new process can reuse a remembered name only when its pid and start time match.
 
 `bird remove` drops a pane from the list (`--stop` stops a live one first). Exited panes stay until removed.
 
@@ -161,7 +161,13 @@ A state file remembers each pane's name, id, launch argv and cwd, completion mar
 
 ## Environment
 
-Pane processes are started from an argv list. Bird does not pass the command through a shell. The child environment is an allowlist (`HOME`, `USER`, `LOGNAME`, `PATH`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`, `LC_MESSAGES`, `TMPDIR`, `TZ`) plus `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=bird`, `BIRD_INSTANCE_ID`, `BIRD_SOCKET`, and `BIRD_PANE` (the pane's stable id, for `bird rename --self`). Host terminal identifiers are not copied.
+Pane processes are started from an argv list. Bird does not pass the command through a shell.
+
+A pane inherits the environment of the `bird` process that started it (`bird run`, `bird new`, `bird restart`, `bird resume`, and those same commands from the app). That is the environment of the terminal you ran `bird` in, so API keys, proxy and CA settings, `XDG_*`, `SSH_AUTH_SOCK`, and anything else you exported are kept. This still holds when `birdd` was started earlier by launchd or left running from another shell: the client sends its environment with the launch request. An older client that leaves `env` out gets the daemon's own environment instead. `bird daemon restart` brings live panes back with the new daemon's environment, which is the environment of the `bird` that ran the restart, because that environment is not saved.
+
+Host terminal and multiplexer identifiers are removed so the pane's PTY is not mistaken for the terminal Bird is running in: `TERM`, `COLORTERM`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`, `TMUX`, `TMUX_PANE`, `STY`, `WT_SESSION`, `TERMINAL_EMULATOR`, `LC_TERMINAL`, `LC_TERMINAL_VERSION`, and names starting with `GHOSTTY_`, `KITTY_`, `ITERM_`, `VSCODE_`, `WEZTERM_`, `ALACRITTY_`, `KONSOLE_`, or `BIRD_`. Bird then sets `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=bird`, `BIRD_INSTANCE_ID`, `BIRD_SOCKET`, and `BIRD_PANE` (the pane's stable id, for `bird rename --self`). If `PATH` is missing it becomes `/usr/bin:/bin:/usr/sbin:/sbin`.
+
+Environment values are not written to the state file, the daemon log, the inbox, or a webhook.
 
 The default screen is 120 columns by 40 rows. Scrollback keeps 2,000 rows or about 3 MiB per pane, whichever is reached first.
 

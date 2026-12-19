@@ -4,6 +4,7 @@
 //! `ioctl`, `dup2`, `close`, `chdir`, `execve`, `write`, `_exit`.
 
 use crate::error::{code, BirdError};
+use serde_json::{json, Value};
 use std::ffi::CString;
 use std::fs;
 use std::io;
@@ -18,18 +19,36 @@ pub const DEFAULT_COLS: u16 = 120;
 pub const DEFAULT_ROWS: u16 = 40;
 pub const KILL_STEP: Duration = Duration::from_millis(250);
 
-const ALLOWED_ENV: &[&str] = &[
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "PATH",
-    "SHELL",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "LC_MESSAGES",
-    "TMPDIR",
-    "TZ",
+const FALLBACK_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// Exact names copied from a host terminal or multiplexer. A pane gets Bird's
+/// own values for these instead.
+const HOST_EXACT: &[&str] = &[
+    "TERM",
+    "COLORTERM",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+    "TMUX",
+    "TMUX_PANE",
+    "STY",
+    "WT_SESSION",
+    "TERMINAL_EMULATOR",
+    "LC_TERMINAL",
+    "LC_TERMINAL_VERSION",
+];
+
+/// Prefixes of host-terminal and previous-Bird variables. `BIRD_*` is included
+/// so a stale socket or pane id from an outer Bird cannot leak into the child;
+/// the daemon sets `BIRD_INSTANCE_ID`, `BIRD_SOCKET`, and `BIRD_PANE` itself.
+const HOST_PREFIXES: &[&str] = &[
+    "GHOSTTY_",
+    "KITTY_",
+    "ITERM_",
+    "VSCODE_",
+    "WEZTERM_",
+    "ALACRITTY_",
+    "KONSOLE_",
+    "BIRD_",
 ];
 
 pub struct Pty {
@@ -37,31 +56,153 @@ pub struct Pty {
     pub master: OwnedFd,
 }
 
-/// Build a cleaned environment for a pane. Host terminal identifiers are not
-/// copied. `parent` is a list of `KEY=VALUE` pairs the daemon itself inherited.
+/// True for a variable that names the host terminal, a multiplexer, or a
+/// previous Bird. Those are not copied into a pane.
+pub fn host_terminal_key(key: &str) -> bool {
+    HOST_EXACT.contains(&key) || HOST_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+}
+
+fn valid_env_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    match chars.next() {
+        Some(c) if c == '_' || c.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+fn put_pair(out: &mut Vec<(String, String)>, key: &str, value: &str) {
+    if let Some((_, existing)) = out.iter_mut().find(|(k, _)| k == key) {
+        *existing = value.to_string();
+    } else {
+        out.push((key.to_string(), value.to_string()));
+    }
+}
+
+/// Build a pane environment from `parent` (`KEY`, `VALUE` pairs).
+///
+/// Every variable is kept except host-terminal identifiers and stale `BIRD_*`
+/// names. `TERM`, `COLORTERM`, and `TERM_PROGRAM` are then set to Bird's
+/// values, along with `BIRD_INSTANCE_ID` and `BIRD_SOCKET`. `PATH` is filled
+/// in only when the parent had none. Callers add `BIRD_PANE`.
 pub fn build_child_env(
     parent: &[(&str, &str)],
     instance_id: &str,
     socket: &str,
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for key in ALLOWED_ENV {
-        if let Some((_, value)) = parent.iter().find(|(k, _)| *k == *key) {
-            out.push(((*key).to_string(), (*value).to_string()));
+    for (key, value) in parent {
+        if !valid_env_key(key) || host_terminal_key(key) || value.contains('\0') {
+            continue;
         }
+        put_pair(&mut out, key, value);
     }
     if !out.iter().any(|(k, _)| k == "PATH") {
-        out.push((
-            "PATH".to_string(),
-            "/usr/bin:/bin:/usr/sbin:/sbin".to_string(),
-        ));
+        out.push(("PATH".to_string(), FALLBACK_PATH.to_string()));
     }
-    out.push(("TERM".to_string(), "xterm-256color".to_string()));
-    out.push(("COLORTERM".to_string(), "truecolor".to_string()));
-    out.push(("TERM_PROGRAM".to_string(), "bird".to_string()));
-    out.push(("BIRD_INSTANCE_ID".to_string(), instance_id.to_string()));
-    out.push(("BIRD_SOCKET".to_string(), socket.to_string()));
+    put_pair(&mut out, "TERM", "xterm-256color");
+    put_pair(&mut out, "COLORTERM", "truecolor");
+    put_pair(&mut out, "TERM_PROGRAM", "bird");
+    put_pair(&mut out, "BIRD_INSTANCE_ID", instance_id);
+    put_pair(&mut out, "BIRD_SOCKET", socket);
     out
+}
+
+/// How reluctantly a forwarded variable is dropped when the socket request
+/// would otherwise exceed `max_bytes`. Identity and `PATH` are kept until
+/// the request is given up; API keys, proxies, and CA settings go next.
+fn forward_rank(key: &str) -> u8 {
+    if matches!(key, "PATH" | "HOME" | "USER" | "LOGNAME" | "SHELL") {
+        2
+    } else if key.ends_with("_API_KEY")
+        || key.ends_with("_PROXY")
+        || key.contains("CERT")
+        || key.starts_with("XDG_")
+        || key == "SSH_AUTH_SOCK"
+    {
+        1
+    } else {
+        0
+    }
+}
+
+fn request_len(method: &str, params: &Value) -> Option<usize> {
+    let request = json!({"id": 1, "method": method, "params": params});
+    let bytes = serde_json::to_vec(&request).ok()?;
+    Some(bytes.len() + 1)
+}
+
+fn env_object(pairs: &[(String, String)]) -> Value {
+    let mut map = serde_json::Map::new();
+    for (key, value) in pairs {
+        map.insert(key.clone(), Value::String(value.clone()));
+    }
+    Value::Object(map)
+}
+
+fn drop_largest(pairs: &mut Vec<(String, String)>, rank: u8) -> bool {
+    let mut best: Option<(usize, usize)> = None;
+    for (index, (key, value)) in pairs.iter().enumerate() {
+        if forward_rank(key) != rank {
+            continue;
+        }
+        let len = value.len();
+        if best.map(|(_, n)| len > n).unwrap_or(true) {
+            best = Some((index, len));
+        }
+    }
+    match best {
+        Some((index, _)) => {
+            pairs.remove(index);
+            true
+        }
+        None => false,
+    }
+}
+
+/// `params` plus an `env` object: the caller's environment with host-terminal
+/// identifiers removed. The daemon applies Bird's own `TERM` and `BIRD_*`
+/// values, so those are not sent.
+///
+/// The encoded `{"id":1,"method","params"}` line, including the newline, stays
+/// within `max_bytes`. Oversized ordinary variables are dropped first. API
+/// keys, proxies, CA settings, and `XDG_*` are dropped only when the request
+/// still does not fit. `PATH`, `HOME`, `USER`, `LOGNAME`, and `SHELL` are not
+/// dropped; if they alone cannot fit, `env` is left off so the spawn still
+/// works and the daemon uses its own environment.
+pub fn forward_env(
+    pairs: Vec<(String, String)>,
+    method: &str,
+    mut params: Value,
+    max_bytes: usize,
+) -> Value {
+    if !params.is_object() {
+        return params;
+    }
+    let mut kept: Vec<(String, String)> = Vec::new();
+    for (key, value) in pairs {
+        if !valid_env_key(&key) || host_terminal_key(&key) || value.contains('\0') {
+            continue;
+        }
+        put_pair(&mut kept, &key, &value);
+    }
+    let fits = |params: &Value, kept: &[(String, String)]| -> bool {
+        let mut trial = params.clone();
+        trial["env"] = env_object(kept);
+        request_len(method, &trial).unwrap_or(usize::MAX) <= max_bytes
+    };
+    if !fits(&params, &kept) {
+        while !fits(&params, &kept) && drop_largest(&mut kept, 0) {}
+    }
+    if !fits(&params, &kept) {
+        while !fits(&params, &kept) && drop_largest(&mut kept, 1) {}
+    }
+    if fits(&params, &kept) {
+        params["env"] = env_object(&kept);
+    } else if let Some(obj) = params.as_object_mut() {
+        obj.remove("env");
+    }
+    params
 }
 
 pub fn parent_env_pairs() -> Vec<(String, String)> {
@@ -469,42 +610,159 @@ pub fn write_master(fd: RawFd, mut buf: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    fn value<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
     #[test]
-    fn child_env_strips_host_terminal_ids() {
+    fn child_env_keeps_user_variables_and_strips_host_terminals() {
         let parent = [
             ("HOME", "/tmp/home"),
             ("PATH", "/bin"),
+            ("USER", "tester"),
+            ("XAI_API_KEY", "bird-env-secret-7c2e9a"),
+            ("GROK_API_KEY", "grok-test-key"),
+            ("ANTHROPIC_API_KEY", "anthropic-test-key"),
+            ("OPENAI_API_KEY", "openai-test-key"),
+            ("HTTPS_PROXY", "http://proxy.example:8443"),
+            ("HTTP_PROXY", "http://proxy.example:8443"),
+            ("NO_PROXY", "localhost"),
+            ("NODE_EXTRA_CA_CERTS", "/tmp/ca.pem"),
+            ("SSL_CERT_FILE", "/tmp/ca.pem"),
+            ("SSH_AUTH_SOCK", "/tmp/ssh.sock"),
+            ("XDG_CONFIG_HOME", "/tmp/xdg"),
+            ("CUSTOM_VAR", "kept"),
             ("ITERM_SESSION_ID", "secret-session"),
             ("WEZTERM_PANE", "1"),
             ("TMUX", "on"),
             ("TMUX_PANE", "%1"),
-            ("STY", "1"),
+            ("STY", "screen-session"),
             ("TERM", "ghostty"),
             ("TERM_PROGRAM", "ghostty"),
+            ("TERM_PROGRAM_VERSION", "host-ver"),
             ("COLORTERM", "nope"),
-            ("GHOSTTY_RESOURCES_DIR", "/tmp/g"),
-            ("KITTY_WINDOW_ID", "9"),
+            ("GHOSTTY_RESOURCES_DIR", "ghostty-host-marker"),
+            ("KITTY_WINDOW_ID", "kitty-host"),
+            ("VSCODE_PID", "vscode-host"),
+            ("WT_SESSION", "wt-host"),
+            ("ALACRITTY_LOG", "alacritty-host"),
+            ("KONSOLE_VERSION", "konsole-host"),
+            ("TERMINAL_EMULATOR", "term-emu-host"),
+            ("LC_TERMINAL", "lc-term-host"),
+            ("LC_TERMINAL_VERSION", "lc-term-ver"),
+            ("BIRD_OLD", "stale-bird-value"),
+            ("BIRD_SOCKET", "stale-bird-socket"),
+            ("BIRD_PANE", "stale-pane"),
+            ("BIRD_INSTANCE_ID", "stale-instance"),
+            ("bad key", "nope"),
+            ("1START", "nope"),
         ];
         let env = build_child_env(&parent, "abc", "/tmp/bird.sock");
+        assert_eq!(value(&env, "HOME"), Some("/tmp/home"));
+        assert_eq!(value(&env, "PATH"), Some("/bin"));
+        assert_eq!(value(&env, "USER"), Some("tester"));
+        assert_eq!(value(&env, "XAI_API_KEY"), Some("bird-env-secret-7c2e9a"));
+        assert_eq!(value(&env, "GROK_API_KEY"), Some("grok-test-key"));
+        assert_eq!(value(&env, "ANTHROPIC_API_KEY"), Some("anthropic-test-key"));
+        assert_eq!(value(&env, "OPENAI_API_KEY"), Some("openai-test-key"));
+        assert_eq!(value(&env, "HTTPS_PROXY"), Some("http://proxy.example:8443"));
+        assert_eq!(value(&env, "HTTP_PROXY"), Some("http://proxy.example:8443"));
+        assert_eq!(value(&env, "NO_PROXY"), Some("localhost"));
+        assert_eq!(value(&env, "NODE_EXTRA_CA_CERTS"), Some("/tmp/ca.pem"));
+        assert_eq!(value(&env, "SSL_CERT_FILE"), Some("/tmp/ca.pem"));
+        assert_eq!(value(&env, "SSH_AUTH_SOCK"), Some("/tmp/ssh.sock"));
+        assert_eq!(value(&env, "XDG_CONFIG_HOME"), Some("/tmp/xdg"));
+        assert_eq!(value(&env, "CUSTOM_VAR"), Some("kept"));
+        assert_eq!(value(&env, "TERM"), Some("xterm-256color"));
+        assert_eq!(value(&env, "COLORTERM"), Some("truecolor"));
+        assert_eq!(value(&env, "TERM_PROGRAM"), Some("bird"));
+        assert_eq!(value(&env, "BIRD_INSTANCE_ID"), Some("abc"));
+        assert_eq!(value(&env, "BIRD_SOCKET"), Some("/tmp/bird.sock"));
         let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
-        assert!(keys.contains(&"HOME"));
-        assert!(keys.contains(&"PATH"));
-        assert!(!keys.iter().any(|k| k.contains("ITERM") || k.contains("WEZ") || k.contains("TMUX")));
-        assert_eq!(
-            env.iter().find(|(k, _)| k == "TERM").map(|(_, v)| v.as_str()),
-            Some("xterm-256color")
-        );
-        assert_eq!(
-            env.iter().find(|(k, _)| k == "TERM_PROGRAM").map(|(_, v)| v.as_str()),
-            Some("bird")
-        );
-        assert_eq!(
-            env.iter().find(|(k, _)| k == "COLORTERM").map(|(_, v)| v.as_str()),
-            Some("truecolor")
-        );
-        assert!(env.iter().any(|(k, v)| k == "BIRD_INSTANCE_ID" && v == "abc"));
-        assert!(env.iter().any(|(k, v)| k == "BIRD_SOCKET" && v == "/tmp/bird.sock"));
-        assert!(!env.iter().any(|(_, v)| v.contains("secret-session")));
+        for banned in [
+            "ITERM_SESSION_ID",
+            "WEZTERM_PANE",
+            "TMUX",
+            "TMUX_PANE",
+            "STY",
+            "TERM_PROGRAM_VERSION",
+            "GHOSTTY_RESOURCES_DIR",
+            "KITTY_WINDOW_ID",
+            "VSCODE_PID",
+            "WT_SESSION",
+            "ALACRITTY_LOG",
+            "KONSOLE_VERSION",
+            "TERMINAL_EMULATOR",
+            "LC_TERMINAL",
+            "LC_TERMINAL_VERSION",
+            "BIRD_OLD",
+            "BIRD_PANE",
+            "bad key",
+            "1START",
+        ] {
+            assert!(!keys.contains(&banned), "{banned} was copied");
+        }
+        for marker in [
+            "secret-session",
+            "ghostty-host-marker",
+            "stale-bird-value",
+            "stale-bird-socket",
+            "stale-pane",
+            "stale-instance",
+            "kitty-host",
+            "vscode-host",
+        ] {
+            assert!(!env.iter().any(|(_, v)| v.contains(marker)), "{marker} survived");
+        }
+    }
+
+    #[test]
+    fn child_env_fills_path_when_the_parent_has_none() {
+        let env = build_child_env(&[], "abc", "/tmp/bird.sock");
+        assert_eq!(value(&env, "PATH"), Some("/usr/bin:/bin:/usr/sbin:/sbin"));
+        assert_eq!(value(&env, "TERM_PROGRAM"), Some("bird"));
+    }
+
+    #[test]
+    fn forward_env_keeps_api_keys_drops_host_ids_and_fits_the_socket() {
+        let pairs = vec![
+            ("PATH".into(), "/bin".into()),
+            ("HOME".into(), "/tmp/home".into()),
+            ("XAI_API_KEY".into(), "bird-env-secret-7c2e9a".into()),
+            ("HTTPS_PROXY".into(), "http://proxy.example:8443".into()),
+            ("CUSTOM_VAR".into(), "kept".into()),
+            ("GHOSTTY_RESOURCES_DIR".into(), "ghostty-host-marker".into()),
+            ("BIRD_OLD".into(), "stale-bird-value".into()),
+            ("TERM_PROGRAM".into(), "ghostty".into()),
+            ("HUGE".into(), "h".repeat(80_000)),
+        ];
+        let params = json!({"name": "n", "cwd": "/", "argv": ["/bin/sh"]});
+        let out = forward_env(pairs, "pane.spawn", params, 64 * 1024);
+        let env = out["env"].as_object().expect("env object");
+        assert_eq!(env["XAI_API_KEY"], "bird-env-secret-7c2e9a");
+        assert_eq!(env["HTTPS_PROXY"], "http://proxy.example:8443");
+        assert_eq!(env["CUSTOM_VAR"], "kept");
+        assert_eq!(env["PATH"], "/bin");
+        assert!(env.get("HUGE").is_none(), "oversized value was forwarded");
+        assert!(env.get("GHOSTTY_RESOURCES_DIR").is_none());
+        assert!(env.get("BIRD_OLD").is_none());
+        assert!(env.get("TERM_PROGRAM").is_none());
+        let len = request_len("pane.spawn", &out).unwrap();
+        assert!(len <= 64 * 1024, "request is {len} bytes");
+        let rendered = serde_json::to_string(&out).unwrap();
+        assert!(!rendered.contains("ghostty-host-marker"));
+        assert!(!rendered.contains("stale-bird-value"));
+    }
+
+    #[test]
+    fn forward_env_omits_env_when_identity_variables_cannot_fit() {
+        let pairs = vec![
+            ("PATH".into(), "p".repeat(80_000)),
+            ("HOME".into(), "/tmp/home".into()),
+        ];
+        let params = json!({"name": "n", "cwd": "/", "argv": ["/bin/sh"]});
+        let out = forward_env(pairs, "pane.spawn", params, 1024);
+        assert!(out.get("env").is_none(), "an unusable env was still attached: {out}");
     }
 
     #[test]
