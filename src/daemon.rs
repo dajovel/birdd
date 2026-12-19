@@ -938,8 +938,14 @@ fn spawn_pane(server: &Arc<Server>, params: &Value) -> Result<Value, BirdError> 
         return Err(BirdError::new(code::NAME_TAKEN, "pane name is taken"));
     }
     // Optional: start the agent on this earlier session (`claude --resume`).
-    let resume = params.get("resume_session").and_then(|v| v.as_str());
-    let (pane, resumed) = launch(server, name, &argv, &cwd, resume)?;
+    let resume = params
+        .get("resume_session")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    // Optional client environment. Absent means the daemon's own environment
+    // (an older client, or this daemon relaunching a pane itself).
+    let client_env = client_env_param(params)?;
+    let (pane, resumed) = launch(server, name, &argv, &cwd, resume.as_deref(), client_env)?;
     Ok(launch_reply(&pane, resumed))
 }
 
@@ -951,11 +957,14 @@ fn launch(
     argv: &[String],
     cwd: &str,
     resume_session: Option<&str>,
+    client_env: Option<Vec<(String, String)>>,
 ) -> Result<(Arc<Pane>, bool), BirdError> {
     let resumed_argv = resume_session.and_then(|sid| relaunch::resume_argv(argv, sid));
     let resumed = resumed_argv.is_some();
     let run_argv = resumed_argv.unwrap_or_else(|| argv.to_vec());
-    let owned_env = parent_env();
+    // The client's environment when it sent one; otherwise this daemon's.
+    // Neither is logged or written to the state file.
+    let owned_env = client_env.unwrap_or_else(parent_env);
     let pairs: Vec<(&str, &str)> = owned_env
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -2052,6 +2061,29 @@ fn parent_env() -> Vec<(String, String)> {
     std::env::vars().collect()
 }
 
+/// `env` on `pane.spawn`, `pane.restart`, and `pane.resume`: an object of
+/// strings from the client. Missing or null means "use the daemon's
+/// environment". Values are never copied into an error message.
+fn client_env_param(params: &Value) -> Result<Option<Vec<(String, String)>>, BirdError> {
+    match params.get("env") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(map)) => {
+            let mut pairs = Vec::with_capacity(map.len());
+            for (key, value) in map {
+                let Some(text) = value.as_str() else {
+                    return Err(BirdError::new(
+                        code::INVALID_REQUEST,
+                        "env values must be strings",
+                    ));
+                };
+                pairs.push((key.clone(), text.to_string()));
+            }
+            Ok(Some(pairs))
+        }
+        Some(_) => Err(BirdError::new(code::INVALID_REQUEST, "env must be an object")),
+    }
+}
+
 fn random_hex(nbytes: usize) -> String {
     let mut buf = vec![0u8; nbytes];
     if let Ok(mut file) = File::open("/dev/urandom") {
@@ -2477,7 +2509,8 @@ fn restart_method(server: &Arc<Server>, params: &Value, resume: bool) -> Result<
             return Err(BirdError::new(code::INVALID_REQUEST, "--model takes one model name, such as opus or gpt-5.5"));
         }
     }
-    let (pane, resumed) = relaunch_pane(server, &name, resume, stop, model)?;
+    let client_env = client_env_param(params)?;
+    let (pane, resumed) = relaunch_pane(server, &name, resume, stop, model, client_env)?;
     if !resume {
         lock_meta(&pane.meta).launch = ("restarted", String::new());
     }
@@ -2494,6 +2527,7 @@ fn relaunch_pane(
     resume: bool,
     stop: bool,
     model: Option<&str>,
+    client_env: Option<Vec<(String, String)>>,
 ) -> Result<(Arc<Pane>, bool), BirdError> {
     let live = lock_map(&server.panes).get(name).cloned();
     if let Some(pane) = &live {
@@ -2542,7 +2576,7 @@ fn relaunch_pane(
         None => argv,
     };
     let session = if resume { Some(session.as_str()) } else { None };
-    launch(server, name, &argv, &cwd, session)
+    launch(server, name, &argv, &cwd, session, client_env)
 }
 
 /// Start the panes `bird daemon restart` marked, resuming where possible.
@@ -2568,7 +2602,7 @@ fn relaunch_marked(server: &Arc<Server>) {
         let _ = persist::store(dir, &snapshot);
     }
     for name in marked {
-        match relaunch_pane(server, &name, true, false, None) {
+        match relaunch_pane(server, &name, true, false, None, None) {
             Ok((_, resumed)) => server.log.event(
                 "pane_relaunch",
                 &[("name", &name), ("resumed", if resumed { "true" } else { "false" })],
@@ -4065,6 +4099,28 @@ impl Conn {
 mod tests {
     use super::*;
     use std::os::unix::process::CommandExt;
+
+    #[test]
+    fn client_env_is_optional_and_errors_do_not_echo_values() {
+        assert!(client_env_param(&json!({})).unwrap().is_none());
+        assert!(client_env_param(&json!({"env": null})).unwrap().is_none());
+        let pairs = client_env_param(&json!({
+            "env": {
+                "XAI_API_KEY": "bird-env-secret-7c2e9a",
+                "HTTPS_PROXY": "http://proxy.example:8443"
+            }
+        }))
+        .unwrap()
+        .unwrap();
+        assert!(pairs.iter().any(|(k, v)| k == "XAI_API_KEY" && v == "bird-env-secret-7c2e9a"));
+        let bad_type = client_env_param(&json!({"env": "bird-env-secret-7c2e9a"})).unwrap_err();
+        assert_eq!(bad_type.code, code::INVALID_REQUEST);
+        assert_eq!(bad_type.message, "env must be an object");
+        assert!(!bad_type.message.contains("bird-env-secret"));
+        let bad_value = client_env_param(&json!({"env": {"XAI_API_KEY": 1}})).unwrap_err();
+        assert_eq!(bad_value.message, "env values must be strings");
+        assert!(!bad_value.message.contains("XAI_API_KEY"));
+    }
 
     fn sleeper() -> std::process::Child {
         std::process::Command::new("/bin/sleep")

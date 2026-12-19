@@ -161,11 +161,14 @@ fn cmd_run(args: &[&str], cmd: &[String], has_dd: bool, json: bool) -> Result<Ou
     let result = call(
         &runtime_dir,
         "pane.spawn",
-        json!({
-            "name": name,
-            "cwd": cwd,
-            "argv": cmd,
-        }),
+        with_client_env(
+            "pane.spawn",
+            json!({
+                "name": name,
+                "cwd": cwd,
+                "argv": cmd,
+            }),
+        ),
         Duration::from_secs(10),
     )?;
     if json {
@@ -1791,7 +1794,12 @@ fn cmd_relaunch(args: &[&str], json_out: bool, resume: bool) -> Result<Outcome, 
     if let Some(m) = model {
         params["model"] = json!(m);
     }
-    let result = call(&runtime_dir, method, params, Duration::from_secs(30))?;
+    let result = call(
+        &runtime_dir,
+        method,
+        with_client_env(method, params),
+        Duration::from_secs(30),
+    )?;
     if json_out {
         return Ok(ok(result.to_string()));
     }
@@ -1922,7 +1930,14 @@ fn daemon_restart(json_out: bool) -> Result<Outcome, BirdError> {
         if !plan.session.is_empty() {
             params["resume_session"] = json!(plan.session);
         }
-        if call(&runtime_dir, "pane.spawn", params, Duration::from_secs(10)).is_err() {
+        if call(
+            &runtime_dir,
+            "pane.spawn",
+            with_client_env("pane.spawn", params),
+            Duration::from_secs(10),
+        )
+        .is_err()
+        {
             failed.push(plan.name.clone());
         }
     }
@@ -2311,6 +2326,17 @@ fn cmd_socket_path(args: &[&str]) -> Result<Outcome, BirdError> {
     }
     let runtime_dir = runtime::runtime_dir()?;
     Ok(ok(runtime::socket_path(&runtime_dir).display().to_string()))
+}
+
+/// Attach this process's environment to a pane launch. Host terminal
+/// identifiers are removed in `forward_env`; the daemon sets Bird's own.
+fn with_client_env(method: &str, params: Value) -> Value {
+    crate::pty::forward_env(
+        env::vars().collect(),
+        method,
+        params,
+        crate::protocol::MAX_REQUEST_BYTES,
+    )
 }
 
 fn prepared_runtime() -> Result<std::path::PathBuf, BirdError> {

@@ -3,9 +3,11 @@
 //!
 //! Every command uses an isolated runtime, config, and data directory.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::fs;
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -188,6 +190,204 @@ fn wait_screen(guard: &Guard, name: &str, want: &str) {
         let text = screen_text(guard, name);
         (!text.contains(want)).then_some(text)
     });
+}
+
+const ENV_SECRET: &str = "bird-env-secret-7c2e9a";
+
+const ENV_REPORT: &str = r#"printf 'xai=%s\n' "${XAI_API_KEY:+yes}"
+printf 'proxy=%s\n' "$HTTPS_PROXY"
+printf 'custom=%s\n' "$CUSTOM_VAR"
+printf 'term_program=%s\n' "$TERM_PROGRAM"
+printf 'colorterm=%s\n' "$COLORTERM"
+printf 'term=%s\n' "$TERM"
+printf 'ghostty=%s\n' "${GHOSTTY_RESOURCES_DIR-unset}"
+printf 'kitty=%s\n' "${KITTY_WINDOW_ID-unset}"
+printf 'iterm=%s\n' "${ITERM_SESSION_ID-unset}"
+printf 'tmux=%s\n' "${TMUX-unset}"
+printf 'sty=%s\n' "${STY-unset}"
+printf 'stale=%s\n' "${BIRD_OLD-unset}"
+printf 'daemon_only=%s\n' "${DAEMON_ONLY-unset}"
+printf 'vscode=%s\n' "${VSCODE_PID-unset}"
+printf 'wt=%s\n' "${WT_SESSION-unset}"
+printf 'alacritty=%s\n' "${ALACRITTY_LOG-unset}"
+printf 'konsole=%s\n' "${KONSOLE_VERSION-unset}"
+printf 'lc_terminal=%s\n' "${LC_TERMINAL-unset}"
+printf 'term_program_version=%s\n' "${TERM_PROGRAM_VERSION-unset}"
+printf 'terminal_emulator=%s\n' "${TERMINAL_EMULATOR-unset}"
+printf 'bird_pane=%s\n' "${BIRD_PANE:+set}"
+printf 'bird_socket=%s\n' "${BIRD_SOCKET:+set}"
+printf 'bird_instance=%s\n' "${BIRD_INSTANCE_ID:+set}"
+case "$BIRD_SOCKET" in stale-*) printf 'socket_stale=yes\n' ;; *) printf 'socket_stale=no\n' ;; esac
+case "$BIRD_PANE" in stale-*) printf 'pane_stale=yes\n' ;; *) printf 'pane_stale=no\n' ;; esac
+case "$BIRD_INSTANCE_ID" in stale-*) printf 'instance_stale=yes\n' ;; *) printf 'instance_stale=no\n' ;; esac
+printf 'restart=%s\n' "${RESTART_MARK-unset}"
+"#;
+
+fn raw_call(socket: &Path, line: &str) -> Value {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.write_all(line.as_bytes()).unwrap();
+    stream.write_all(b"\n").unwrap();
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply).unwrap();
+    serde_json::from_str(&reply).unwrap_or_else(|err| panic!("{err}: {reply}"))
+}
+
+fn tree_has(dir: &Path, needle: &str) -> Option<PathBuf> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if meta.len() > 5_000_000 {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            if String::from_utf8_lossy(&bytes).contains(needle) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// A pane gets the launching client's environment, not a daemon that was
+/// started earlier. Host terminal names are still replaced. Nothing in the
+/// runtime or data directory records the secret.
+#[test]
+fn panes_inherit_the_client_environment_and_do_not_record_it() {
+    let guard = Guard::new(None);
+    let mut daemon = guard.command();
+    for key in ["XAI_API_KEY", "HTTPS_PROXY", "HTTP_PROXY", "CUSTOM_VAR", "RESTART_MARK", "NO_PROXY"] {
+        daemon.env_remove(key);
+    }
+    daemon.env("DAEMON_ONLY", "from-daemon");
+    daemon.env("GHOSTTY_RESOURCES_DIR", "ghostty-host-marker");
+    must(daemon.args(["daemon", "start"]).output().unwrap());
+
+    let socket = guard.base.join("rt").join("bird.sock");
+    let legacy = json!({
+        "id": 1,
+        "method": "pane.spawn",
+        "params": {"name": "legacy", "cwd": "/", "argv": ["/bin/sh", "-c", ENV_REPORT]}
+    });
+    let reply = raw_call(&socket, &serde_json::to_string(&legacy).unwrap());
+    assert!(reply.get("error").is_none(), "old client spawn failed: {reply}");
+    must(guard.run(&["wait", "legacy", "--until", "exited", "--timeout", "5000ms"]));
+    wait_screen(&guard, "legacy", "daemon_only=from-daemon");
+    let legacy_screen = screen_text(&guard, "legacy");
+    assert!(
+        legacy_screen.lines().any(|line| line.trim() == "xai="),
+        "old client saw a client key:\n{legacy_screen}"
+    );
+    assert!(legacy_screen.contains("ghostty=unset"), "daemon host id was copied:\n{legacy_screen}");
+    assert!(legacy_screen.contains("term_program=bird"), "{legacy_screen}");
+
+    let bad = json!({
+        "id": 2,
+        "method": "pane.spawn",
+        "params": {"name": "badenv", "cwd": "/", "argv": ["/bin/sh"], "env": ENV_SECRET}
+    });
+    let refused = raw_call(&socket, &serde_json::to_string(&bad).unwrap());
+    assert_eq!(refused["error"]["code"], "invalid_request", "{refused}");
+    assert!(!refused.to_string().contains(ENV_SECRET), "{refused}");
+
+    let mut run = guard.command();
+    run.env_remove("DAEMON_ONLY");
+    run.env("XAI_API_KEY", ENV_SECRET);
+    run.env("HTTPS_PROXY", "http://proxy.example:8443");
+    run.env("CUSTOM_VAR", "kept");
+    run.env("GHOSTTY_RESOURCES_DIR", "ghostty-host-marker");
+    run.env("KITTY_WINDOW_ID", "kitty-host");
+    run.env("ITERM_SESSION_ID", "iterm-host-marker");
+    run.env("TMUX", "tmux-host");
+    run.env("STY", "sty-host");
+    run.env("BIRD_OLD", "stale-bird-value");
+    run.env("BIRD_SOCKET", "stale-bird-socket");
+    run.env("BIRD_PANE", "stale-pane");
+    run.env("BIRD_INSTANCE_ID", "stale-instance");
+    run.env("VSCODE_PID", "vscode-host");
+    run.env("WT_SESSION", "wt-host");
+    run.env("ALACRITTY_LOG", "alacritty-host");
+    run.env("KONSOLE_VERSION", "konsole-host");
+    run.env("LC_TERMINAL", "lc-term-host");
+    run.env("LC_TERMINAL_VERSION", "lc-term-ver");
+    run.env("TERMINAL_EMULATOR", "term-emu-host");
+    run.env("TERM", "ghostty");
+    run.env("TERM_PROGRAM", "ghostty");
+    run.env("TERM_PROGRAM_VERSION", "host-ver");
+    run.env("COLORTERM", "nope");
+    run.env_remove("RESTART_MARK");
+    must(run.args(["run", "fresh", "--", "/bin/sh", "-c", ENV_REPORT]).output().unwrap());
+    must(guard.run(&["wait", "fresh", "--until", "exited", "--timeout", "5000ms"]));
+    wait_screen(&guard, "fresh", "xai=yes");
+    let screen = screen_text(&guard, "fresh");
+    for want in [
+        "xai=yes",
+        "proxy=http://proxy.example:8443",
+        "custom=kept",
+        "term_program=bird",
+        "colorterm=truecolor",
+        "term=xterm-256color",
+        "ghostty=unset",
+        "kitty=unset",
+        "iterm=unset",
+        "tmux=unset",
+        "sty=unset",
+        "stale=unset",
+        "daemon_only=unset",
+        "vscode=unset",
+        "wt=unset",
+        "alacritty=unset",
+        "konsole=unset",
+        "lc_terminal=unset",
+        "term_program_version=unset",
+        "terminal_emulator=unset",
+        "bird_pane=set",
+        "bird_socket=set",
+        "bird_instance=set",
+        "socket_stale=no",
+        "pane_stale=no",
+        "instance_stale=no",
+        "restart=unset",
+    ] {
+        assert!(screen.contains(want), "missing {want}\n{screen}");
+    }
+
+    let mut again = guard.command();
+    again.env_remove("DAEMON_ONLY");
+    again.env("XAI_API_KEY", ENV_SECRET);
+    again.env("HTTPS_PROXY", "http://proxy.example:8443");
+    again.env("CUSTOM_VAR", "kept");
+    again.env("RESTART_MARK", "from-client");
+    again.env("GHOSTTY_RESOURCES_DIR", "ghostty-host-marker");
+    must(again.args(["restart", "fresh"]).output().unwrap());
+    must(guard.run(&["wait", "fresh", "--until", "exited", "--timeout", "5000ms"]));
+    wait_screen(&guard, "fresh", "restart=from-client");
+    let restarted = screen_text(&guard, "fresh");
+    assert!(restarted.contains("xai=yes"), "{restarted}");
+    assert!(restarted.contains("daemon_only=unset"), "{restarted}");
+    assert!(restarted.contains("ghostty=unset"), "{restarted}");
+
+    for marker in [ENV_SECRET, "ghostty-host-marker", "stale-bird-value", "stale-bird-socket", "iterm-host-marker"] {
+        if let Some(path) = tree_has(&guard.base, marker) {
+            panic!("{marker} was written under {}", path.display());
+        }
+    }
 }
 
 #[test]

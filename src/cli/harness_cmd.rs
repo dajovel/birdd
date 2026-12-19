@@ -341,7 +341,7 @@ pub(super) fn cmd_new(args: &[&str], extra: &[String], json_out: bool) -> Result
     let mut result = call(
         &runtime_dir,
         "pane.spawn",
-        json!({"name": name, "cwd": cwd, "argv": argv}),
+        super::with_client_env("pane.spawn", json!({"name": name, "cwd": cwd, "argv": argv})),
         Duration::from_secs(10),
     )?;
     if json_out {
